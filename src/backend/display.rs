@@ -11,9 +11,10 @@ use windows::Win32::Graphics::Gdi::{
 const MONITORINFOF_PRIMARY: u32 = 1;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, SetWindowPos,
-    GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, WS_EX_TOPMOST,
+    GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_SHOWNOACTIVATE, WS_EX_TOPMOST,
 };
 
 #[link(name = "dwmapi")]
@@ -276,21 +277,24 @@ unsafe fn scan_zorder_above(
             break;
         }
         steps += 1;
-        if IsWindowVisible(prev).as_bool() {
+        if IsWindowVisible(prev).as_bool() && !IsIconic(prev).as_bool() {
             let mut r = RECT::default();
             let has_r =
                 GetWindowRect(prev, &mut r).is_ok() && r.right > r.left && r.bottom > r.top;
             let rw = if has_r { r.right - r.left } else { 0 };
             let rh = if has_r { r.bottom - r.top } else { 0 };
             let top_ref = if has_nr { nr.top.min(mon_top) } else { mon_top };
-            let overlaps_top = has_r
+            // Detect ANY visible uncloaked non-flyout window (short or full-height, e.g. WorkerW / browsers / bars)
+            // positioned above SelaBar whose rectangle intersects the top notch strip.
+            let overlaps_notch_strip = has_r
+                && rw >= 24
+                && rh >= 12
                 && r.top <= top_ref + 64
                 && r.bottom > top_ref
-                && rh <= 180
-                && (!has_nr || (r.right > nr_cx - 280 && r.left < nr_cx + 280));
+                && (!has_nr || (r.right > nr_cx - 320 && r.left < nr_cx + 320));
             let maybe_shell_overlay = has_r && rw >= 200 && rh >= 200;
 
-            if overlaps_top || maybe_shell_overlay {
+            if overlaps_notch_strip || maybe_shell_overlay {
                 if is_window_uncloaked_visible(prev) {
                     let mut cbuf = [0u16; 128];
                     let clen = GetClassNameW(prev, &mut cbuf);
@@ -304,14 +308,32 @@ unsafe fn scan_zorder_above(
                     {
                         shell_flyout_above = true;
                     }
-                    let clow = cname.to_ascii_lowercase();
-                    let is_dock_bar = clow.starts_with("mydock")
-                        || clow.starts_with("myfinder")
-                        || clow.contains("finderbar")
-                        || clow.contains("mydock");
-                    if is_dock_bar || overlaps_top {
-                        competitor_above = true;
-                        break;
+                    let exempt = matches!(
+                        cname.as_str(),
+                        "MultitaskingViewFrame"
+                            | "ScreenClippingHost"
+                            | "Windows.UI.Core.CoreWindow"
+                            | "XamlExplorerHostIslandWindow"
+                            | "Shell_TrayWnd"
+                            | "Shell_SecondaryTrayWnd"
+                            | "ForegroundStaging"
+                            | "TaskListThumbnailWnd"
+                            | "NotifyIconOverflowWindow"
+                            | "SelaBarSettingsWnd"
+                            | "IME"
+                            | "MSCTFIME UI"
+                            | "Default IME"
+                    );
+                    if !exempt {
+                        let clow = cname.to_ascii_lowercase();
+                        let is_dock_bar = clow.starts_with("mydock")
+                            || clow.starts_with("myfinder")
+                            || clow.contains("finderbar")
+                            || clow.contains("mydock");
+                        if is_dock_bar || overlaps_notch_strip {
+                            competitor_above = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -327,6 +349,10 @@ pub fn sync_zorder_with_myfinder(hwnd: HwndHandle) {
     }
     unsafe {
         let notch_hwnd = windows::Win32::Foundation::HWND(hwnd.0 as *mut _);
+        let was_iconic = IsIconic(notch_hwnd).as_bool();
+        if was_iconic {
+            let _ = ShowWindow(notch_hwnd, SW_SHOWNOACTIVATE);
+        }
         if !IsWindowVisible(notch_hwnd).as_bool() {
             return;
         }
@@ -336,24 +362,25 @@ pub fn sync_zorder_with_myfinder(hwnd: HwndHandle) {
         let mut nr = RECT::default();
         let has_nr = GetWindowRect(notch_hwnd, &mut nr).is_ok();
         let mon_top = monitor_top_for_hwnd(hwnd).unwrap_or(if has_nr { nr.top } else { 0 });
-        let y_drifted = has_nr && nr.top != mon_top;
+        let y_drifted = was_iconic || (has_nr && (nr.top != mon_top || nr.top <= -10000));
 
         let (competitor_above, shell_flyout_above) = scan_zorder_above(notch_hwnd, nr, has_nr, mon_top);
 
         if (y_drifted || !has_topmost || competitor_above) && !shell_flyout_above {
             let flags = if y_drifted {
-                SWP_NOSIZE | SWP_NOACTIVATE
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
             } else {
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
             };
-            let _ = SetWindowPos(notch_hwnd, Some(HWND_TOPMOST), nr.left, mon_top, 0, 0, flags);
+            let target_x = if nr.left <= -10000 { 0 } else { nr.left };
+            let _ = SetWindowPos(notch_hwnd, Some(HWND_TOPMOST), target_x, mon_top, 0, 0, flags);
 
-            // If a rival topmost bar (e.g. MyDockFinder) stayed above us after a normal
-            // HWND_TOPMOST call, perform a silent NOTOPMOST -> TOPMOST band re-insert.
-            if competitor_above {
+            // If a rival topmost window or Show Desktop WorkerW stayed above us,
+            // perform a silent NOTOPMOST -> TOPMOST band re-insert.
+            if competitor_above || was_iconic {
                 let (still_above, _) = scan_zorder_above(notch_hwnd, nr, has_nr, mon_top);
-                if still_above {
-                    let nudge = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW;
+                if still_above || was_iconic {
+                    let nudge = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_SHOWWINDOW;
                     let _ = SetWindowPos(notch_hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, nudge);
                     let _ = SetWindowPos(notch_hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, nudge);
                 }

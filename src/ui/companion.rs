@@ -15,6 +15,7 @@ pub enum CompanionMood {
     Sleep,
     Speaking,
     Think,
+    Wave,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +59,13 @@ impl CompanionState {
 
         let (target_yaw, target_pitch) = if self.mood == CompanionMood::Sleep {
             (0.0, 0.14)
+        } else if self.mood == CompanionMood::Think {
+            let ponder_yaw = (now as f32 * 0.0019).sin() * 0.24;
+            let ponder_pitch = -0.16 + (now as f32 * 0.0026).cos() * 0.04;
+            (ponder_yaw, ponder_pitch)
+        } else if self.mood == CompanionMood::Wave {
+            let wave_yaw = -0.04 + (now as f32 * 0.0045).sin() * 0.09;
+            (wave_yaw, -0.06)
         } else if input.mouse_inside {
             let dx = ((input.mouse_x - center_x) / 260.0).clamp(-1.0, 1.0);
             let dy = ((input.mouse_y - center_y) / 180.0).clamp(-1.0, 1.0);
@@ -166,6 +174,8 @@ impl CompanionRenderer {
         let is_sleep = state.mood == CompanionMood::Sleep;
         let is_hop = state.mood == CompanionMood::Hop;
         let is_speak = state.mood == CompanionMood::Speaking;
+        let is_think = state.mood == CompanionMood::Think;
+        let is_wave = state.mood == CompanionMood::Wave;
 
         // Smooth breathing / ambient pose matching Tauri (`r8.update`)
         let mut dy = 0.0f32;
@@ -190,16 +200,29 @@ impl CompanionRenderer {
             pitch = 0.14 + (t * 1.4).sin() * 0.03;
             yaw = 0.0;
         } else if is_hop {
-            let phase = (t / 0.68).fract();
+            // Energetic joyful multi-hop bounce with snappy squash-and-stretch
+            let phase = (t / 0.44).fract();
             let jump = (phase * PI).sin();
-            dy -= jump * (size * 0.10);
-            let sq = if !(0.15..=0.85).contains(&phase) {
-                -0.04
+            dy -= jump * (size * 0.22);
+            let sq = if !(0.14..=0.86).contains(&phase) {
+                -0.08
             } else {
-                0.03 * jump
+                0.06 * jump
             };
             sy += sq;
-            sx -= sq * 0.6;
+            sx -= sq * 0.65;
+        } else if is_wave {
+            // Friendly upbeat bob while waving hand on startup welcome
+            let bob = (t * 4.4).sin().abs();
+            dy -= bob * (size * 0.055);
+            sy += bob * 0.03;
+            sx -= bob * 0.02;
+        } else if is_think {
+            // Simple, calm pondering float with gentle head sway
+            dy += (t * 2.5).sin() * (size * 0.032);
+            let tilt = (t * 2.5).cos();
+            sx += tilt * 0.02;
+            sy -= tilt * 0.016;
         } else if is_speak {
             let bounce = (t * 9.5).sin().abs();
             dy -= bounce * (size * 0.04);
@@ -223,8 +246,10 @@ impl CompanionRenderer {
             avatar_hex,
             photo_path,
             is_sleep,
+            is_think,
+            is_wave,
             input.now_ms < state.blink_end_ms,
-            input.now_ms < state.laugh_until_ms,
+            input.now_ms < state.laugh_until_ms || is_wave,
             t,
             1.0,
         );
@@ -283,6 +308,8 @@ impl CompanionRenderer {
             false,
             false,
             false,
+            false,
+            false,
             t,
             alpha.clamp(0.0, 1.0),
         );
@@ -304,6 +331,8 @@ impl CompanionRenderer {
         avatar_hex: &str,
         photo_path: &str,
         is_sleep: bool,
+        is_think: bool,
+        is_wave: bool,
         is_blinking: bool,
         is_laughing: bool,
         t: f32,
@@ -311,6 +340,13 @@ impl CompanionRenderer {
     ) {
         // Photo custom avatar mode
         if species == "photo" && !photo_path.is_empty() {
+            let rgb = hex_to_rgb(avatar_hex);
+            let rgb_arr = [rgb.0, rgb.1, rgb.2];
+            if is_wave {
+                draw_waving_hand(d2d, cx, cy + dy, size, rgb_arr, t, alpha);
+            } else if is_think {
+                draw_thinking_orbit(d2d, cx, cy + dy, size, rgb_arr, t, alpha, false);
+            }
             let img_r = Rect::new(
                 cx - size * 0.44 * sx,
                 cy - size * 0.44 * sy + dy,
@@ -321,6 +357,8 @@ impl CompanionRenderer {
             d2d.stroke_rounded_rect(img_r, size * 0.28, 1.0, Color::white(0.18 * alpha));
             if is_sleep {
                 draw_sleep_zs(d2d, cx + size * 0.34, cy - size * 0.28 + dy, size, t);
+            } else if is_think {
+                draw_thinking_orbit(d2d, cx, cy + dy, size, rgb_arr, t, alpha, true);
             }
             return;
         }
@@ -344,6 +382,13 @@ impl CompanionRenderer {
             Color::black(0.36 * alpha),
             Color::black(0.0),
         );
+
+        // Draw behind-body layers FIRST so arm shoulder and back orbit motes tuck seamlessly behind silhouette
+        if is_wave {
+            draw_waving_hand(d2d, cx, cy + dy, size, rgb_arr, t, alpha);
+        } else if is_think {
+            draw_thinking_orbit(d2d, cx, cy + dy, size, rgb_arr, t, alpha, false);
+        }
 
         let cos_y = yaw.cos();
         let sin_y = yaw.sin();
@@ -422,9 +467,15 @@ impl CompanionRenderer {
                     );
                 } else {
                     let ew = 3.7 * sc * cos_y.clamp(0.55, 1.0);
-                    let eh = 5.4 * sc;
+                    let mut eh = 5.4 * sc;
+                    let mut eye_dy = 0.0;
+                    if is_think && side > 0.0 {
+                        // Curious asymmetrical ponder squint ("hmm...") on right eye
+                        eh *= 0.68;
+                        eye_dy = -0.6 * sc;
+                    }
                     d2d.fill_rounded_rect(
-                        Rect::new(ex - ew * 0.5, ey - eh * 0.5, ew, eh),
+                        Rect::new(ex - ew * 0.5, ey + eye_dy - eh * 0.5, ew, eh),
                         ew * 0.5,
                         eye_col,
                     );
@@ -435,7 +486,134 @@ impl CompanionRenderer {
                 draw_sleep_zs(d2d, cx + size * 0.30, cy - size * 0.25 + dy, size, t);
             }
         }
+
+        if is_think {
+            draw_thinking_orbit(d2d, cx, cy + dy, size, rgb_arr, t, alpha, true);
+        }
     }
+}
+
+/// Three soft luminous orbit motes circling in a tilted 3D ellipse around the mascot's crown during Ask thinking.
+#[allow(clippy::too_many_arguments)]
+fn draw_thinking_orbit(
+    d2d: &mut D2dEngine,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    rgb: [u8; 3],
+    t: f32,
+    alpha: f32,
+    front_pass: bool,
+) {
+    let sc = (size / 30.0).clamp(0.75, 1.6);
+    let rx = size * 0.48;
+    let ry = size * 0.16;
+    let base_y = cy - size * 0.34;
+    let tilt = 0.18f32;
+    let cos_t = tilt.cos();
+    let sin_t = tilt.sin();
+
+    for i in 0..3 {
+        let angle = t * 3.1 + (i as f32) * (2.0 * PI / 3.0);
+        let depth = angle.sin(); // < 0 behind mascot, >= 0 in front
+        if (depth >= 0.0) != front_pass {
+            continue;
+        }
+        let lx = angle.cos() * rx;
+        let ly = depth * ry;
+        let px = cx + lx * cos_t - ly * sin_t;
+        let py = base_y + lx * sin_t + ly * cos_t;
+
+        let depth_t = ((depth + 1.0) * 0.5).clamp(0.0, 1.0);
+        let rad = (1.55 + depth_t * 1.15) * sc;
+        let mote_a = if front_pass {
+            (0.68 + 0.27 * depth_t) * alpha
+        } else {
+            (0.28 + 0.20 * (1.0 - (-depth).clamp(0.0, 1.0))) * alpha
+        };
+
+        let tint = Color::rgba(rgb[0], rgb[1], rgb[2], (mote_a * 0.52).clamp(0.0, 1.0));
+        d2d.fill_circle(px, py, rad * 1.85, tint);
+        d2d.fill_circle(px, py, rad, Color::white(mote_a.clamp(0.0, 1.0)));
+    }
+}
+
+/// Animated 3D-matched waving paw/hand anchored behind the mascot's right side for startup greeting.
+fn draw_waving_hand(
+    d2d: &mut D2dEngine,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    rgb: [u8; 3],
+    t: f32,
+    alpha: f32,
+) {
+    // Anchor shoulder safely behind the right body silhouette so no seam or cut edge ever appears
+    let shoulder_x = cx + size * 0.16;
+    let shoulder_y = cy + size * 0.08;
+    let wave_rad = -0.68 + (t * 10.5).sin() * 0.38;
+    let arm_len = size * 0.36;
+    let hand_x = shoulder_x + wave_rad.cos() * arm_len;
+    let hand_y = shoulder_y + wave_rad.sin() * arm_len;
+
+    let shade_col = Color::rgba(
+        (rgb[0] as f32 * 0.80) as u8,
+        (rgb[1] as f32 * 0.80) as u8,
+        (rgb[2] as f32 * 0.80) as u8,
+        0.94 * alpha,
+    );
+    let body_col = Color::rgba(rgb[0], rgb[1], rgb[2], 0.98 * alpha);
+    let hi_col = Color::rgba(
+        (rgb[0] as f32 + (255.0 - rgb[0] as f32) * 0.58) as u8,
+        (rgb[1] as f32 + (255.0 - rgb[1] as f32) * 0.58) as u8,
+        (rgb[2] as f32 + (255.0 - rgb[2] as f32) * 0.58) as u8,
+        0.72 * alpha,
+    );
+
+    let arm_thick = (size * 0.12).max(3.4);
+    let paw_r = (size * 0.105).max(3.0);
+
+    // Subtle soft ambient underside shadow (no harsh thick outline cut)
+    d2d.draw_line(
+        shoulder_x,
+        shoulder_y + 0.6,
+        hand_x,
+        hand_y + 0.6,
+        arm_thick + 0.5,
+        shade_col,
+    );
+    d2d.fill_circle(hand_x, hand_y + 0.6, paw_r + 0.4, shade_col);
+
+    // Smooth glossy arm & plump rounded mitten paw
+    d2d.draw_line(shoulder_x, shoulder_y, hand_x, hand_y, arm_thick, body_col);
+    d2d.fill_circle(hand_x, hand_y, paw_r, body_col);
+
+    // Specular vinyl highlight on upper-left of the paw
+    d2d.fill_circle(
+        hand_x - paw_r * 0.28,
+        hand_y - paw_r * 0.30,
+        (paw_r * 0.44).max(1.2),
+        hi_col,
+    );
+
+    // Two delicate kinetic wave arcs outside the paw
+    let swing_energy = ((t * 10.5).sin().abs()).clamp(0.25, 1.0);
+    let arc_x = hand_x + size * 0.12;
+    let arc_y = hand_y - size * 0.08;
+    d2d.stroke_quad_bezier(
+        (arc_x - size * 0.03, arc_y - size * 0.065),
+        (arc_x + size * 0.045, arc_y - size * 0.01),
+        (arc_x + size * 0.015, arc_y + size * 0.06),
+        (size * 0.032).max(1.1),
+        Color::white(0.42 * swing_energy * alpha),
+    );
+    d2d.stroke_quad_bezier(
+        (arc_x + size * 0.035, arc_y - size * 0.085),
+        (arc_x + size * 0.105, arc_y - size * 0.015),
+        (arc_x + size * 0.075, arc_y + size * 0.07),
+        (size * 0.026).max(1.0),
+        Color::white(0.24 * swing_energy * alpha),
+    );
 }
 
 fn draw_sleep_zs(d2d: &mut D2dEngine, ox: f32, oy: f32, size: f32, t: f32) {

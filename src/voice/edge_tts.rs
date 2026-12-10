@@ -503,8 +503,8 @@ fn connect_edge_tcp(connect_timeout: Duration, attempt_idx: usize) -> Result<Tcp
     for addr in ordered {
         match TcpStream::connect_timeout(&addr, connect_timeout) {
             Ok(tcp) => {
-                let _ = tcp.set_read_timeout(Some(Duration::from_millis(6000)));
-                let _ = tcp.set_write_timeout(Some(Duration::from_millis(3000)));
+                let _ = tcp.set_read_timeout(Some(Duration::from_millis(8000)));
+                let _ = tcp.set_write_timeout(Some(Duration::from_millis(3500)));
                 let _ = tcp.set_nodelay(true);
                 return Ok(tcp);
             }
@@ -514,6 +514,41 @@ fn connect_edge_tcp(connect_timeout: Duration, attempt_idx: usize) -> Result<Tcp
         }
     }
     Err(format!("TCP connect failed: {}", last_err))
+}
+
+/// Builds an Edge TTS SSML payload.
+/// `id-ID-ArdiNeural` frequently receives TCP resets from Edge endpoints when non-zero Hz
+/// pitch shifts are requested; retry attempts (`attempt >= 1`) strip `<prosody>` completely.
+pub(crate) fn build_edge_ssml_body(
+    short_voice: &str,
+    mood: VoiceMood,
+    escaped_text: &str,
+    attempt: usize,
+) -> String {
+    let full_voice = format_edge_voice_ssml_name(short_voice);
+    let xml_lang = voice_locale_from_short_name(short_voice);
+    if attempt > 0 {
+        return format!(
+            "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='{}'><voice name='{}'>{}</voice></speak>",
+            xml_lang, full_voice, escaped_text
+        );
+    }
+    let prosody = prosody_for_mood(mood);
+    let is_ardi = short_voice.eq_ignore_ascii_case("id-ID-ArdiNeural");
+    let (pitch, rate) = if is_ardi {
+        let safe_rate = match mood {
+            VoiceMood::Cheerful => "+4%",
+            VoiceMood::Sad => "-6%",
+            VoiceMood::Neutral => "+0%",
+        };
+        ("+0Hz", safe_rate)
+    } else {
+        (prosody.edge_pitch, prosody.edge_rate)
+    };
+    format!(
+        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='{}'><voice name='{}'><prosody pitch='{}' rate='{}' volume='+0%'>{}</prosody></voice></speak>",
+        xml_lang, full_voice, pitch, rate, escaped_text
+    )
 }
 
 /// Synthesizes raw MP3 bytes via Microsoft Edge Neural TTS WebSocket, automatically correcting
@@ -542,15 +577,17 @@ pub fn synthesize_edge_mp3(text: &str, short_voice: &str, mood: VoiceMood) -> Re
     };
 
     let escaped_text = clean_and_escape_xml(trimmed);
-    let full_voice = format_edge_voice_ssml_name(short_voice);
-    let xml_lang = voice_locale_from_short_name(short_voice);
-    let prosody = prosody_for_mood(mood);
     let mut last_err = String::from("Edge WS failed");
 
     for attempt in 0..max_attempts {
         if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(180));
+            let backoff_ms = match attempt {
+                1 => 250,
+                _ => 600,
+            };
+            std::thread::sleep(Duration::from_millis(backoff_ms));
         }
+        let ssml_body = build_edge_ssml_body(short_voice, mood, &escaped_text, attempt);
         let res = (|| -> Result<Vec<u8>, (bool, String)> {
             let tcp = connect_edge_tcp(connect_timeout, attempt).map_err(|e| (true, e))?;
             let tls_connector =
@@ -623,10 +660,6 @@ pub fn synthesize_edge_mp3(text: &str, short_voice: &str, mood: VoiceMood) -> Re
 
             let req_id = generate_hex_id(16).to_ascii_lowercase();
             let ts_ssml = js_utc_timestamp();
-            let ssml_body = format!(
-                "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='{}'><voice name='{}'><prosody pitch='{}' rate='{}' volume='+0%'>{}</prosody></voice></speak>",
-                xml_lang, full_voice, prosody.edge_pitch, prosody.edge_rate, escaped_text
-            );
             let ssml_msg = format!(
                 "X-RequestId:{}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:{}\r\nPath:ssml\r\n\r\n{}",
                 req_id, ts_ssml, ssml_body
@@ -849,6 +882,18 @@ mod tests {
         let ts = js_utc_timestamp();
         assert!(ts.ends_with("(Coordinated Universal Time)"));
         assert!(!ts.ends_with("Time)Z"));
+    }
+
+    #[test]
+    fn ardi_neural_uses_safe_prosody_and_plain_retry_ssml() {
+        let s0 = super::build_edge_ssml_body("id-ID-ArdiNeural", VoiceMood::Cheerful, "Halo", 0);
+        assert!(s0.contains("id-ID, ArdiNeural"));
+        assert!(s0.contains("pitch='+0Hz'"));
+        assert!(s0.contains("rate='+4%'"));
+
+        let s1 = super::build_edge_ssml_body("id-ID-ArdiNeural", VoiceMood::Cheerful, "Halo", 1);
+        assert!(s1.contains("id-ID, ArdiNeural"));
+        assert!(!s1.contains("<prosody"));
     }
 
     #[test]

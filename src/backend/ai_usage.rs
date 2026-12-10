@@ -1,8 +1,9 @@
-use crate::events::AiLimitItem;
+use crate::events::{AiLimitItem, AiUsageWindow};
 use chrono::{DateTime, Duration as ChronoDur, Local, NaiveDate, TimeZone, Utc};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -11,41 +12,71 @@ const GEMINI_DAILY_REQ_LIMIT: f32 = 1_000.0;
 const MAX_FILES_PER_PROVIDER: usize = 40;
 const MAX_FILE_READ_BYTES: usize = 8 * 1024 * 1024;
 const OAUTH_CACHE_TTL_SECS: u64 = 300;
-const AGY_CACHE_TTL_SECS: u64 = 60;
+const AGY_CACHE_TTL_SECS: u64 = 300;
+const AGY_FAIL_BACKOFF_SECS: u64 = 120;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+const STARTF_FORCEOFFFEEDBACK: u32 = 0x0000_0080;
 
 #[derive(Debug, Clone)]
-struct OAuthCacheEntry {
+pub struct ClaudeOAuthWindow {
+    pub used_pct: f32,
+    pub resets_at_secs: Option<u64>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+struct ClaudeOAuthSnapshot {
     fetched_at_secs: u64,
-    used_pct: f32,
-    resets_at_secs: Option<u64>,
-    window_label: String,
+    five_hour: Option<ClaudeOAuthWindow>,
+    seven_day: Option<ClaudeOAuthWindow>,
+    monthly: Option<ClaudeOAuthWindow>,
 }
 
-fn oauth_cache() -> &'static Mutex<Option<OAuthCacheEntry>> {
-    static CELL: OnceLock<Mutex<Option<OAuthCacheEntry>>> = OnceLock::new();
+#[derive(Debug, Clone)]
+struct AgyCacheState {
+    attempted_at_secs: u64,
+    item: Option<AiLimitItem>,
+}
+
+fn oauth_cache() -> &'static Mutex<Option<ClaudeOAuthSnapshot>> {
+    static CELL: OnceLock<Mutex<Option<ClaudeOAuthSnapshot>>> = OnceLock::new();
     CELL.get_or_init(|| Mutex::new(None))
 }
 
-fn agy_cache() -> &'static Mutex<Option<(u64, Vec<AiLimitItem>)>> {
-    static CELL: OnceLock<Mutex<Option<(u64, Vec<AiLimitItem>)>>> = OnceLock::new();
+fn agy_cache() -> &'static Mutex<Option<AgyCacheState>> {
+    static CELL: OnceLock<Mutex<Option<AgyCacheState>>> = OnceLock::new();
     CELL.get_or_init(|| Mutex::new(None))
 }
+
+static AGY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 fn find_binary_path(names: &[&str], extra_localappdata: Option<&str>) -> Option<PathBuf> {
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for name in names {
-                let p = dir.join(name);
-                if p.is_file() {
-                    return Some(p);
-                }
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|pv| std::env::split_paths(&pv).collect())
+        .unwrap_or_default();
+
+    // Always prefer native `.exe` across PATH and %LOCALAPPDATA% before any `.cmd`/script wrapper.
+    if let Some(exe_name) = names.iter().find(|n| n.to_ascii_lowercase().ends_with(".exe")) {
+        for dir in &path_dirs {
+            let p = dir.join(exe_name);
+            if p.is_file() {
+                return Some(p);
             }
         }
     }
     if let Some(rel) = extra_localappdata {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             let p = PathBuf::from(local).join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for name in names {
+        for dir in &path_dirs {
+            let p = dir.join(name);
             if p.is_file() {
                 return Some(p);
             }
@@ -129,9 +160,39 @@ pub fn format_reset_countdown(secs_remaining: i64) -> String {
     }
 }
 
+pub fn format_short_reset(secs_remaining: i64) -> String {
+    if secs_remaining <= 0 {
+        return "Reset".to_string();
+    }
+    let mins = (secs_remaining + 59) / 60;
+    if mins < 60 {
+        return format!("{}m", mins.max(1));
+    }
+    let hrs = mins / 60;
+    let rem_m = mins % 60;
+    if hrs < 24 {
+        if rem_m == 0 {
+            format!("{}h", hrs)
+        } else {
+            format!("{}h {}m", hrs, rem_m)
+        }
+    } else {
+        let days = hrs / 24;
+        let rem_h = hrs % 24;
+        if rem_h == 0 {
+            format!("{}d", days)
+        } else {
+            format!("{}d {}h", days, rem_h)
+        }
+    }
+}
+
 pub fn format_window_minutes(mins: i64) -> String {
     if mins <= 0 {
         return "Quota".to_string();
+    }
+    if mins >= 40_000 {
+        return "30d".to_string();
     }
     if mins >= 10_080 {
         let weeks = (mins + 5040) / 10_080;
@@ -152,6 +213,31 @@ pub fn format_window_minutes(mins: i64) -> String {
         format!("{} hours", hrs)
     } else {
         format!("{} min", mins)
+    }
+}
+
+pub fn format_window_short(mins: i64) -> String {
+    if mins <= 0 {
+        return "Quota".to_string();
+    }
+    if mins >= 40_000 {
+        return "30d".to_string();
+    }
+    if mins >= 10_080 {
+        let weeks = (mins + 5040) / 10_080;
+        if weeks == 1 {
+            "7d".to_string()
+        } else {
+            format!("{}d", weeks * 7)
+        }
+    } else if mins >= 1_440 {
+        let days = (mins + 720) / 1_440;
+        format!("{}d", days)
+    } else if mins >= 60 {
+        let hrs = (mins + 30) / 60;
+        format!("{}h", hrs)
+    } else {
+        format!("{}m", mins)
     }
 }
 
@@ -227,7 +313,6 @@ fn read_tail_text(path: &Path) -> Option<String> {
     f.read_to_end(&mut buf).ok()?;
     let s = String::from_utf8_lossy(&buf);
     if len as usize > MAX_FILE_READ_BYTES {
-        // Drop potentially truncated first line
         if let Some(pos) = s.find('\n') {
             return Some(s[pos + 1..].to_string());
         }
@@ -236,12 +321,37 @@ fn read_tail_text(path: &Path) -> Option<String> {
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
+pub struct CodexWindowBucket {
+    pub used_percent: f64,
+    pub window_minutes: i64,
+    pub resets_at: i64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct CodexRateSnapshot {
     pub used_percent: f64,
     pub window_minutes: i64,
     pub resets_at: i64,
+    pub secondary: Option<CodexWindowBucket>,
     pub total_tokens: u64,
     pub plan_type: String,
+}
+
+fn parse_codex_bucket(obj: &Value) -> Option<CodexWindowBucket> {
+    if !obj.is_object() {
+        return None;
+    }
+    let used_percent = obj.get("used_percent").and_then(|x| x.as_f64())?;
+    let window_minutes = obj
+        .get("window_minutes")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(300);
+    let resets_at = obj.get("resets_at").and_then(|x| x.as_i64()).unwrap_or(0);
+    Some(CodexWindowBucket {
+        used_percent,
+        window_minutes,
+        resets_at,
+    })
 }
 
 pub fn parse_codex_session_jsonl(content: &str) -> Option<CodexRateSnapshot> {
@@ -273,29 +383,124 @@ pub fn parse_codex_session_jsonl(content: &str) -> Option<CodexRateSnapshot> {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
-            let window_obj = rl
-                .get("primary")
-                .filter(|x| x.is_object())
-                .or_else(|| rl.get("secondary").filter(|x| x.is_object()));
-            if let Some(p) = window_obj {
-                if let Some(used_percent) = p.get("used_percent").and_then(|x| x.as_f64()) {
-                    let window_minutes = p
-                        .get("window_minutes")
-                        .and_then(|x| x.as_i64())
-                        .unwrap_or(300);
-                    let resets_at = p.get("resets_at").and_then(|x| x.as_i64()).unwrap_or(0);
-                    latest = Some(CodexRateSnapshot {
-                        used_percent,
-                        window_minutes,
-                        resets_at,
-                        total_tokens,
-                        plan_type,
-                    });
-                }
+            let primary = rl.get("primary").and_then(parse_codex_bucket);
+            let secondary = rl.get("secondary").and_then(parse_codex_bucket);
+            let main_b = primary.clone().or_else(|| secondary.clone());
+            let alt_b = if primary.is_some() { secondary } else { None };
+            if let Some(p) = main_b {
+                latest = Some(CodexRateSnapshot {
+                    used_percent: p.used_percent,
+                    window_minutes: p.window_minutes,
+                    resets_at: p.resets_at,
+                    secondary: alt_b,
+                    total_tokens,
+                    plan_type,
+                });
             }
         }
     }
     latest
+}
+
+pub fn build_codex_limit_item(snap: &CodexRateSnapshot, now_s: i64) -> AiLimitItem {
+    let to_window = |b: &CodexWindowBucket| -> AiUsageWindow {
+        let label = format_window_short(b.window_minutes);
+        if b.resets_at == 0 || b.resets_at > now_s {
+            let used_pct = (b.used_percent as f32).clamp(0.0, 100.0);
+            let rem_pct = (100.0 - used_pct).clamp(0.0, 100.0);
+            let reset_label = if b.resets_at > now_s {
+                format_reset_countdown(b.resets_at - now_s)
+            } else {
+                format_window_minutes(b.window_minutes)
+            };
+            AiUsageWindow {
+                label,
+                used_pct,
+                remaining_pct: rem_pct,
+                ring_fill: (rem_pct / 100.0).clamp(0.0, 1.0),
+                reset_label,
+            }
+        } else {
+            AiUsageWindow {
+                label,
+                used_pct: 0.0,
+                remaining_pct: 100.0,
+                ring_fill: 1.0,
+                reset_label: "Reset".to_string(),
+            }
+        }
+    };
+
+    let primary_b = CodexWindowBucket {
+        used_percent: snap.used_percent,
+        window_minutes: snap.window_minutes,
+        resets_at: snap.resets_at,
+    };
+
+    let (outer_w, inner_w) = if let Some(ref sec_b) = snap.secondary {
+        // Put longer window (7d/30d) on outer ring, shorter window (5h) on inner ring
+        if sec_b.window_minutes >= primary_b.window_minutes {
+            (to_window(sec_b), Some(to_window(&primary_b)))
+        } else {
+            (to_window(&primary_b), Some(to_window(sec_b)))
+        }
+    } else {
+        // Single-window subscription (e.g. Free 30-day monthly plan without 5h bucket)
+        (to_window(&primary_b), None)
+    };
+
+    let plan_clean = if snap.plan_type.trim().is_empty() {
+        String::new()
+    } else {
+        let mut chars = snap.plan_type.trim().chars();
+        match chars.next() {
+            Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str().to_ascii_lowercase()),
+            None => String::new(),
+        }
+    };
+    let win_summary = match &inner_w {
+        Some(inn) => format!("{} + {}", inn.label, outer_w.label),
+        None => outer_w.label.clone(),
+    };
+    let plan_label = if plan_clean.is_empty() {
+        win_summary.clone()
+    } else {
+        format!("{} · {}", plan_clean, win_summary)
+    };
+
+    let detail = match &inner_w {
+        Some(inn) => format!(
+            "{} · {}: {:.0}% ({}) · {}: {:.0}% ({})",
+            plan_label,
+            inn.label,
+            inn.remaining_pct,
+            inn.reset_label,
+            outer_w.label,
+            outer_w.remaining_pct,
+            outer_w.reset_label
+        ),
+        None => format!(
+            "{} · {}: {:.0}% left · {}",
+            plan_label, outer_w.label, outer_w.remaining_pct, outer_w.reset_label
+        ),
+    };
+
+    let lead = inner_w.as_ref().unwrap_or(&outer_w);
+    AiLimitItem {
+        id: "codex".to_string(),
+        provider: "codex".to_string(),
+        label: "GPT / Codex".to_string(),
+        window: win_summary,
+        plan_label,
+        used_pct: lead.used_pct,
+        ring_fill: lead.ring_fill,
+        center_text: format!("{:.0}%", lead.remaining_pct),
+        reset_label: lead.reset_label.clone(),
+        detail,
+        installed: true,
+        outer_window: Some(outer_w),
+        inner_window: inner_w,
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -365,7 +570,10 @@ pub fn accumulate_claude_jsonl(
             .get("cache_read_input_tokens")
             .and_then(|x| x.as_u64())
             .unwrap_or(0);
-        let msg_tokens = inp.saturating_add(out).saturating_add(c_create).saturating_add(c_read);
+        let msg_tokens = inp
+            .saturating_add(out)
+            .saturating_add(c_create)
+            .saturating_add(c_read);
 
         if dt_utc >= cut_5h {
             acc.tokens_5h = acc.tokens_5h.saturating_add(msg_tokens);
@@ -389,8 +597,6 @@ pub struct GeminiLocalUsage {
     pub has_agy: bool,
 }
 
-/// Parses epoch-millisecond `history.jsonl` files written by Antigravity CLI (`agy`) or Claude Code.
-/// Returns `(today_count, week_count)` in local calendar time.
 pub fn parse_epoch_ms_history_jsonl(
     content: &str,
     now_utc: DateTime<Utc>,
@@ -531,7 +737,79 @@ pub fn summarize_gemini_entries(
     out
 }
 
-async fn try_fetch_claude_oauth_quota(home: Option<&Path>) -> Option<OAuthCacheEntry> {
+pub fn parse_claude_oauth_usage_json(body: &Value, now_s: i64) -> Option<AiLimitItem> {
+    let parse_w = |key: &str, short_lbl: &str| -> Option<AiUsageWindow> {
+        let w = body.get(key)?;
+        let used_pct = (w.get("utilization")?.as_f64()? as f32).clamp(0.0, 100.0);
+        let rem_pct = (100.0 - used_pct).clamp(0.0, 100.0);
+        let resets_at = w
+            .get("resets_at")
+            .and_then(|x| x.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.timestamp());
+        let reset_label = match resets_at {
+            Some(ts) if ts > now_s => format_reset_countdown(ts - now_s),
+            _ => short_lbl.to_string(),
+        };
+        Some(AiUsageWindow {
+            label: short_lbl.to_string(),
+            used_pct,
+            remaining_pct: rem_pct,
+            ring_fill: (rem_pct / 100.0).clamp(0.0, 1.0),
+            reset_label,
+        })
+    };
+
+    let w_5h = parse_w("five_hour", "5h");
+    let w_7d = parse_w("seven_day", "7d").or_else(|| parse_w("seven_day_sonnet", "7d"));
+    let w_30d = parse_w("thirty_day", "30d").or_else(|| parse_w("monthly", "30d"));
+
+    let (outer_w, inner_w) = match (w_7d.or(w_30d), w_5h) {
+        (Some(out), Some(inn)) => (out, Some(inn)),
+        (Some(out), None) => (out, None),
+        (None, Some(inn)) => (inn, None),
+        (None, None) => return None,
+    };
+
+    let plan_label = match &inner_w {
+        Some(inn) => format!("{} + {}", inn.label, outer_w.label),
+        None => format!("{} only", outer_w.label),
+    };
+    let detail = match &inner_w {
+        Some(inn) => format!(
+            "Claude ({}) · {}: {:.0}% ({}) · {}: {:.0}% ({})",
+            plan_label,
+            inn.label,
+            inn.remaining_pct,
+            inn.reset_label,
+            outer_w.label,
+            outer_w.remaining_pct,
+            outer_w.reset_label
+        ),
+        None => format!(
+            "Claude ({}) · {}: {:.0}% left · {}",
+            plan_label, outer_w.label, outer_w.remaining_pct, outer_w.reset_label
+        ),
+    };
+    let lead = inner_w.as_ref().unwrap_or(&outer_w);
+    Some(AiLimitItem {
+        id: "claude".to_string(),
+        provider: "claude".to_string(),
+        label: "Claude".to_string(),
+        window: plan_label.clone(),
+        plan_label,
+        used_pct: lead.used_pct,
+        ring_fill: lead.ring_fill,
+        center_text: format!("{:.0}%", lead.remaining_pct),
+        reset_label: lead.reset_label.clone(),
+        detail,
+        installed: true,
+        outer_window: Some(outer_w),
+        inner_window: inner_w,
+    })
+}
+
+async fn try_fetch_claude_oauth_quota(home: Option<&Path>) -> Option<ClaudeOAuthSnapshot> {
     let now_s = now_unix_secs();
     if let Ok(g) = oauth_cache().lock() {
         if let Some(cached) = g.as_ref() {
@@ -559,7 +837,7 @@ async fn try_fetch_claude_oauth_quota(home: Option<&Path>) -> Option<OAuthCacheE
     }
 
     let cl = reqwest::Client::builder()
-        .user_agent("SelaBar/0.3.1")
+        .user_agent("SelaBar/0.3.2")
         .timeout(Duration::from_secs(6))
         .build()
         .ok()?;
@@ -574,39 +852,34 @@ async fn try_fetch_claude_oauth_quota(home: Option<&Path>) -> Option<OAuthCacheE
         return None;
     }
     let body: Value = resp.json().await.ok()?;
-    let (win_key, win_label) = if body
-        .get("five_hour")
-        .and_then(|w| w.get("utilization"))
-        .is_some()
-    {
-        ("five_hour", "5 jam")
-    } else if body
-        .get("seven_day")
-        .and_then(|w| w.get("utilization"))
-        .is_some()
-    {
-        ("seven_day", "Mingguan")
-    } else {
-        return None;
+    let extract = |key: &str, lbl: &str| -> Option<ClaudeOAuthWindow> {
+        let w = body.get(key)?;
+        let used_pct = (w.get("utilization")?.as_f64()? as f32).clamp(0.0, 100.0);
+        let resets_at_secs = w
+            .get("resets_at")
+            .and_then(|x| x.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.timestamp().max(0) as u64);
+        Some(ClaudeOAuthWindow {
+            used_pct,
+            resets_at_secs,
+            label: lbl.to_string(),
+        })
     };
-    let w = body.get(win_key)?;
-    let used_pct = w.get("utilization")?.as_f64()? as f32;
-    let resets_at_secs = w
-        .get("resets_at")
-        .and_then(|x| x.as_str())
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| d.timestamp().max(0) as u64);
 
-    let entry = OAuthCacheEntry {
+    let snap = ClaudeOAuthSnapshot {
         fetched_at_secs: now_s,
-        used_pct: used_pct.clamp(0.0, 100.0),
-        resets_at_secs,
-        window_label: win_label.to_string(),
+        five_hour: extract("five_hour", "5h"),
+        seven_day: extract("seven_day", "7d").or_else(|| extract("seven_day_sonnet", "7d")),
+        monthly: extract("thirty_day", "30d").or_else(|| extract("monthly", "30d")),
     };
-    if let Ok(mut g) = oauth_cache().lock() {
-        *g = Some(entry.clone());
+    if snap.five_hour.is_none() && snap.seven_day.is_none() && snap.monthly.is_none() {
+        return None;
     }
-    Some(entry)
+    if let Ok(mut g) = oauth_cache().lock() {
+        *g = Some(snap.clone());
+    }
+    Some(snap)
 }
 
 fn collect_claude_local(home: Option<&Path>) -> (bool, ClaudeLocalUsage) {
@@ -740,7 +1013,9 @@ fn collect_gemini_local(home: Option<&Path>) -> (bool, GeminiLocalUsage) {
     (true, summary)
 }
 
-pub fn parse_agy_usage_json(raw: &str, now_secs: i64) -> Option<Vec<AiLimitItem>> {
+/// Parses `agy usage --json` into a single unified concentric `AiLimitItem` (`id = "agy"`),
+/// automatically adapting when only weekly or only 5h buckets are present on the user's plan.
+pub fn parse_agy_usage_json(raw: &str, now_secs: i64) -> Option<AiLimitItem> {
     let v: Value = serde_json::from_str(raw.trim()).ok()?;
     let groups = v
         .get("command")
@@ -784,27 +1059,20 @@ pub fn parse_agy_usage_json(raw: &str, now_secs: i64) -> Option<Vec<AiLimitItem>
                 }
             }
             match (p5, pw) {
-                (Some(a), Some(b)) => format!(" · Claude/GPT 5j: {}% · 7h: {}%", a, b),
+                (Some(a), Some(b)) => format!(" · 3P 5h: {}% · 7d: {}%", a, b),
                 _ => String::new(),
             }
         })
         .unwrap_or_default();
 
-    let mut out = Vec::new();
-    for (want_win, item_id, label, win_label, title_label) in [
-        ("5h", "agy_5h", "AGY 5h", "5 hours", "Antigravity 5h"),
-        ("weekly", "agy_weekly", "AGY 7d", "Weekly", "Antigravity Weekly"),
-    ] {
-        let Some(b) = buckets.iter().find(|b| {
+    let extract_bucket = |want_win: &str, short_lbl: &str, full_lbl: &str| -> Option<AiUsageWindow> {
+        let b = buckets.iter().find(|b| {
             b.get("window").and_then(|x| x.as_str()) == Some(want_win)
                 || b.get("id")
                     .and_then(|x| x.as_str())
                     .map(|s| s.ends_with(want_win))
                     .unwrap_or(false)
-        }) else {
-            continue;
-        };
-
+        })?;
         let rem_frac = b
             .get("remaining_fraction")
             .and_then(|x| x.as_f64())
@@ -812,7 +1080,6 @@ pub fn parse_agy_usage_json(raw: &str, now_secs: i64) -> Option<Vec<AiLimitItem>
             .clamp(0.0, 1.0) as f32;
         let rem_pct = (rem_frac * 100.0).clamp(0.0, 100.0);
         let used_pct = (100.0 - rem_pct).clamp(0.0, 100.0);
-
         let reset_ts = b
             .get("reset_time")
             .and_then(|x| x.as_str())
@@ -824,78 +1091,382 @@ pub fn parse_agy_usage_json(raw: &str, now_secs: i64) -> Option<Vec<AiLimitItem>
         } else if rem_pct >= 99.5 {
             "Full".to_string()
         } else {
-            win_label.to_string()
+            full_lbl.to_string()
         };
-
-        let detail = format!(
-            "{}: {:.0}% left · {}{}",
-            title_label, rem_pct, reset_label, third_party_note
-        );
-        out.push(AiLimitItem {
-            id: item_id.to_string(),
-            provider: item_id.to_string(),
-            label: label.to_string(),
-            window: win_label.to_string(),
+        Some(AiUsageWindow {
+            label: short_lbl.to_string(),
             used_pct,
+            remaining_pct: rem_pct,
             ring_fill: rem_frac,
-            center_text: format!("{:.0}%", rem_pct),
             reset_label,
-            detail,
-            installed: true,
-        });
+        })
+    };
+
+    let w_5h = extract_bucket("5h", "5h", "5 hours");
+    let w_wk = extract_bucket("weekly", "7d", "Weekly")
+        .or_else(|| extract_bucket("monthly", "30d", "Monthly"));
+
+    let (outer_w, inner_w) = match (w_wk, w_5h) {
+        (Some(out), Some(inn)) => (out, Some(inn)),
+        (Some(out), None) => (out, None),
+        (None, Some(inn)) => (inn, None),
+        (None, None) => return None,
+    };
+
+    let plan_label = match &inner_w {
+        Some(inn) => format!("{} + {}", inn.label, outer_w.label),
+        None => outer_w.label.clone(),
+    };
+    let detail = match &inner_w {
+        Some(inn) => format!(
+            "5h: {:.0}% ({}) · {}: {:.0}% ({}){}",
+            inn.remaining_pct,
+            inn.reset_label,
+            outer_w.label,
+            outer_w.remaining_pct,
+            outer_w.reset_label,
+            third_party_note
+        ),
+        None => format!(
+            "{}: {:.0}% left · {}{}",
+            outer_w.label, outer_w.remaining_pct, outer_w.reset_label, third_party_note
+        ),
+    };
+    let lead = inner_w.as_ref().unwrap_or(&outer_w);
+    Some(AiLimitItem {
+        id: "agy".to_string(),
+        provider: "agy".to_string(),
+        label: "Gemini / AGY".to_string(),
+        window: plan_label.clone(),
+        plan_label,
+        used_pct: lead.used_pct,
+        ring_fill: lead.ring_fill,
+        center_text: format!("{:.0}%", lead.remaining_pct),
+        reset_label: lead.reset_label.clone(),
+        detail,
+        installed: true,
+        outer_window: Some(outer_w),
+        inner_window: inner_w,
+    })
+}
+
+/// Runs a native CLI executable completely headlessly on Windows:
+/// - explicit `lpApplicationName` (never opens `cmd.exe` for `.exe`)
+/// - `CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED`
+/// - Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) to guarantee child cleanup
+/// - sanitized environment (`NO_COLOR=1`, `TERM=dumb`, `CI=1`, stripped `WT_SESSION`)
+fn run_hidden_cli_blocking(exe: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::io::Read;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{
+        CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT,
+        WAIT_OBJECT_0,
+    };
+    use windows::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows::Win32::System::Pipes::CreatePipe;
+    use windows::Win32::System::Threading::{
+        CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, WaitForSingleObject,
+        CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+        STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOW,
+    };
+
+    fn quote_arg(s: &str) -> String {
+        if !s.is_empty() && !s.contains([' ', '\t', '"']) {
+            return s.to_string();
+        }
+        let mut out = String::from("\"");
+        let mut bs = 0usize;
+        for ch in s.chars() {
+            if ch == '\\' {
+                bs += 1;
+            } else if ch == '"' {
+                out.push_str(&"\\".repeat(bs * 2 + 1));
+                out.push('"');
+                bs = 0;
+            } else {
+                out.push_str(&"\\".repeat(bs));
+                out.push(ch);
+                bs = 0;
+            }
+        }
+        out.push_str(&"\\".repeat(bs * 2));
+        out.push('"');
+        out
     }
 
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
+    let is_cmd = exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    if is_cmd {
+        // Refuse `.cmd`/`.bat` wrappers for background polling so cmd.exe / Windows Terminal can never flash.
+        return None;
+    }
+
+    let app_w: Vec<u16> = OsStr::new(exe.as_os_str())
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+
+    let mut cmdline = quote_arg(&exe.to_string_lossy());
+    for a in args {
+        cmdline.push(' ');
+        cmdline.push_str(&quote_arg(a));
+    }
+    let mut cmd_w: Vec<u16> = OsStr::new(&cmdline).encode_wide().chain(Some(0)).collect();
+    let nul_w: Vec<u16> = OsStr::new("NUL").encode_wide().chain(Some(0)).collect();
+
+    // Build UTF-16 environment block with NO_COLOR/TERM=dumb/CI=1 and without WT_SESSION
+    let mut env_pairs: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("WT_SESSION")
+                && !k.eq_ignore_ascii_case("WT_PROFILE_ID")
+                && !k.eq_ignore_ascii_case("NO_COLOR")
+                && !k.eq_ignore_ascii_case("TERM")
+                && !k.eq_ignore_ascii_case("CI")
+        })
+        .collect();
+    env_pairs.push(("NO_COLOR".to_string(), "1".to_string()));
+    env_pairs.push(("TERM".to_string(), "dumb".to_string()));
+    env_pairs.push(("CI".to_string(), "1".to_string()));
+    let mut env_w: Vec<u16> = Vec::new();
+    for (k, v) in env_pairs {
+        let entry = format!("{k}={v}");
+        env_w.extend(OsStr::new(&entry).encode_wide());
+        env_w.push(0);
+    }
+    env_w.push(0);
+
+    unsafe {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: true.into(),
+        };
+        let mut out_read = HANDLE::default();
+        let mut out_write = HANDLE::default();
+        if CreatePipe(&mut out_read, &mut out_write, Some(&sa), 0).is_err() {
+            return None;
+        }
+        let _ = SetHandleInformation(out_read, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+
+        let nul_in = CreateFileW(
+            PCWSTR(nul_w.as_ptr()),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            Some(&sa),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .ok();
+        let nul_err = CreateFileW(
+            PCWSTR(nul_w.as_ptr()),
+            FILE_GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            Some(&sa),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .ok();
+
+        let mut si = STARTUPINFOW::default();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.dwFlags = STARTF_USESHOWWINDOW
+            | STARTF_USESTDHANDLES
+            | windows::Win32::System::Threading::STARTUPINFOW_FLAGS(STARTF_FORCEOFFFEEDBACK);
+        si.wShowWindow = 0; // SW_HIDE
+        si.hStdOutput = out_write;
+        si.hStdInput = nul_in.unwrap_or(HANDLE::default());
+        si.hStdError = nul_err.unwrap_or(HANDLE::default());
+
+        let mut pi = PROCESS_INFORMATION::default();
+        let flags = PROCESS_CREATION_FLAGS(
+            CREATE_NO_WINDOW
+                | BELOW_NORMAL_PRIORITY_CLASS
+                | CREATE_SUSPENDED
+                | CREATE_UNICODE_ENVIRONMENT.0,
+        );
+        let created = CreateProcessW(
+            PCWSTR(app_w.as_ptr()),
+            Some(PWSTR(cmd_w.as_mut_ptr())),
+            None,
+            None,
+            true,
+            flags,
+            Some(env_w.as_ptr() as *const _),
+            PCWSTR::null(),
+            &si,
+            &mut pi,
+        );
+
+        let _ = CloseHandle(out_write);
+        if let Some(h) = nul_in {
+            let _ = CloseHandle(h);
+        }
+        if let Some(h) = nul_err {
+            let _ = CloseHandle(h);
+        }
+
+        if created.is_err() {
+            let _ = CloseHandle(out_read);
+            let _ = &mut cmdline;
+            return None;
+        }
+
+        // Attach to a kill-on-close Job Object before resuming so no orphaned child console/daemon lingers.
+        let job = CreateJobObjectW(None, PCWSTR::null()).ok();
+        if let Some(jh) = job {
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let _ = SetInformationJobObject(
+                jh,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            let _ = AssignProcessToJobObject(jh, pi.hProcess);
+        }
+        let _ = ResumeThread(pi.hThread);
+
+        let read_raw = out_read.0 as usize;
+        let reader = std::thread::spawn(move || {
+            let mut file = std::fs::File::from_raw_handle(read_raw as _);
+            let mut acc = Vec::new();
+            let _ = file.read_to_end(&mut acc);
+            acc
+        });
+
+        let wait_ms = timeout.as_millis().min(60_000) as u32;
+        let wait_res = WaitForSingleObject(pi.hProcess, wait_ms);
+        let ok = if wait_res == WAIT_OBJECT_0 {
+            let mut code = 1u32;
+            let _ = GetExitCodeProcess(pi.hProcess, &mut code);
+            code == 0
+        } else {
+            let _ = TerminateProcess(pi.hProcess, 1);
+            false
+        };
+
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+        if let Some(jh) = job {
+            let _ = CloseHandle(jh);
+        }
+
+        let bytes = reader.join().ok()?;
+        if ok {
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            None
+        }
     }
 }
 
-async fn try_fetch_agy_usage(force_refresh: bool) -> Option<Vec<AiLimitItem>> {
+async fn try_fetch_agy_usage(force_refresh: bool, allow_spawn: bool) -> Option<AiLimitItem> {
     let now_s = now_unix_secs();
-    if !force_refresh {
-        if let Ok(g) = agy_cache().lock() {
-            if let Some((ts, items)) = g.as_ref() {
-                if now_s.saturating_sub(*ts) < AGY_CACHE_TTL_SECS && !items.is_empty() {
-                    return Some(items.clone());
+    if let Ok(g) = agy_cache().lock() {
+        if let Some(cached) = g.as_ref() {
+            if !force_refresh {
+                let ttl = if cached.item.is_some() {
+                    AGY_CACHE_TTL_SECS
+                } else {
+                    AGY_FAIL_BACKOFF_SECS
+                };
+                if now_s.saturating_sub(cached.attempted_at_secs) < ttl {
+                    return cached.item.clone();
                 }
+            }
+            if !allow_spawn {
+                return cached.item.clone();
             }
         }
     }
-
-    let agy_bin = find_binary_path(&["agy.exe", "agy.cmd", "agy"], Some(r"agy\bin\agy.exe"))?;
-    let mut cmd = tokio::process::Command::new(&agy_bin);
-    cmd.args(["usage", "--json"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
-
-    let output = tokio::time::timeout(Duration::from_secs(10), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
+    if !allow_spawn {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let parsed = parse_agy_usage_json(&stdout, now_s as i64)?;
-    if let Ok(mut g) = agy_cache().lock() {
-        *g = Some((now_s, parsed.clone()));
+
+    if AGY_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return agy_cache()
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|c| c.item.clone()));
     }
-    Some(parsed)
+
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            AGY_IN_FLIGHT.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = ResetGuard;
+
+    let Some(agy_bin) = find_binary_path(&["agy.exe"], Some(r"agy\bin\agy.exe")) else {
+        if let Ok(mut g) = agy_cache().lock() {
+            *g = Some(AgyCacheState {
+                attempted_at_secs: now_s,
+                item: None,
+            });
+        }
+        return None;
+    };
+
+    let stdout_opt = tokio::task::spawn_blocking(move || {
+        run_hidden_cli_blocking(&agy_bin, &["usage", "--json"], Duration::from_secs(10))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let parsed = stdout_opt.and_then(|s| parse_agy_usage_json(&s, now_s as i64));
+    if let Ok(mut g) = agy_cache().lock() {
+        // Preserve previous valid reading if a transient poll failed, while still applying backoff
+        let kept = parsed.clone().or_else(|| g.as_ref().and_then(|c| c.item.clone()));
+        *g = Some(AgyCacheState {
+            attempted_at_secs: now_s,
+            item: kept.clone(),
+        });
+        return kept;
+    }
+    parsed
 }
 
 pub async fn collect_ai_usage() -> Vec<AiLimitItem> {
-    collect_ai_usage_with_options(false).await
+    collect_ai_usage_with_options(false, true).await
 }
 
 pub async fn collect_ai_usage_fresh() -> Vec<AiLimitItem> {
-    collect_ai_usage_with_options(true).await
+    collect_ai_usage_with_options(true, true).await
 }
 
-pub async fn collect_ai_usage_with_options(force_refresh: bool) -> Vec<AiLimitItem> {
+pub async fn collect_ai_usage_for_settings(
+    show_ai_usage: bool,
+    hidden_limits: &[String],
+) -> Vec<AiLimitItem> {
+    let allow_agy = show_ai_usage && !hidden_limits.iter().any(|h| h == "agy");
+    collect_ai_usage_with_options(false, allow_agy).await
+}
+
+pub async fn collect_ai_usage_with_options(
+    force_refresh: bool,
+    allow_agy_spawn: bool,
+) -> Vec<AiLimitItem> {
     let home = user_home();
     let home_clone = home.clone();
 
@@ -907,71 +1478,243 @@ pub async fn collect_ai_usage_with_options(force_refresh: bool) -> Vec<AiLimitIt
             collect_gemini_local(h),
         )
     });
-    let agy_fut = try_fetch_agy_usage(force_refresh);
-    let (local_res, agy_items_opt) = tokio::join!(local_fut, agy_fut);
+    let agy_fut = try_fetch_agy_usage(force_refresh, allow_agy_spawn);
+    let (local_res, agy_item_opt) = tokio::join!(local_fut, agy_fut);
     let (claude_res, codex_res, gemini_res) = local_res.unwrap_or_default();
+    let now_s = now_unix_secs() as i64;
 
-    // Claude Code
+    // 1. Antigravity / Gemini (unified single provider item)
+    let (gemini_installed, gemini_local) = gemini_res;
+    let agy_item = if let Some(item) = agy_item_opt {
+        item
+    } else if !gemini_installed {
+        AiLimitItem {
+            id: "agy".to_string(),
+            provider: "agy".to_string(),
+            label: "Gemini / AGY".to_string(),
+            window: "Daily".to_string(),
+            plan_label: "Not installed".to_string(),
+            used_pct: 0.0,
+            ring_fill: 0.0,
+            center_text: "-".to_string(),
+            reset_label: "Not installed".to_string(),
+            detail: "Antigravity / Gemini CLI not detected".to_string(),
+            installed: false,
+            outer_window: None,
+            inner_window: None,
+        }
+    } else if gemini_local.reqs_today > 0 {
+        let used_pct =
+            (gemini_local.reqs_today as f32 / GEMINI_DAILY_REQ_LIMIT * 100.0).clamp(0.0, 100.0);
+        let rem_pct = (100.0 - used_pct).clamp(0.0, 100.0);
+        let outer = AiUsageWindow {
+            label: "Daily".to_string(),
+            used_pct,
+            remaining_pct: rem_pct,
+            ring_fill: (rem_pct / 100.0).clamp(0.05, 1.0),
+            reset_label: format!("{}/1k day", gemini_local.reqs_today),
+        };
+        AiLimitItem {
+            id: "agy".to_string(),
+            provider: "agy".to_string(),
+            label: "Gemini / AGY".to_string(),
+            window: "Daily".to_string(),
+            plan_label: "Daily".to_string(),
+            used_pct,
+            ring_fill: outer.ring_fill,
+            center_text: format!("{:.0}%", rem_pct),
+            reset_label: outer.reset_label.clone(),
+            detail: format!(
+                "Daily · Today: {} req ({} tok) · 7d: {} tok",
+                gemini_local.reqs_today,
+                fmt_compact_tokens(gemini_local.tokens_today),
+                fmt_compact_tokens(gemini_local.tokens_week)
+            ),
+            installed: true,
+            outer_window: Some(outer),
+            inner_window: None,
+        }
+    } else {
+        let outer = AiUsageWindow {
+            label: "Daily".to_string(),
+            used_pct: 0.0,
+            remaining_pct: 100.0,
+            ring_fill: 1.0,
+            reset_label: "Ready".to_string(),
+        };
+        AiLimitItem {
+            id: "agy".to_string(),
+            provider: "agy".to_string(),
+            label: "Gemini / AGY".to_string(),
+            window: "Daily".to_string(),
+            plan_label: if gemini_local.has_agy {
+                "Antigravity".to_string()
+            } else {
+                "Daily".to_string()
+            },
+            used_pct: 0.0,
+            ring_fill: 1.0,
+            center_text: "100%".to_string(),
+            reset_label: "Ready".to_string(),
+            detail: "Antigravity / Gemini terdeteksi · Belum ada request hari ini".to_string(),
+            installed: true,
+            outer_window: Some(outer),
+            inner_window: None,
+        }
+    };
+
+    // 2. OpenAI Codex / GPT (unified single provider item with smart plan auto-detection)
+    let (codex_installed, codex_snap) = codex_res;
+    let codex_item = if !codex_installed {
+        AiLimitItem {
+            id: "codex".to_string(),
+            provider: "codex".to_string(),
+            label: "GPT / Codex".to_string(),
+            window: "Quota".to_string(),
+            plan_label: "Not installed".to_string(),
+            used_pct: 0.0,
+            ring_fill: 0.0,
+            center_text: "-".to_string(),
+            reset_label: "Not installed".to_string(),
+            detail: "OpenAI Codex CLI not detected".to_string(),
+            installed: false,
+            outer_window: None,
+            inner_window: None,
+        }
+    } else if let Some(snap) = codex_snap {
+        build_codex_limit_item(&snap, now_s)
+    } else {
+        let outer = AiUsageWindow {
+            label: "Quota".to_string(),
+            used_pct: 0.0,
+            remaining_pct: 100.0,
+            ring_fill: 0.0,
+            reset_label: "Ready".to_string(),
+        };
+        AiLimitItem {
+            id: "codex".to_string(),
+            provider: "codex".to_string(),
+            label: "GPT / Codex".to_string(),
+            window: "Local".to_string(),
+            plan_label: "Detected".to_string(),
+            used_pct: 0.0,
+            ring_fill: 0.0,
+            center_text: "Ready".to_string(),
+            reset_label: "Detected".to_string(),
+            detail: "OpenAI Codex CLI detected · No rate-limit data yet".to_string(),
+            installed: true,
+            outer_window: Some(outer),
+            inner_window: None,
+        }
+    };
+
+    // 3. Claude Code (unified single provider item with smart plan auto-detection)
     let (claude_installed, claude_local) = claude_res;
     let claude_item = if !claude_installed {
         AiLimitItem {
             id: "claude".to_string(),
             provider: "claude".to_string(),
             label: "Claude".to_string(),
-            window: "5 hours".to_string(),
+            window: "5h + 7d".to_string(),
+            plan_label: "Not installed".to_string(),
             used_pct: 0.0,
             ring_fill: 0.0,
             center_text: "-".to_string(),
             reset_label: "Not installed".to_string(),
-            detail: "Claude Code not detected on this device".to_string(),
+            detail: "Claude Code not detected".to_string(),
             installed: false,
+            outer_window: None,
+            inner_window: None,
         }
     } else if let Some(oauth) = try_fetch_claude_oauth_quota(home.as_deref()).await {
-        let now_s = now_unix_secs() as i64;
-        let reset = oauth
-            .resets_at_secs
-            .map(|r| format_reset_countdown(r as i64 - now_s))
-            .unwrap_or_else(|| oauth.window_label.clone());
-        let rem_pct = (100.0 - oauth.used_pct).clamp(0.0, 100.0);
-        let detail = if claude_local.tokens_today > 0 {
-            format!(
-                "{:.0}% left ({:.0}% used · {}) · Today {} tok ({} msg)",
-                rem_pct,
-                oauth.used_pct,
-                oauth.window_label,
-                fmt_compact_tokens(claude_local.tokens_today),
-                claude_local.msgs_today
-            )
-        } else {
-            format!(
-                "{:.0}% left ({}) · {}",
-                rem_pct, oauth.window_label, reset
-            )
+        let to_win = |w: &ClaudeOAuthWindow| -> AiUsageWindow {
+            let rem = (100.0 - w.used_pct).clamp(0.0, 100.0);
+            let reset = w
+                .resets_at_secs
+                .map(|r| format_reset_countdown(r as i64 - now_s))
+                .unwrap_or_else(|| w.label.clone());
+            AiUsageWindow {
+                label: w.label.clone(),
+                used_pct: w.used_pct,
+                remaining_pct: rem,
+                ring_fill: (rem / 100.0).clamp(0.0, 1.0),
+                reset_label: reset,
+            }
+        };
+        let long_w = oauth.seven_day.as_ref().or(oauth.monthly.as_ref()).map(to_win);
+        let short_w = oauth.five_hour.as_ref().map(to_win);
+        let (outer_w, inner_w) = match (long_w, short_w) {
+            (Some(out), Some(inn)) => (out, Some(inn)),
+            (Some(out), None) => (out, None),
+            (None, Some(inn)) => (inn, None),
+            (None, None) => (
+                AiUsageWindow {
+                    label: "Quota".to_string(),
+                    used_pct: 0.0,
+                    remaining_pct: 100.0,
+                    ring_fill: 1.0,
+                    reset_label: "Ready".to_string(),
+                },
+                None,
+            ),
+        };
+        let plan_label = match &inner_w {
+            Some(inn) => format!("{} + {}", inn.label, outer_w.label),
+            None => format!("{} only", outer_w.label),
+        };
+        let detail = match &inner_w {
+            Some(inn) => format!(
+                "{} · {}: {:.0}% ({}) · {}: {:.0}% ({})",
+                plan_label,
+                inn.label,
+                inn.remaining_pct,
+                inn.reset_label,
+                outer_w.label,
+                outer_w.remaining_pct,
+                outer_w.reset_label
+            ),
+            None => format!(
+                "{} · {}: {:.0}% left · {}",
+                plan_label, outer_w.label, outer_w.remaining_pct, outer_w.reset_label
+            ),
+        };
+        let lead = inner_w.as_ref().unwrap_or(&outer_w);
+        AiLimitItem {
+            id: "claude".to_string(),
+            provider: "claude".to_string(),
+            label: "Claude".to_string(),
+            window: plan_label.clone(),
+            plan_label,
+            used_pct: lead.used_pct,
+            ring_fill: lead.ring_fill,
+            center_text: format!("{:.0}%", lead.remaining_pct),
+            reset_label: lead.reset_label.clone(),
+            detail,
+            installed: true,
+            outer_window: Some(outer_w),
+            inner_window: inner_w,
+        }
+    } else if claude_local.tokens_5h > 0 {
+        let pct = (claude_local.tokens_5h as f32 / CLAUDE_5H_REF_TOKENS * 100.0).clamp(4.0, 100.0);
+        let rem = (100.0 - pct).clamp(0.0, 100.0);
+        let tok_s = fmt_compact_tokens(claude_local.tokens_5h);
+        let outer = AiUsageWindow {
+            label: "5h".to_string(),
+            used_pct: pct,
+            remaining_pct: rem,
+            ring_fill: (rem / 100.0).clamp(0.10, 0.96),
+            reset_label: format!("{} tok", tok_s),
         };
         AiLimitItem {
             id: "claude".to_string(),
             provider: "claude".to_string(),
             label: "Claude".to_string(),
-            window: oauth.window_label,
-            used_pct: oauth.used_pct,
-            ring_fill: (rem_pct / 100.0).clamp(0.0, 1.0),
-            center_text: format!("{:.0}%", rem_pct),
-            reset_label: reset,
-            detail,
-            installed: true,
-        }
-    } else if claude_local.tokens_5h > 0 {
-        let pct = (claude_local.tokens_5h as f32 / CLAUDE_5H_REF_TOKENS * 100.0).clamp(4.0, 100.0);
-        let tok_s = fmt_compact_tokens(claude_local.tokens_5h);
-        AiLimitItem {
-            id: "claude".to_string(),
-            provider: "claude".to_string(),
-            label: "Claude".to_string(),
-            window: "5 hours".to_string(),
+            window: "5h (local)".to_string(),
+            plan_label: "Local 5h".to_string(),
             used_pct: pct,
-            ring_fill: (1.0 - pct / 100.0).clamp(0.15, 0.95),
-            center_text: tok_s.clone(),
-            reset_label: format!("5h · {} msg", claude_local.msgs_5h),
+            ring_fill: outer.ring_fill,
+            center_text: format!("{:.0}%", rem),
+            reset_label: outer.reset_label.clone(),
             detail: format!(
                 "Detected · 5h: {} tok ({} msg) · Today: {} tok",
                 tok_s,
@@ -979,237 +1722,35 @@ pub async fn collect_ai_usage_with_options(force_refresh: bool) -> Vec<AiLimitIt
                 fmt_compact_tokens(claude_local.tokens_today)
             ),
             installed: true,
-        }
-    } else if claude_local.tokens_today > 0 || claude_local.msgs_today > 0 {
-        let center_text = if claude_local.tokens_today > 0 {
-            fmt_compact_tokens(claude_local.tokens_today)
-        } else {
-            format!("{}p", claude_local.msgs_today)
-        };
-        let detail = if claude_local.tokens_today > 0 {
-            format!(
-                "Detected · Today: {} tok ({} msg)",
-                fmt_compact_tokens(claude_local.tokens_today),
-                claude_local.msgs_today
-            )
-        } else {
-            format!(
-                "Detected · Today: {} prompts in Claude Code",
-                claude_local.msgs_today
-            )
-        };
-        AiLimitItem {
-            id: "claude".to_string(),
-            provider: "claude".to_string(),
-            label: "Claude".to_string(),
-            window: "Today".to_string(),
-            used_pct: 4.0,
-            ring_fill: 0.90,
-            center_text,
-            reset_label: format!("{} msg", claude_local.msgs_today),
-            detail,
-            installed: true,
+            outer_window: Some(outer),
+            inner_window: None,
         }
     } else {
+        let outer = AiUsageWindow {
+            label: "Local".to_string(),
+            used_pct: 0.0,
+            remaining_pct: 100.0,
+            ring_fill: 0.0,
+            reset_label: "Ready".to_string(),
+        };
         AiLimitItem {
             id: "claude".to_string(),
             provider: "claude".to_string(),
             label: "Claude".to_string(),
             window: "Local".to_string(),
+            plan_label: "Detected".to_string(),
             used_pct: 0.0,
             ring_fill: 0.0,
             center_text: "Ready".to_string(),
             reset_label: "Detected".to_string(),
             detail: "Claude Code detected · No active session in the last 5h".to_string(),
             installed: true,
+            outer_window: Some(outer),
+            inner_window: None,
         }
     };
 
-    // OpenAI Codex CLI
-    let (codex_installed, codex_snap) = codex_res;
-    let codex_item = if !codex_installed {
-        AiLimitItem {
-            id: "codex".to_string(),
-            provider: "codex".to_string(),
-            label: "Codex".to_string(),
-            window: "Quota".to_string(),
-            used_pct: 0.0,
-            ring_fill: 0.0,
-            center_text: "-".to_string(),
-            reset_label: "Not installed".to_string(),
-            detail: "OpenAI Codex CLI not detected on this device".to_string(),
-            installed: false,
-        }
-    } else if let Some(snap) = codex_snap {
-        let now_s = now_unix_secs() as i64;
-        let win = format_window_minutes(snap.window_minutes);
-        if snap.resets_at > now_s {
-            let used_pct = (snap.used_percent as f32).clamp(0.0, 100.0);
-            let rem_pct = (100.0 - used_pct).clamp(0.0, 100.0);
-            let reset = format_reset_countdown(snap.resets_at - now_s);
-            let mut detail = if snap.total_tokens > 0 {
-                format!(
-                    "{:.0}% left ({:.0}% used · {} tok this session) · {} ({})",
-                    rem_pct,
-                    used_pct,
-                    fmt_compact_tokens(snap.total_tokens),
-                    reset,
-                    win
-                )
-            } else {
-                format!(
-                    "{:.0}% left ({:.0}% used · {}) · {}",
-                    rem_pct, used_pct, win, reset
-                )
-            };
-            if !snap.plan_type.is_empty() {
-                detail.push_str(&format!(" · {}", snap.plan_type));
-            }
-            AiLimitItem {
-                id: "codex".to_string(),
-                provider: "codex".to_string(),
-                label: "Codex".to_string(),
-                window: win,
-                used_pct,
-                ring_fill: (rem_pct / 100.0).clamp(0.0, 1.0),
-                center_text: format!("{:.0}%", rem_pct),
-                reset_label: reset,
-                detail,
-                installed: true,
-            }
-        } else {
-            AiLimitItem {
-                id: "codex".to_string(),
-                provider: "codex".to_string(),
-                label: "Codex".to_string(),
-                window: win,
-                used_pct: 0.0,
-                ring_fill: 1.0,
-                center_text: "100%".to_string(),
-                reset_label: "Reset".to_string(),
-                detail: format!(
-                    "Detected · 100% left (quota reset; last session {:.0}% used)",
-                    snap.used_percent
-                ),
-                installed: true,
-            }
-        }
-    } else {
-        AiLimitItem {
-            id: "codex".to_string(),
-            provider: "codex".to_string(),
-            label: "Codex".to_string(),
-            window: "Local".to_string(),
-            used_pct: 0.0,
-            ring_fill: 0.0,
-            center_text: "Ready".to_string(),
-            reset_label: "Detected".to_string(),
-            detail: "OpenAI Codex CLI detected · No rate-limit data yet".to_string(),
-            installed: true,
-        }
-    };
-
-    // Gemini CLI + Antigravity CLI (agy)
-    let (gemini_installed, gemini_local) = gemini_res;
-    let source_name = if gemini_local.has_agy && gemini_local.agy_reqs_today > 0 {
-        "Antigravity / Gemini"
-    } else if gemini_local.has_agy {
-        "Gemini & Antigravity CLI"
-    } else {
-        "Gemini CLI"
-    };
-    let gemini_item = if !gemini_installed {
-        AiLimitItem {
-            id: "gemini".to_string(),
-            provider: "gemini".to_string(),
-            label: "Gemini".to_string(),
-            window: "Daily".to_string(),
-            used_pct: 0.0,
-            ring_fill: 0.0,
-            center_text: "-".to_string(),
-            reset_label: "Not installed".to_string(),
-            detail: "Gemini CLI not detected on this device".to_string(),
-            installed: false,
-        }
-    } else if gemini_local.reqs_today > 0 {
-        let used_pct =
-            (gemini_local.reqs_today as f32 / GEMINI_DAILY_REQ_LIMIT * 100.0).clamp(0.0, 100.0);
-        let rem_pct = (100.0 - used_pct).clamp(0.0, 100.0);
-        let center_text = if used_pct >= 1.0 {
-            format!("{:.0}%", rem_pct)
-        } else {
-            format!("{}r", gemini_local.reqs_today)
-        };
-        let detail = if gemini_local.tokens_today > 0 {
-            format!(
-                "{} detected · Today: {} req ({} tok) · 7d: {} tok",
-                source_name,
-                gemini_local.reqs_today,
-                fmt_compact_tokens(gemini_local.tokens_today),
-                fmt_compact_tokens(gemini_local.tokens_week)
-            )
-        } else {
-            format!(
-                "{} detected · Today: {} prompts ({} in 7 days)",
-                source_name, gemini_local.reqs_today, gemini_local.reqs_week
-            )
-        };
-        AiLimitItem {
-            id: "gemini".to_string(),
-            provider: "gemini".to_string(),
-            label: "Gemini".to_string(),
-            window: "Daily".to_string(),
-            used_pct,
-            ring_fill: (rem_pct / 100.0).clamp(0.05, 1.0),
-            center_text,
-            reset_label: format!("{}/1k day", gemini_local.reqs_today),
-            detail,
-            installed: true,
-        }
-    } else {
-        let reset_label = if gemini_local.tokens_week > 0 {
-            format!("7h: {}", fmt_compact_tokens(gemini_local.tokens_week))
-        } else if gemini_local.reqs_week > 0 {
-            format!("7h: {}r", gemini_local.reqs_week)
-        } else {
-            "0/1k hr".to_string()
-        };
-        let detail = if gemini_local.tokens_week > 0 {
-            format!(
-                "{} terdeteksi · Hari ini 0 req · 7 hari: {} req ({} tok)",
-                source_name,
-                gemini_local.reqs_week,
-                fmt_compact_tokens(gemini_local.tokens_week)
-            )
-        } else if gemini_local.reqs_week > 0 {
-            format!(
-                "{} terdeteksi · Hari ini 0 req · 7 hari: {} prompt",
-                source_name, gemini_local.reqs_week
-            )
-        } else {
-            format!("{} terdeteksi · Hari ini belum ada request", source_name)
-        };
-        AiLimitItem {
-            id: "gemini".to_string(),
-            provider: "gemini".to_string(),
-            label: "Gemini".to_string(),
-            window: "Harian".to_string(),
-            used_pct: 0.0,
-            ring_fill: 0.0,
-            center_text: "Siap".to_string(),
-            reset_label,
-            detail,
-            installed: true,
-        }
-    };
-
-    if let Some(agy_items) = agy_items_opt {
-        let mut items = vec![claude_item, codex_item];
-        items.extend(agy_items);
-        items
-    } else {
-        vec![claude_item, codex_item, gemini_item]
-    }
+    vec![agy_item, codex_item, claude_item]
 }
 
 #[cfg(test)]
@@ -1218,81 +1759,52 @@ mod tests {
     use chrono::TimeZone;
 
     #[test]
-    fn parses_codex_token_count_rate_limits() {
-        let sample = r#"{"timestamp":"2026-10-19T08:06:57Z","payload":{"type":"session_meta"}}
-{"timestamp":"2026-10-19T08:15:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":12400}},"rate_limits":{"plan_type":"plus","primary":{"used_percent":79.0,"window_minutes":43200,"resets_at":1794883579}}}}
-{"timestamp":"2026-10-19T08:20:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":15800}},"rate_limits":{"plan_type":"plus","primary":{"used_percent":80.0,"window_minutes":300,"resets_at":1794883999}}}}"#;
-        let snap = parse_codex_session_jsonl(sample).expect("must parse codex rate_limits");
-        assert_eq!(snap.used_percent, 80.0);
-        assert_eq!(snap.window_minutes, 300);
-        assert_eq!(snap.resets_at, 1794883999);
-        assert_eq!(snap.total_tokens, 15800);
-        assert_eq!(snap.plan_type, "plus");
+    fn parses_codex_plus_dual_window_and_free_30d_plan() {
+        let now_s = 1_794_800_000i64;
+        let plus_sample = r#"{"timestamp":"2026-10-19T08:20:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":15800}},"rate_limits":{"plan_type":"plus","primary":{"used_percent":35.0,"window_minutes":300,"resets_at":1794809000},"secondary":{"used_percent":20.0,"window_minutes":10080,"resets_at":1795200000}}}}"#;
+        let snap_plus = parse_codex_session_jsonl(plus_sample).expect("must parse dual-window plus");
+        let item_plus = build_codex_limit_item(&snap_plus, now_s);
+        assert_eq!(item_plus.id, "codex");
+        assert!(item_plus.inner_window.is_some());
+        assert!(item_plus.outer_window.is_some());
+        assert_eq!(item_plus.inner_window.as_ref().unwrap().label, "5h");
+        assert_eq!(item_plus.outer_window.as_ref().unwrap().label, "7d");
+        assert!(item_plus.plan_label.contains("Plus"));
+
+        // ChatGPT/Codex Free: 30-day monthly window ONLY (no 5h inner ring!)
+        let free_sample = r#"{"timestamp":"2026-10-19T08:15:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":12400}},"rate_limits":{"plan_type":"free","primary":{"used_percent":79.0,"window_minutes":43200,"resets_at":1796883579}}}}"#;
+        let snap_free = parse_codex_session_jsonl(free_sample).expect("must parse free 30d");
+        let item_free = build_codex_limit_item(&snap_free, now_s);
+        assert!(item_free.inner_window.is_none());
+        assert_eq!(item_free.outer_window.as_ref().unwrap().label, "30d");
+        assert!(item_free.plan_label.contains("Free"));
     }
 
     #[test]
-    fn parses_claude_jsonl_dedup_and_skips_synthetic() {
-        let now_utc = Utc.with_ymd_and_hms(2026, 9, 2, 12, 0, 0).unwrap();
-        let today = now_utc.with_timezone(&Local).date_naive();
-        let ts_recent = (now_utc - ChronoDur::hours(1)).to_rfc3339();
-        let ts_today_old = (now_utc - ChronoDur::hours(7)).to_rfc3339();
+    fn parses_claude_oauth_dual_vs_weekly_only() {
+        let now_utc = Utc.with_ymd_and_hms(2026, 12, 4, 11, 0, 0).unwrap();
+        let r5 = (now_utc + ChronoDur::hours(3)).to_rfc3339();
+        let r7 = (now_utc + ChronoDur::days(4)).to_rfc3339();
 
-        let sample = format!(
-            "{}\n{}\n{}\n{}\n",
-            serde_json::json!({"type":"assistant","timestamp":ts_recent,"message":{"id":"m1","model":"claude-sonnet-4","usage":{"input_tokens":1000,"output_tokens":500,"cache_creation_input_tokens":200,"cache_read_input_tokens":300}}}),
-            serde_json::json!({"type":"assistant","timestamp":ts_recent,"message":{"id":"m1","model":"claude-sonnet-4","usage":{"input_tokens":1000,"output_tokens":500,"cache_creation_input_tokens":200,"cache_read_input_tokens":300}}}),
-            serde_json::json!({"type":"assistant","timestamp":ts_recent,"message":{"id":"m_syn","model":"<synthetic>","usage":{"input_tokens":9999,"output_tokens":9999}}}),
-            serde_json::json!({"type":"assistant","timestamp":ts_today_old,"message":{"id":"m2","model":"claude-sonnet-4","usage":{"input_tokens":400,"output_tokens":100}}})
-        );
-        let mut seen = HashSet::new();
-        let mut acc = ClaudeLocalUsage::default();
-        accumulate_claude_jsonl(&sample, now_utc, today, &mut seen, &mut acc);
-        assert_eq!(acc.msgs_5h, 1);
-        assert_eq!(acc.tokens_5h, 2000);
-        assert!(acc.tokens_today >= 2000);
+        let both = serde_json::json!({
+            "five_hour": { "utilization": 25.0, "resets_at": r5 },
+            "seven_day": { "utilization": 12.0, "resets_at": r7 }
+        });
+        let item_both = parse_claude_oauth_usage_json(&both, now_utc.timestamp()).unwrap();
+        assert_eq!(item_both.inner_window.as_ref().unwrap().label, "5h");
+        assert_eq!(item_both.outer_window.as_ref().unwrap().label, "7d");
+
+        // Claude Ultra / weekly-only plan without 5-hour limit
+        let weekly_only = serde_json::json!({
+            "seven_day": { "utilization": 40.0, "resets_at": r7 }
+        });
+        let item_wk = parse_claude_oauth_usage_json(&weekly_only, now_utc.timestamp()).unwrap();
+        assert!(item_wk.inner_window.is_none());
+        assert_eq!(item_wk.outer_window.as_ref().unwrap().label, "7d");
     }
 
     #[test]
-    fn parses_gemini_jsonl_dedup_by_message_id() {
-        let now_utc = Utc.with_ymd_and_hms(2026, 8, 26, 10, 0, 0).unwrap();
-        let today = now_utc.with_timezone(&Local).date_naive();
-        let ts = (now_utc - ChronoDur::minutes(30)).to_rfc3339();
-        let sample = format!(
-            "{}\n{}\n{}\n",
-            r#"{"sessionId":"s1","startTime":"2026-08-26T09:00:00Z"}"#,
-            serde_json::json!({"id":"g1","timestamp":ts,"type":"gemini","tokens":{"input":9000,"output":40,"total":9040}}),
-            serde_json::json!({"id":"g1","timestamp":ts,"type":"gemini","tokens":{"input":9000,"output":46,"total":9046},"toolCalls":[]})
-        );
-        let mut by_id = HashMap::new();
-        let mut anon = Vec::new();
-        collect_gemini_entries_from_str(&sample, &mut by_id, &mut anon);
-        let summary = summarize_gemini_entries(&by_id, &anon, now_utc, today);
-        assert_eq!(summary.reqs_today, 1);
-        assert_eq!(summary.tokens_today, 9046);
-        assert_eq!(summary.reqs_week, 1);
-    }
-
-    #[test]
-    fn parses_agy_epoch_ms_history_jsonl() {
-        let now_utc = Utc.with_ymd_and_hms(2026, 12, 4, 10, 45, 0).unwrap();
-        let today = now_utc.with_timezone(&Local).date_naive();
-        let ms_today = (now_utc - ChronoDur::minutes(4)).timestamp_millis();
-        let ms_3d_ago = (now_utc - ChronoDur::days(3)).timestamp_millis();
-        let ms_old = (now_utc - ChronoDur::days(12)).timestamp_millis();
-
-        let sample = format!(
-            "{}\n{}\n{}\n",
-            serde_json::json!({"display":"halo","timestamp":ms_today,"workspace":"C:\\Users\\Asus"}),
-            serde_json::json!({"display":"cek repo","timestamp":ms_3d_ago,"workspace":"D:\\work"}),
-            serde_json::json!({"display":"lama","timestamp":ms_old,"workspace":"D:\\old"})
-        );
-        let (today_cnt, week_cnt) = parse_epoch_ms_history_jsonl(&sample, now_utc, today);
-        assert_eq!(today_cnt, 1);
-        assert_eq!(week_cnt, 2);
-    }
-
-    #[test]
-    fn parses_agy_usage_json_5h_and_weekly() {
+    fn parses_agy_usage_json_unified_concentric() {
         let now_utc = Utc.with_ymd_and_hms(2026, 12, 4, 11, 0, 0).unwrap();
         let reset_5h = (now_utc + ChronoDur::hours(4) + ChronoDur::minutes(4)).to_rfc3339();
         let reset_wk = (now_utc + ChronoDur::days(6) + ChronoDur::hours(23)).to_rfc3339();
@@ -1307,25 +1819,16 @@ mod tests {
                             "buckets": [
                                 {
                                     "id": "gemini-weekly",
-                                    "name": "Weekly Limit Remaining",
                                     "window": "weekly",
                                     "remaining_fraction": 0.89616,
                                     "reset_time": reset_wk
                                 },
                                 {
                                     "id": "gemini-5h",
-                                    "name": "Five Hour Limit Remaining",
                                     "window": "5h",
                                     "remaining_fraction": 0.63565,
                                     "reset_time": reset_5h
                                 }
-                            ]
-                        },
-                        {
-                            "name": "Claude and GPT models",
-                            "buckets": [
-                                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"},
-                                {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"}
                             ]
                         }
                     ]
@@ -1334,27 +1837,33 @@ mod tests {
         })
         .to_string();
 
-        let items = parse_agy_usage_json(&sample, now_utc.timestamp()).expect("must parse agy usage json");
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].id, "agy_5h");
-        assert_eq!(items[0].label, "AGY 5h");
-        assert_eq!(items[0].center_text, "64%");
-        assert_eq!(items[0].reset_label, "Resets in 4h 4m");
-        assert!((items[0].ring_fill - 0.63565).abs() < 0.001);
-        assert!(items[0].used_pct > 36.0 && items[0].used_pct < 37.0);
-
-        assert_eq!(items[1].id, "agy_weekly");
-        assert_eq!(items[1].label, "AGY 7d");
-        assert_eq!(items[1].center_text, "90%");
-        assert_eq!(items[1].reset_label, "Resets in 6d 23h");
-        assert!((items[1].ring_fill - 0.89616).abs() < 0.001);
+        let item = parse_agy_usage_json(&sample, now_utc.timestamp()).expect("must parse agy");
+        assert_eq!(item.id, "agy");
+        let inn = item.inner_window.as_ref().unwrap();
+        let out = item.outer_window.as_ref().unwrap();
+        assert_eq!(inn.label, "5h");
+        assert_eq!(out.label, "7d");
+        assert!((inn.ring_fill - 0.63565).abs() < 0.001);
+        assert!((out.ring_fill - 0.89616).abs() < 0.001);
+        assert_eq!(inn.reset_label, "Resets in 4h 4m");
+        assert_eq!(out.reset_label, "Resets in 6d 23h");
     }
 
     #[test]
-    fn formats_windows_and_resets_cleanly() {
-        assert_eq!(format_window_minutes(300), "5 hours");
-        assert_eq!(format_window_minutes(43200), "4 weeks");
-        assert_eq!(format_reset_countdown(0), "Reset");
-        assert_eq!(format_reset_countdown(7500), "Resets in 2h 5m");
+    fn parses_claude_jsonl_dedup_and_skips_synthetic() {
+        let now_utc = Utc.with_ymd_and_hms(2026, 9, 2, 12, 0, 0).unwrap();
+        let today = now_utc.with_timezone(&Local).date_naive();
+        let ts_recent = (now_utc - ChronoDur::hours(1)).to_rfc3339();
+        let sample = format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({"type":"assistant","timestamp":ts_recent,"message":{"id":"m1","model":"claude-sonnet-4","usage":{"input_tokens":1000,"output_tokens":500}}}),
+            serde_json::json!({"type":"assistant","timestamp":ts_recent,"message":{"id":"m1","model":"claude-sonnet-4","usage":{"input_tokens":1000,"output_tokens":500}}}),
+            serde_json::json!({"type":"assistant","timestamp":ts_recent,"message":{"id":"m_syn","model":"<synthetic>","usage":{"input_tokens":9999,"output_tokens":9999}}})
+        );
+        let mut seen = HashSet::new();
+        let mut acc = ClaudeLocalUsage::default();
+        accumulate_claude_jsonl(&sample, now_utc, today, &mut seen, &mut acc);
+        assert_eq!(acc.msgs_5h, 1);
+        assert_eq!(acc.tokens_5h, 1500);
     }
 }

@@ -31,17 +31,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
+    GetWindowRect, IsIconic, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, TranslateMessage, UpdateLayeredWindow,
     UpdateLayeredWindowIndirect, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWLP_USERDATA, HTCLIENT,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, MA_NOACTIVATE, MSG, SWP_NOMOVE,
-    SWP_NOZORDER, SW_SHOWNOACTIVATE, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE, WINDOWPOS, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
-    WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, MA_NOACTIVATE, MSG, SC_MINIMIZE,
+    SIZE_MINIMIZED, SWP_NOMOVE, SWP_NOZORDER, SW_SHOWNOACTIVATE, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_VISIBLE,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -102,10 +103,24 @@ pub trait UiApp {
         canvas_h: f32,
         scale: f32,
     ) -> FrameDirectives;
+    fn take_open_settings_request(&mut self) -> bool {
+        false
+    }
+    fn render_settings_window(
+        &mut self,
+        _d2d: &mut D2dEngine,
+        _input: &UiInput,
+        _canvas_w: f32,
+        _canvas_h: f32,
+    ) -> (CursorKind, bool) {
+        (CursorKind::Arrow, false)
+    }
+    fn on_settings_window_closed(&mut self) {}
 }
 
-struct DibSurface {
-    mem_dc: HDC,
+#[derive(Default)]
+pub(crate) struct DibSurface {
+    pub(crate) mem_dc: HDC,
     bitmap: HBITMAP,
     old_obj: HGDIOBJ,
     w: u32,
@@ -113,7 +128,7 @@ struct DibSurface {
 }
 
 impl DibSurface {
-    fn ensure(&mut self, w: u32, h: u32) -> bool {
+    pub(crate) fn ensure(&mut self, w: u32, h: u32) -> bool {
         let w = w.max(1);
         let h = h.max(1);
         if self.w == w && self.h == h && !self.mem_dc.is_invalid() && !self.bitmap.is_invalid() {
@@ -176,9 +191,9 @@ impl Drop for DibSurface {
     }
 }
 
-struct WindowHost<A: UiApp> {
+pub(crate) struct WindowHost<A: UiApp> {
     hwnd: HWND,
-    app: A,
+    pub(crate) app: A,
     d2d: D2dEngine,
     dib: DibSurface,
     rx: Receiver<UiEvent>,
@@ -206,6 +221,10 @@ struct WindowHost<A: UiApp> {
 }
 
 impl<A: UiApp> WindowHost<A> {
+    pub(crate) fn on_settings_closed(&mut self) {
+        self.app.on_settings_window_closed();
+    }
+
     fn sync_ex_style(&self) {
         unsafe {
             let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
@@ -264,22 +283,24 @@ impl<A: UiApp> WindowHost<A> {
         visual_change
     }
 
-    fn handle_wake(&mut self) {
+    fn handle_wake(&mut self) -> bool {
         let changed = self.drain_events();
         if changed || self.dirty {
             self.tick_and_render();
         }
+        changed
     }
 
-    fn handle_timer(&mut self) {
+    fn handle_timer(&mut self) -> bool {
         let changed = self.drain_events();
         if !changed && !self.dirty && self.timer_ms >= 400 {
             let now_ms = (Instant::now() - self.start_time).as_millis() as u64;
             if !self.app.on_idle_tick(now_ms) {
-                return;
+                return false;
             }
         }
         self.tick_and_render();
+        changed
     }
 
     fn tick_and_render(&mut self) {
@@ -619,15 +640,27 @@ pub fn run_window<A: UiApp + 'static>(
             pending_file_drag: None,
         }));
 
-        let raw_ptr = Rc::into_raw(host.clone());
+        let settings_host = Rc::new(RefCell::new(
+            crate::ui::settings_window::SettingsWindowHost::new(hwnd, Rc::downgrade(&host))?,
+        ));
+        let bundle = Rc::new(WindowBundle {
+            main: host.clone(),
+            settings: settings_host.clone(),
+        });
+
+        let raw_ptr = Rc::into_raw(bundle.clone());
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetTimer(Some(hwnd), TIMER_RENDER_ID, 16, None);
         host.borrow_mut().tick_and_render();
+        sync_settings_window(&bundle, false);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_APP_TRAY_QUIT {
+                if let Ok(mut sh) = settings_host.try_borrow_mut() {
+                    sh.destroy();
+                }
                 let _ = DestroyWindow(hwnd);
                 break;
             }
@@ -635,7 +668,7 @@ pub fn run_window<A: UiApp + 'static>(
             DispatchMessageW(&msg);
         }
 
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WindowHost<A>>;
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowBundle<A>;
         if !ptr.is_null() {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Rc::from_raw(ptr));
@@ -644,8 +677,33 @@ pub fn run_window<A: UiApp + 'static>(
     Ok(())
 }
 
-unsafe fn host_from_hwnd<A: UiApp>(hwnd: HWND) -> Option<Rc<RefCell<WindowHost<A>>>> {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WindowHost<A>>;
+struct WindowBundle<A: UiApp + 'static> {
+    main: Rc<RefCell<WindowHost<A>>>,
+    settings: Rc<RefCell<crate::ui::settings_window::SettingsWindowHost<A>>>,
+}
+
+fn sync_settings_window<A: UiApp + 'static>(bundle: &WindowBundle<A>, events_changed: bool) {
+    let want_open = bundle
+        .main
+        .try_borrow_mut()
+        .ok()
+        .map(|mut h| h.app.take_open_settings_request())
+        .unwrap_or(false);
+    if want_open {
+        crate::ui::settings_window::SettingsWindowHost::show(&bundle.settings);
+    } else if events_changed {
+        if let Ok(sh) = bundle.settings.try_borrow() {
+            sh.invalidate();
+        }
+    }
+}
+
+unsafe fn host_from_hwnd<A: UiApp + 'static>(hwnd: HWND) -> Option<Rc<RefCell<WindowHost<A>>>> {
+    bundle_from_hwnd::<A>(hwnd).map(|b| Rc::clone(&b.main))
+}
+
+unsafe fn bundle_from_hwnd<A: UiApp + 'static>(hwnd: HWND) -> Option<Rc<WindowBundle<A>>> {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowBundle<A>;
     if ptr.is_null() {
         return None;
     }
@@ -731,8 +789,8 @@ unsafe extern "system" fn wnd_proc<A: UiApp + 'static>(
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
-            if let Some(rc) = host_from_hwnd::<A>(hwnd) {
-                if let Ok(mut h) = rc.try_borrow_mut() {
+            if let Some(bundle) = bundle_from_hwnd::<A>(hwnd) {
+                if let Ok(mut h) = bundle.main.try_borrow_mut() {
                     let scale = window_scale_factor(HwndHandle(hwnd.0 as isize)).max(0.5) as f32;
                     h.input.mouse_x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
                     h.input.mouse_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
@@ -741,12 +799,13 @@ unsafe extern "system" fn wnd_proc<A: UiApp + 'static>(
                     h.input.left_pressed = true;
                     h.tick_and_render();
                 }
+                sync_settings_window(&bundle, false);
             }
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            if let Some(rc) = host_from_hwnd::<A>(hwnd) {
-                if let Ok(mut h) = rc.try_borrow_mut() {
+            if let Some(bundle) = bundle_from_hwnd::<A>(hwnd) {
+                if let Ok(mut h) = bundle.main.try_borrow_mut() {
                     let scale = window_scale_factor(HwndHandle(hwnd.0 as isize)).max(0.5) as f32;
                     h.input.mouse_x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
                     h.input.mouse_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
@@ -754,6 +813,7 @@ unsafe extern "system" fn wnd_proc<A: UiApp + 'static>(
                     h.input.left_released = true;
                     h.tick_and_render();
                 }
+                sync_settings_window(&bundle, false);
             }
             return LRESULT(0);
         }
@@ -842,14 +902,31 @@ unsafe extern "system" fn wnd_proc<A: UiApp + 'static>(
             }
             return LRESULT(0);
         }
+        WM_SYSCOMMAND => {
+            if (wparam.0 & 0xFFF0) == SC_MINIMIZE as usize {
+                return LRESULT(0);
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        WM_SIZE => {
+            if wparam.0 == SIZE_MINIMIZED as usize || IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                sync_zorder_with_myfinder(HwndHandle(hwnd.0 as isize));
+                return LRESULT(0);
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
         WM_WINDOWPOSCHANGING => {
-            if IsWindowVisible(hwnd).as_bool() && lparam.0 != 0 {
+            if lparam.0 != 0 {
                 let wp = &mut *(lparam.0 as *mut WINDOWPOS);
                 if (wp.flags & SWP_NOZORDER).0 == 0 && wp.hwndInsertAfter != HWND_NOTOPMOST {
                     wp.hwndInsertAfter = HWND_TOPMOST;
                 }
                 if (wp.flags & SWP_NOMOVE).0 == 0 {
-                    if let Some(mon_top) = monitor_top_for_hwnd(HwndHandle(hwnd.0 as isize)) {
+                    // Never allow Windows iconic coordinates (-32000, -32000) to move the notch off-screen.
+                    if wp.x <= -10000 || wp.y <= -10000 {
+                        wp.flags |= SWP_NOMOVE;
+                    } else if let Some(mon_top) = monitor_top_for_hwnd(HwndHandle(hwnd.0 as isize)) {
                         if wp.y > mon_top {
                             wp.y = mon_top;
                         }
@@ -919,22 +996,33 @@ unsafe extern "system" fn wnd_proc<A: UiApp + 'static>(
             return LRESULT(0);
         }
         WM_APP_WAKE => {
-            if let Some(rc) = host_from_hwnd::<A>(hwnd) {
-                if let Ok(mut h) = rc.try_borrow_mut() {
-                    h.handle_wake();
-                }
+            if let Some(bundle) = bundle_from_hwnd::<A>(hwnd) {
+                let changed = if let Ok(mut h) = bundle.main.try_borrow_mut() {
+                    h.handle_wake()
+                } else {
+                    false
+                };
+                sync_settings_window(&bundle, changed);
             }
             return LRESULT(0);
         }
         WM_TIMER => {
-            if let Some(rc) = host_from_hwnd::<A>(hwnd) {
-                if let Ok(mut h) = rc.try_borrow_mut() {
-                    h.handle_timer();
-                }
+            if let Some(bundle) = bundle_from_hwnd::<A>(hwnd) {
+                let changed = if let Ok(mut h) = bundle.main.try_borrow_mut() {
+                    h.handle_timer()
+                } else {
+                    false
+                };
+                sync_settings_window(&bundle, changed);
             }
             return LRESULT(0);
         }
         WM_CLOSE => {
+            if let Some(bundle) = bundle_from_hwnd::<A>(hwnd) {
+                if let Ok(mut sh) = bundle.settings.try_borrow_mut() {
+                    sh.destroy();
+                }
+            }
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }

@@ -95,6 +95,8 @@ extern "system" {
     fn ClientToScreen(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
     fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut u32) -> u32;
     fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
+    fn IsIconic(hWnd: HWND) -> BOOL;
+    fn IsWindowVisible(hWnd: HWND) -> BOOL;
 }
 
 #[link(name = "kernel32")]
@@ -208,6 +210,8 @@ impl WindowWatcher {
         std::thread::spawn(move || {
             let mut cached_exam_open = false;
             let mut last_exam_scan = std::time::Instant::now() - Duration::from_secs(10);
+            let mut last_fg_hwnd: isize = 0;
+            let mut last_z_ping = std::time::Instant::now();
             loop {
                 std::thread::sleep(Duration::from_millis(450));
 
@@ -230,12 +234,30 @@ impl WindowWatcher {
                 let exam_open = cached_exam_open || fg_is_exam;
 
                 let hide = hide_fullscreen && fg.fullscreen && !exam_open;
+                let mut need_z_sync = false;
                 if hide {
                     if !is_hidden_clone.swap(true, Ordering::Relaxed) {
                         unsafe { ShowWindow(hwnd.0 as HWND, SW_HIDE); }
                     }
-                } else if is_hidden_clone.swap(false, Ordering::Relaxed) {
-                    unsafe { ShowWindow(hwnd.0 as HWND, SW_SHOWNOACTIVATE); }
+                } else {
+                    let was_hidden = is_hidden_clone.swap(false, Ordering::Relaxed);
+                    let raw_self = hwnd.0 as HWND;
+                    let unexpected_minimized_or_hidden = hwnd.is_valid()
+                        && unsafe { IsIconic(raw_self) != 0 || IsWindowVisible(raw_self) == 0 };
+                    if was_hidden || unexpected_minimized_or_hidden {
+                        unsafe { ShowWindow(raw_self, SW_SHOWNOACTIVATE); }
+                        need_z_sync = true;
+                    }
+                    if fg.hwnd_raw != 0 && fg.hwnd_raw != last_fg_hwnd {
+                        last_fg_hwnd = fg.hwnd_raw;
+                        need_z_sync = true;
+                    } else if last_z_ping.elapsed() >= Duration::from_secs(2) {
+                        need_z_sync = true;
+                    }
+                }
+
+                if need_z_sync && hwnd.is_valid() {
+                    last_z_ping = std::time::Instant::now();
                     let _ = unsafe {
                         windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                             Some(windows::Win32::Foundation::HWND(hwnd.0 as *mut _)),
@@ -289,54 +311,121 @@ unsafe fn process_name(pid: u32) -> String {
 }
 
 struct FgDetail {
+    hwnd_raw: isize,
     fullscreen: bool,
     exe: String,
+}
+
+pub fn is_excluded_fullscreen_window(class_name: &str, exe_name: &str) -> bool {
+    let class_excluded = matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "MyFinderApp"
+            | "SelaBarSettingsWnd"
+            | "XamlExplorerHostIslandWindow"
+            | "Windows.UI.Core.CoreWindow"
+            | "ForegroundStaging"
+            | "MultitaskingViewFrame"
+    ) || class_name.starts_with("MyDock")
+        || class_name.starts_with("MyFinder");
+    let exe_low = exe_name.trim().to_ascii_lowercase();
+    let exe_excluded = matches!(
+        exe_low.as_str(),
+        "explorer"
+            | "shellexperiencehost"
+            | "startmenuexperiencehost"
+            | "searchhost"
+            | "searchapp"
+            | "wallpaper32"
+            | "wallpaper64"
+            | "lively"
+            | "rainmeter"
+            | "seelen-ui"
+            | "yasb"
+            | "dock_64"
+            | "dock"
+            | "dockmod"
+            | "dockmod64"
+            | "mydockfinder"
+            | "myfinder"
+    );
+    class_excluded || exe_excluded
 }
 
 unsafe fn inspect_foreground_detail(self_hwnd: HwndHandle) -> FgDetail {
     let hwnd = GetForegroundWindow();
     if hwnd.is_null() {
-        return FgDetail { fullscreen: false, exe: String::new() };
+        return FgDetail {
+            hwnd_raw: 0,
+            fullscreen: false,
+            exe: String::new(),
+        };
     }
+    let hwnd_raw = hwnd as isize;
     if self_hwnd.is_valid() && hwnd == (self_hwnd.0 as HWND) {
-        return FgDetail { fullscreen: false, exe: "self".to_string() };
+        return FgDetail {
+            hwnd_raw,
+            fullscreen: false,
+            exe: "self".to_string(),
+        };
     }
 
     let mut title_buf = [0u16; 256];
     let title_len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), 256).max(0) as usize;
     let title = String::from_utf16_lossy(&title_buf[..title_len]);
-    if title == "SelaBar" || title == "DeskNotch" {
-        return FgDetail { fullscreen: false, exe: "self".to_string() };
-    }
-
     let mut class_buf = [0u16; 256];
     let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), 256).max(0) as usize;
     let class_name = String::from_utf16_lossy(&class_buf[..class_len]);
-    let is_shell = matches!(
-        class_name.as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "MyFinderApp"
-    ) || class_name.starts_with("MyDock")
-        || class_name.starts_with("MyFinder");
+    if title == "SelaBar"
+        || title == "DeskNotch"
+        || title == "SelaBar Settings"
+        || class_name == "SelaBarSettingsWnd"
+    {
+        return FgDetail {
+            hwnd_raw,
+            fullscreen: false,
+            exe: "self".to_string(),
+        };
+    }
 
     let h_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let self_same_monitor = if self_hwnd.is_valid() {
+        let self_mon = MonitorFromWindow(self_hwnd.0 as HWND, MONITOR_DEFAULTTONEAREST);
+        h_mon == self_mon
+    } else {
+        true
+    };
+
     let mut mi: MONITORINFO = std::mem::zeroed();
     mi.cb_size = std::mem::size_of::<MONITORINFO>() as u32;
 
     if GetMonitorInfoW(h_mon, &mut mi) == 0 {
-        return FgDetail { fullscreen: false, exe: String::new() };
+        return FgDetail {
+            hwnd_raw,
+            fullscreen: false,
+            exe: String::new(),
+        };
     }
+
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    let exe_name = process_name(pid);
+    let excluded_fullscreen = !self_same_monitor || is_excluded_fullscreen_window(&class_name, &exe_name);
 
     let mut rect: RECT = std::mem::zeroed();
     let mut is_fullscreen = false;
 
-    if !is_shell && GetWindowRect(hwnd, &mut rect) != 0 {
+    if !excluded_fullscreen && GetWindowRect(hwnd, &mut rect) != 0 {
         is_fullscreen = rect.left <= mi.rc_monitor.left + 2
             && rect.top <= mi.rc_monitor.top + 2
             && rect.right >= mi.rc_monitor.right - 2
             && rect.bottom >= mi.rc_monitor.bottom - 2;
     }
 
-    if !is_fullscreen && !is_shell {
+    if !is_fullscreen && !excluded_fullscreen {
         let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         let mut origin = POINT { x: 0, y: 0 };
         if GetClientRect(hwnd, &mut cr) != 0 && ClientToScreen(hwnd, &mut origin) != 0 {
@@ -354,19 +443,34 @@ unsafe fn inspect_foreground_detail(self_hwnd: HwndHandle) -> FgDetail {
         }
     }
 
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, &mut pid);
-    let exe_name = process_name(pid);
-    if matches!(
-        exe_name.as_str(),
-        "dock_64" | "dock" | "dockmod" | "dockmod64" | "mydockfinder" | "myfinder"
-    ) {
-        is_fullscreen = false;
-    }
-
     if exe_name.is_empty() && title.to_lowercase().contains("safe exam browser") {
-        return FgDetail { fullscreen: is_fullscreen, exe: EXAM_APPS[0].to_string() };
+        return FgDetail {
+            hwnd_raw,
+            fullscreen: is_fullscreen,
+            exe: EXAM_APPS[0].to_string(),
+        };
     }
 
-    FgDetail { fullscreen: is_fullscreen, exe: exe_name }
+    FgDetail {
+        hwnd_raw,
+        fullscreen: is_fullscreen,
+        exe: exe_name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_and_shell_hosts_are_excluded_from_fullscreen_hiding() {
+        assert!(is_excluded_fullscreen_window("WorkerW", "explorer"));
+        assert!(is_excluded_fullscreen_window("Progman", "explorer"));
+        assert!(is_excluded_fullscreen_window("SelaBarSettingsWnd", "selabar"));
+        assert!(is_excluded_fullscreen_window("Windows.UI.Core.CoreWindow", "startmenuexperiencehost"));
+        assert!(is_excluded_fullscreen_window("SDL_app", "wallpaper64"));
+        assert!(is_excluded_fullscreen_window("UnityWndClass", "lively"));
+        assert!(!is_excluded_fullscreen_window("Chrome_WidgetWin_1", "chrome"));
+        assert!(!is_excluded_fullscreen_window("Qt5152QWindowIcon", "vlc"));
+    }
 }

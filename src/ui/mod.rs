@@ -4,6 +4,7 @@ pub mod d2d;
 pub mod icons;
 pub mod particles;
 pub mod popups;
+pub mod settings_window;
 pub mod tabs;
 pub mod top_bar;
 pub mod widgets;
@@ -161,6 +162,9 @@ pub struct NotchApp {
 
     // Renderers & per-tab states
     hits: HitRegistry,
+    settings_hits: HitRegistry,
+    pending_open_settings: bool,
+    settings_window_open: bool,
     comp_renderer: CompanionRenderer,
     comp_state: CompanionState,
     particles: ParticleBuffers,
@@ -206,7 +210,11 @@ impl NotchApp {
         lyrics.load_offsets_from_store(&svc.store);
         let focus_total = (settings.focus_minutes.max(1) as u32) * 60;
         display::set_notch_ui_scale(settings.notch_scale());
+        if !settings.local_tts_dir.trim().is_empty() {
+            crate::voice::local_tts::set_custom_tts_dir(&settings.local_tts_dir);
+        }
         svc.voice.set_voice_preference(&settings.tts_voice);
+        svc.voice.set_noise_suppression(&settings.mic_noise_suppression);
 
         let init_island = settings.is_island();
         Self {
@@ -263,7 +271,10 @@ impl NotchApp {
             pinned: false,
             prev_open_before_approval: None,
             pending_approvals: VecDeque::new(),
-            popup: PopupState::None,
+            popup: PopupState::Welcome {
+                started_at_ms: 0,
+                expires_at_ms: 3_600,
+            },
             close_after_ms: None,
             pointer_x: -1000.0,
             pointer_y: -1000.0,
@@ -285,6 +296,9 @@ impl NotchApp {
             sp_br: Spring::new(if init_island { 15.0 } else { 14.0 }),
             sp_ear: Spring::new(if init_island { 0.0 } else { 8.0 }),
             hits: HitRegistry::new(),
+            settings_hits: HitRegistry::new(),
+            pending_open_settings: false,
+            settings_window_open: false,
             comp_renderer: CompanionRenderer::new(),
             comp_state: CompanionState::default(),
             particles: ParticleBuffers::new(),
@@ -299,11 +313,29 @@ impl NotchApp {
         }
     }
 
+    fn request_open_settings(&mut self, sec: Option<SettingsSection>) {
+        if let Some(s) = sec {
+            self.settings_state.section = s;
+            self.settings_state.voice_dropdown_open = false;
+            self.settings_state.model_dropdown_open = false;
+            self.settings_state.scroll.offset = 0.0;
+            self.settings_state.scroll.target = 0.0;
+        }
+        self.pending_open_settings = true;
+        self.settings_window_open = true;
+        self.is_open = false;
+        self.close_after_ms = None;
+        self.hits.focused_input = None;
+    }
+
     fn is_assistant_overlay_active(&self) -> bool {
         self.voice_live
             || matches!(
                 self.popup,
-                PopupState::Ask { .. } | PopupState::Voice { .. } | PopupState::Approval { .. }
+                PopupState::Ask { .. }
+                    | PopupState::Translate { .. }
+                    | PopupState::Voice { .. }
+                    | PopupState::Approval { .. }
             )
     }
 
@@ -315,6 +347,20 @@ impl NotchApp {
     }
 
     fn present_approval(&mut self, req: ApprovalRequest, arrived_ms: u64, now_ms: u64) {
+        let is_internal = self.svc.approval.has_pending(&req.id);
+        if is_internal {
+            if let PopupState::Ask {
+                inline_approval, ..
+            } = &mut self.popup
+            {
+                if self.settings.dn_extras_ai && !self.settings.dnd {
+                    std::thread::spawn(approval_gate::play_approval_chime);
+                }
+                self.svc.ask_ctrl.set_pending_approval(Some(req.id.clone()));
+                *inline_approval = Some(req);
+                return;
+            }
+        }
         if self.settings.dn_extras_ai && !self.settings.dnd {
             std::thread::spawn(approval_gate::play_approval_chime);
         }
@@ -353,6 +399,8 @@ impl NotchApp {
                 let prev_mins = self.settings.focus_minutes;
                 let prev_scale_tag = self.settings.notch_size.clone();
                 let prev_voice = self.settings.tts_voice.clone();
+                let prev_noise = self.settings.mic_noise_suppression.clone();
+                let prev_tts_dir = self.settings.local_tts_dir.clone();
                 self.settings = Settings::from_value(val);
                 if let Some(b) = self.svc.store.get("lyricsOnClosed").as_bool() {
                     self.settings.lyrics_on_closed = b;
@@ -361,8 +409,17 @@ impl NotchApp {
                     display::set_notch_ui_scale(self.settings.notch_scale());
                     display::sync_notch_window(self.svc.ui.get_hwnd(), &self.svc.store);
                 }
+                if self.settings.local_tts_dir != prev_tts_dir {
+                    crate::voice::local_tts::set_custom_tts_dir(&self.settings.local_tts_dir);
+                    self.svc.voice.rescan_local_tts();
+                }
                 if self.settings.tts_voice != prev_voice {
                     self.svc.voice.set_voice_preference(&self.settings.tts_voice);
+                }
+                if self.settings.mic_noise_suppression != prev_noise {
+                    self.svc
+                        .voice
+                        .set_noise_suppression(&self.settings.mic_noise_suppression);
                 }
                 self.svc.voice.hotkeys.reload_bindings(
                     crate::voice::hotkey::HotkeyBindings::from_settings(&self.settings),
@@ -372,6 +429,7 @@ impl NotchApp {
                     self.focus_total_sec = next_tot;
                     self.focus_remaining_sec = next_tot;
                 }
+                self.svc.bridge.sync(&self.svc);
             }
             "lyricsOnClosed" => {
                 if let Some(b) = val.as_bool() {
@@ -455,7 +513,7 @@ impl NotchApp {
                 &self.lyrics,
                 &self.music_state,
             ),
-            ActiveTab::Calendar => (520.0, 250.0),
+            ActiveTab::Calendar => (588.0, 268.0),
             ActiveTab::Conversation => (560.0, 308.0),
             ActiveTab::Notifs => (430.0, 260.0),
             ActiveTab::Settings => (644.0, 370.0),
@@ -987,11 +1045,24 @@ impl UiApp for NotchApp {
             UiEvent::AiApprovalRequested(req) => {
                 self.last_interaction_ms = now_ms;
                 let is_internal = self.svc.approval.has_pending(&req.id);
+                if is_internal && matches!(self.popup, PopupState::Ask { loading: true, .. }) {
+                    self.present_approval(req, now_ms, now_ms);
+                    return true;
+                }
+                if is_internal
+                    && !self.convo_thinking
+                    && !self.voice_live
+                    && !matches!(self.popup, PopupState::Ask { loading: true, .. })
+                    && self.svc.ask_ctrl.active_run_id() == 0
+                {
+                    let _ = self.svc.approval.respond(&req.id, "deny");
+                    return false;
+                }
                 let defer = should_defer_approval(
                     matches!(self.popup, PopupState::Approval { .. }),
                     is_internal,
                     self.is_voice_busy(),
-                    matches!(self.popup, PopupState::Ask { .. }),
+                    matches!(self.popup, PopupState::Ask { .. } | PopupState::Translate { .. }),
                 );
                 if defer {
                     self.pending_approvals.retain(|(r, _)| r.id != req.id);
@@ -1065,6 +1136,13 @@ impl UiApp for NotchApp {
                         }
                     }
                     if let PopupState::Ask {
+                        run_id,
+                        loading,
+                        ok,
+                        answer,
+                        harness_cmd,
+                        harness_running,
+                        harness_ok,
                         inline_approval,
                         ..
                     } = &mut self.popup
@@ -1074,6 +1152,24 @@ impl UiApp for NotchApp {
                                 self.svc.pipe.respond(&req.id, "deny");
                             }
                             self.svc.ask_ctrl.set_pending_approval(None);
+                        } else if *loading {
+                            self.svc.ask_ctrl.cancel_active(&self.svc.approval, &self.svc.pipe);
+                            self.popup_state.next_run_id += 1;
+                            *run_id = self.popup_state.next_run_id;
+                            *loading = false;
+                            *ok = true;
+                            *harness_running = false;
+                            if !harness_cmd.is_empty() && harness_ok.is_none() {
+                                *harness_ok = Some(false);
+                            }
+                            if answer.trim().is_empty() {
+                                *answer = crate::state::tr(
+                                    self.settings.is_id(),
+                                    "Stopped mid-task. Type a follow-up or press Esc again to close.",
+                                    "Dihentikan. Ketik lanjutan atau tekan Esc lagi untuk menutup.",
+                                )
+                                .to_string();
+                            }
                         } else {
                             self.svc.ask_ctrl.cancel_active(&self.svc.approval, &self.svc.pipe);
                             self.popup_state.next_run_id += 1;
@@ -1128,7 +1224,15 @@ impl UiApp for NotchApp {
                 // can never hijack Mode Ask while the user is typing.
                 self.voice_live = false;
                 self.svc.voice.cancel_all_voice();
+                // If an Ask run is currently in flight, keep its live progress/approval visible
+                // and focus the input instead of wiping it behind a collapsed strip.
+                if matches!(self.popup, PopupState::Ask { loading: true, .. }) {
+                    self.hits.focused_input = Some("input:popup_ask_inp".to_string());
+                    return true;
+                }
                 self.svc.ask_ctrl.cancel_active(&self.svc.approval, &self.svc.pipe);
+                self.pending_approvals
+                    .retain(|(r, _)| !self.svc.approval.has_pending(&r.id));
                 // Warm Spotlight installed-app index asynchronously so bare app lookups are instant.
                 self.svc.rt.spawn_blocking(|| {
                     let _ = system::list_installed_apps(false);
@@ -1138,9 +1242,11 @@ impl UiApp for NotchApp {
                 self.popup_state.ask_input.rich_paste = true;
                 self.popup_state.ask_attachments.clear();
                 self.popup_state.ask_scroll.offset = 0.0;
+                self.popup_state.next_run_id += 1;
+                let rid = self.popup_state.next_run_id;
                 self.hits.focused_input = Some("input:popup_ask_inp".to_string());
                 self.popup = PopupState::Ask {
-                    run_id: 0,
+                    run_id: rid,
                     query: String::new(),
                     loading: false,
                     ok: true,
@@ -1269,8 +1375,8 @@ impl UiApp for NotchApp {
                 if gen != 0 && gen != self.svc.voice.current_generation() {
                     return false;
                 }
-                // Never allow a late/stale Voice status event to overwrite an active Ask popup.
-                if matches!(self.popup, PopupState::Ask { .. }) {
+                // Never allow a late/stale Voice status event to overwrite an active Ask or Translate popup.
+                if matches!(self.popup, PopupState::Ask { .. } | PopupState::Translate { .. }) {
                     return false;
                 }
                 if gen == 0 && !self.voice_live && !matches!(self.popup, PopupState::Voice { .. }) {
@@ -1407,6 +1513,7 @@ impl UiApp for NotchApp {
                 self.settings_state.whisper_dl_stage.clear();
                 self.settings_state.whisper_dl_pct = if ok { 1.0 } else { 0.0 };
                 self.settings_state.whisper_dl_msg = msg.clone();
+                self.settings_state.refresh_whisper_cache();
                 if ok {
                     if matches!(self.popup, PopupState::WhisperSetup { .. }) {
                         self.popup = PopupState::None;
@@ -1441,8 +1548,40 @@ impl UiApp for NotchApp {
                     if *cur_id == run_id {
                         *loading = false;
                         *cur_ok = ok;
+                        let celebrate = ok && !text.trim().is_empty();
                         *answer = text;
                         *cur_prop = proposal;
+                        if celebrate {
+                            self.popup_state.ask_celebrate_until_ms = now_ms + 1_350;
+                            self.comp_state.laugh_until_ms = now_ms + 1_350;
+                        }
+                    }
+                }
+            }
+            UiEvent::TranslateResult {
+                req_id,
+                ok,
+                translated,
+                detected_lang,
+                provider,
+            } => {
+                if let PopupState::Translate {
+                    req_id: cur_id,
+                    loading,
+                    ok: cur_ok,
+                    output,
+                    detected_lang: cur_det,
+                    provider: cur_prov,
+                    ..
+                } = &mut self.popup
+                {
+                    if *cur_id == req_id {
+                        *loading = false;
+                        *cur_ok = ok;
+                        *output = translated;
+                        *cur_det = detected_lang;
+                        *cur_prov = provider;
+                        self.popup_state.translate_out_scroll.offset = 0.0;
                     }
                 }
             }
@@ -1486,9 +1625,156 @@ impl UiApp for NotchApp {
                 }
             }
 
-            UiEvent::RouterModelsResult { ok: _, models, msg } => {
-                self.settings_state.router_models = models;
+            UiEvent::RouterModelsResult {
+                provider,
+                ok: _,
+                models,
+                msg,
+            } => {
+                self.settings_state.ai_testing = false;
+                match provider.as_str() {
+                    "gemini" => {
+                        if !models.is_empty() {
+                            self.settings_state.gemini_models = models;
+                        }
+                    }
+                    "openai" => {
+                        if !models.is_empty() {
+                            self.settings_state.openai_models = models;
+                        }
+                    }
+                    _ => {
+                        if !models.is_empty() {
+                            self.settings_state.router_models = models;
+                        }
+                    }
+                }
                 self.settings_state.router_msg = msg;
+            }
+            UiEvent::OpenBotProbeResult { ok, agents, message } => {
+                self.settings_state.openbot_testing = false;
+                self.settings_state.openbot_online = Some(ok);
+                self.settings_state.openbot_agents = agents;
+                self.settings_state.openbot_msg = message;
+                let port = self.settings.bridge_server_port;
+                let ui = self.svc.ui.clone();
+                self.svc.rt.spawn_blocking(move || {
+                    let ws = crate::backend::integrations::read_openbot_workspace();
+                    let _ = crate::backend::integrations::read_openbot_mcp_connected(port);
+                    ui.send(UiEvent::OpenBotWorkspaceLoaded {
+                        agents: ws.agents,
+                        channels: ws.channels,
+                    });
+                });
+            }
+            UiEvent::OpenBotWorkspaceLoaded { agents, channels } => {
+                self.settings_state.ob_workspace_agents = agents.clone();
+                self.settings_state.ob_workspace_channels = channels.clone();
+                self.settings_state.ob_mcp_detected =
+                    crate::backend::integrations::read_openbot_mcp_connected(
+                        self.settings.bridge_server_port,
+                    );
+                self.convo_state.apply_openbot_workspace(
+                    agents,
+                    channels,
+                    self.settings.openbot_enabled,
+                    &self.settings.openbot_agent_id,
+                    &self.svc,
+                );
+            }
+            UiEvent::OpenBotHistoryLoaded {
+                target_key,
+                messages,
+            } => {
+                self.convo_state.ob_messages.insert(target_key, messages);
+                self.convo_state.scroll_pending_bottom = true;
+            }
+            UiEvent::OpenBotReplyArrived {
+                target_key,
+                message,
+            } => {
+                self.convo_state
+                    .ob_messages
+                    .entry(target_key)
+                    .or_default()
+                    .push(message);
+                self.convo_state.scroll_pending_bottom = true;
+            }
+            UiEvent::OpenBotTurnFinished { target_key, error } => {
+                if self.convo_state.ob_thinking_key.as_deref() == Some(target_key.as_str()) {
+                    self.convo_state.ob_thinking_key = None;
+                }
+                if let Some(err) = error {
+                    self.convo_state.ob_error = err;
+                }
+            }
+            UiEvent::AiWorkspaceDirPicked(dir) => {
+                self.settings_state.ai_dir_inp.set_text(&dir);
+                let mut m = serde_json::Map::new();
+                m.insert("aiWorkspaceDir".to_string(), serde_json::Value::String(dir));
+                self.svc.store.patch_settings(Some(&self.svc.ui), m);
+            }
+            UiEvent::AgentHooksSynced { ok: _, message } => {
+                self.settings_state.hooks_syncing = false;
+                self.settings_state.hooks_msg = message;
+                let st = crate::backend::agent_hooks::inspect_agent_hooks_status();
+                self.settings_state.hooks_status = st.summary_line();
+                self.settings_state.hooks_detail = st;
+            }
+            UiEvent::LocalTtsRescanned { count: _, message } => {
+                self.settings_state.local_tts_msg = message;
+            }
+            UiEvent::GcalAuthLinkReady { url, auto_opened } => {
+                self.settings_state.gcal_auth_url = url;
+                self.settings_state.gcal_msg = if auto_opened {
+                    "Browser dibuka. Kamu juga bisa salin link di bawah ke browser lain.".to_string()
+                } else {
+                    "Link login disalin! Tempel di browser pilihanmu, pilih akun Google, lalu Allow."
+                        .to_string()
+                };
+            }
+            UiEvent::GcalAuthDone { ok, email: _, message } => {
+                self.settings_state.gcal_busy = false;
+                self.settings_state.gcal_auth_url.clear();
+                self.settings_state.gcal_auth_cancel = None;
+                self.settings_state.gcal_msg = message;
+                if ok {
+                    self.cal_state.syncing = true;
+                }
+            }
+            UiEvent::GcalSyncDone { ok: _, count: _, message } => {
+                self.settings_state.gcal_busy = false;
+                self.cal_state.syncing = false;
+                if self.settings_state.gcal_msg.is_empty()
+                    || self.settings_state.gcal_msg.starts_with("Menyinkron")
+                    || self.settings_state.gcal_msg.starts_with("Sinkron")
+                {
+                    self.settings_state.gcal_msg = message;
+                }
+            }
+            UiEvent::OpenIntegrationSettings { target, open_guide } => {
+                match target.to_ascii_lowercase().as_str() {
+                    "gcal" | "google" | "gmail" | "calendar" => {
+                        self.request_open_settings(Some(SettingsSection::Integrations));
+                        self.settings_state.selected_integration =
+                            Some(crate::ui::tabs::settings::IntegrationPanel::GoogleCalendar);
+                        if open_guide {
+                            self.settings_state.gcal_show_guide = true;
+                        }
+                    }
+                    "openbot" => {
+                        self.request_open_settings(Some(SettingsSection::Integrations));
+                        self.settings_state.selected_integration =
+                            Some(crate::ui::tabs::settings::IntegrationPanel::OpenBot);
+                    }
+                    "assistant" | "apikey" | "soul" => {
+                        self.request_open_settings(Some(SettingsSection::Assistant));
+                    }
+                    _ => {
+                        self.request_open_settings(Some(SettingsSection::Integrations));
+                        self.settings_state.selected_integration = None;
+                    }
+                }
             }
             UiEvent::UpdateCheckDone { manual, outcome } => {
                 self.settings_state.update_checking = false;
@@ -1588,13 +1874,7 @@ impl UiApp for NotchApp {
             }
             UiEvent::OpenUpdateSettings => {
                 self.popup = PopupState::None;
-                self.hits.focused_input = None;
-                self.is_open = true;
-                self.active_tab = ActiveTab::Settings;
-                self.settings_state.section = SettingsSection::General;
-                self.settings_state.scroll.offset = 0.0;
-                self.settings_state.scroll.target = 0.0;
-                self.close_after_ms = None;
+                self.request_open_settings(Some(SettingsSection::General));
             }
 
             UiEvent::BatteryUpdated(b) => {
@@ -1615,10 +1895,11 @@ impl UiApp for NotchApp {
                 let changed = self.ai_limits != items;
                 self.ai_limits = items;
                 needs_redraw = changed
-                    && self.is_open
-                    && !self.popup.is_active()
-                    && ((self.active_tab == ActiveTab::Glance && self.settings.show_ai_usage)
-                        || self.active_tab == ActiveTab::Settings);
+                    && ((self.is_open
+                        && !self.popup.is_active()
+                        && self.active_tab == ActiveTab::Glance
+                        && self.settings.show_ai_usage)
+                        || self.settings_window_open);
             }
             UiEvent::PhotoPicked(val) => {
                 self.custom_photo = val.clone();
@@ -1939,7 +2220,10 @@ impl UiApp for NotchApp {
             || self.svc.voice.is_speaking()
             || matches!(
                 self.popup,
-                PopupState::Ask { .. } | PopupState::Voice { .. } | PopupState::Approval { .. }
+                PopupState::Ask { .. }
+                    | PopupState::Translate { .. }
+                    | PopupState::Voice { .. }
+                    | PopupState::Approval { .. }
             );
         let local_hour = chrono::Local::now().hour();
         let idle_ms = input.now_ms.saturating_sub(self.last_interaction_ms);
@@ -2006,8 +2290,7 @@ impl UiApp for NotchApp {
         // Target geometry dimensions (Notch top-flush vs Floating Dynamic Island)
         let is_island = self.settings.is_island();
         let is_ask_popup = matches!(self.popup, PopupState::Ask { .. });
-        // Ask popup always renders as a clean floating pill (Foto 1); in Island mode ALL shells/popups float as Islands.
-        let use_island_shell = is_island || is_ask_popup;
+        let use_island_shell = is_island;
 
         let mut island_base_h = 0.0_f32;
         if is_popup || !self.is_open || !is_island {
@@ -2021,15 +2304,22 @@ impl UiApp for NotchApp {
                 0.0
             } else {
                 match &self.popup {
-                    PopupState::Ask { .. } | PopupState::Voice { .. } => 8.0,
+                    PopupState::Ask { .. }
+                    | PopupState::Translate { .. }
+                    | PopupState::Voice { .. }
+                    | PopupState::Welcome { .. } => 8.0,
                     _ => 0.0,
                 }
             };
             let ty = if use_island_shell { 10.0 } else { 0.0 };
-            let br = if is_ask_popup && ph <= 56.0 {
+            let br = if use_island_shell && is_ask_popup && ph <= 56.0 {
                 ph * 0.5
             } else if is_ask_popup {
                 20.0
+            } else if matches!(self.popup, PopupState::Translate { .. }) {
+                if use_island_shell { 24.0 } else { 22.0 }
+            } else if matches!(self.popup, PopupState::Welcome { .. }) {
+                if use_island_shell { 26.0 } else { 24.0 }
             } else if use_island_shell {
                 26.0
             } else {
@@ -2154,10 +2444,12 @@ impl UiApp for NotchApp {
         let is_ai_popup = matches!(
             self.popup,
             PopupState::Ask { .. }
+                | PopupState::Translate { .. }
                 | PopupState::Voice { .. }
                 | PopupState::WhisperSetup { .. }
                 | PopupState::AgentCalendarAlert { .. }
                 | PopupState::Approval { .. }
+                | PopupState::Welcome { .. }
         );
         let is_chat_tab = self.is_open && !is_popup && self.active_tab == ActiveTab::Conversation;
         let glow = if self.voice_live || (is_chat_tab && self.convo_thinking) {
@@ -2304,10 +2596,10 @@ impl UiApp for NotchApp {
                     .unwrap_or((None, String::new()));
 
                     let full_prompt = if ocr_txt.is_empty() {
-                        "Lihat screenshot terlampir ini, jelaskan isinya atau bantu selesaikan masalahnya dalam Bahasa Indonesia.".to_string()
+                        "Lihat screenshot terlampir ini, jawab atau jelaskan langsung dalam Bahasa Indonesia memakai pengetahuan dasarmu (jangan mencari folder lokal atau mengontrol browser; jika gambar kurang jelas, minta user mengirim ulang yang lebih jelas).".to_string()
                     } else {
                         format!(
-                            "Lihat screenshot terlampir ini, jelaskan isinya atau bantu selesaikan masalahnya dalam Bahasa Indonesia.\n\n[Teks OCR dari screenshot]:\n{}",
+                            "Lihat screenshot terlampir ini, jawab atau jelaskan langsung dalam Bahasa Indonesia memakai pengetahuan dasarmu (jangan mencari folder lokal atau mengontrol browser; jika gambar kurang jelas, minta user mengirim ulang yang lebih jelas).\n\n[Teks OCR dari screenshot]:\n{}",
                             ocr_txt
                         )
                     };
@@ -2356,28 +2648,48 @@ impl UiApp for NotchApp {
                 self.close_after_ms = None;
             } else if pact.open_voice_settings {
                 self.popup = PopupState::None;
-                self.hits.focused_input = None;
-                self.is_open = true;
-                self.active_tab = ActiveTab::Settings;
-                self.settings_state.section = SettingsSection::Voice;
-                self.settings_state.scroll.offset = 0.0;
-                self.settings_state.scroll.target = 0.0;
-                self.close_after_ms = None;
+                self.request_open_settings(Some(SettingsSection::Voice));
             } else if pact.open_update_settings {
                 self.popup = PopupState::None;
-                self.hits.focused_input = None;
-                self.is_open = true;
-                self.active_tab = ActiveTab::Settings;
-                self.settings_state.section = SettingsSection::General;
-                self.settings_state.scroll.offset = 0.0;
-                self.settings_state.scroll.target = 0.0;
-                self.close_after_ms = None;
+                self.request_open_settings(Some(SettingsSection::General));
             } else if pact.open_calendar {
                 self.popup = PopupState::None;
                 self.hits.focused_input = None;
                 self.is_open = true;
                 self.active_tab = ActiveTab::Calendar;
                 self.close_after_ms = None;
+            } else if pact.switch_to_translate {
+                self.voice_live = false;
+                self.svc.voice.cancel_all_voice();
+                self.svc.ask_ctrl.cancel_active(&self.svc.approval, &self.svc.pipe);
+                if self.popup_state.translate_src.is_empty() {
+                    self.popup_state.translate_src = "auto".to_string();
+                }
+                if self.popup_state.translate_tgt.is_empty() {
+                    self.popup_state.translate_tgt = "id".to_string();
+                }
+                self.popup_state.translate_input.multiline = true;
+                self.popup_state.translate_input.top_align = true;
+                self.popup_state.translate_input.rich_paste = false;
+                self.popup_state.translate_input.max_chars = Some(800);
+                self.popup_state.translate_out_scroll.offset = 0.0;
+                self.hits.focused_input = Some("input:popup_translate_inp".to_string());
+                let pending = if self.popup_state.translate_input.text.trim().is_empty() {
+                    None
+                } else {
+                    Some(0)
+                };
+                self.popup = PopupState::Translate {
+                    req_id: self.popup_state.next_translate_id,
+                    src_lang: self.popup_state.translate_src.clone(),
+                    tgt_lang: self.popup_state.translate_tgt.clone(),
+                    detected_lang: None,
+                    output: String::new(),
+                    provider: "Google Translate".to_string(),
+                    loading: false,
+                    ok: true,
+                    pending_since_ms: pending,
+                };
             } else if pact.switch_to_ask {
                 self.voice_live = false;
                 self.svc.voice.cancel_all_voice();
@@ -2500,7 +2812,11 @@ impl UiApp for NotchApp {
                         input,
                     );
                     if let Some(tab) = act.switch_tab {
-                        self.active_tab = tab;
+                        if tab == ActiveTab::Settings {
+                            self.request_open_settings(None);
+                        } else {
+                            self.active_tab = tab;
+                        }
                     }
                     if act.toggle_focus {
                         self.focus_running = !self.focus_running;
@@ -2618,6 +2934,7 @@ impl UiApp for NotchApp {
                         tab_rect,
                         self.settings.is_24h(),
                         self.settings.is_id(),
+                        self.settings.gcal_enabled,
                         &self.calendar_events,
                         &self.reminders,
                         &mut self.cal_state,
@@ -2678,6 +2995,7 @@ impl UiApp for NotchApp {
                         &self.svc.store,
                         &self.svc.ui,
                         &self.svc.voice,
+                        &self.svc.bridge,
                         &self.svc.rt,
                         input,
                     );
@@ -2797,9 +3115,13 @@ impl UiApp for NotchApp {
             }
 
             if let Some(tab) = tb.select_tab {
-                self.active_tab = tab;
-                if tab == ActiveTab::Music {
-                    crate::backend::audio_out::refresh_outputs_async(&self.svc.rt, &self.svc.ui);
+                if tab == ActiveTab::Settings {
+                    self.request_open_settings(None);
+                } else {
+                    self.active_tab = tab;
+                    if tab == ActiveTab::Music {
+                        crate::backend::audio_out::refresh_outputs_async(&self.svc.rt, &self.svc.ui);
+                    }
                 }
             }
             if tb.toggle_pin {
@@ -2918,15 +3240,13 @@ impl UiApp for NotchApp {
         }
 
         if self.settings_state.recording_hotkey.is_some()
-            && (!self.is_open
-                || is_popup
-                || self.active_tab != ActiveTab::Settings
+            && (!self.settings_window_open
                 || self.settings_state.section != tabs::settings::SettingsSection::Voice)
         {
             self.settings_state.recording_hotkey = None;
             self.settings_state.hotkey_err.clear();
-            if self.hits.focused_input.as_deref() == Some("hotkey_capture") {
-                self.hits.focused_input = None;
+            if self.settings_hits.focused_input.as_deref() == Some("hotkey_capture") {
+                self.settings_hits.focused_input = None;
             }
             self.svc.voice.hotkeys.set_paused(false);
         }
@@ -2958,8 +3278,16 @@ impl UiApp for NotchApp {
 
         let ask_active_anim = matches!(
             self.popup,
-            PopupState::Ask { loading: true, .. } | PopupState::Ask { harness_running: true, .. }
-        );
+            PopupState::Ask { loading: true, .. }
+                | PopupState::Ask { harness_running: true, .. }
+                | PopupState::Translate { loading: true, .. }
+                | PopupState::Translate {
+                    pending_since_ms: Some(_),
+                    ..
+                }
+                | PopupState::Welcome { .. }
+        ) || (matches!(self.popup, PopupState::Ask { .. })
+            && input.now_ms < self.popup_state.ask_celebrate_until_ms);
         // Keep full 60 FPS (16ms) whenever the notch is open or a popup/spring/interaction is active
         // so tab transitions, card drawers, Reminder bell/springs, clock pulse, and particles stay fluid.
         let fast_anim = shown_open
@@ -3004,6 +3332,100 @@ impl UiApp for NotchApp {
             start_file_drag,
         }
     }
+
+    fn take_open_settings_request(&mut self) -> bool {
+        let req = self.pending_open_settings;
+        self.pending_open_settings = false;
+        req
+    }
+
+    fn on_settings_window_closed(&mut self) {
+        self.settings_window_open = false;
+        self.settings_hits.focused_input = None;
+        self.settings_state.voice_dropdown_open = false;
+        if self.settings_state.recording_hotkey.is_some() {
+            self.settings_state.recording_hotkey = None;
+            self.settings_state.hotkey_err.clear();
+            self.svc.voice.hotkeys.set_paused(false);
+        }
+    }
+
+    fn render_settings_window(
+        &mut self,
+        d2d: &mut D2dEngine,
+        input: &UiInput,
+        canvas_w: f32,
+        canvas_h: f32,
+    ) -> (crate::ui::widgets::CursorKind, bool) {
+        self.settings_window_open = true;
+        let full_rect = Rect::new(0.0, 0.0, canvas_w, canvas_h);
+        d2d.fill_rect(full_rect, Color::rgb(11, 12, 16));
+
+        let accent = crate::ui::d2d::Color::from_hex(self.settings.accent_hex());
+        self.settings_hits.begin(input);
+        let prev_nav = self.settings_state.nav_indicator_y;
+        let prev_scroll = self.settings_state.scroll.offset;
+        let prev_sec = self.settings_state.section;
+        let prev_asst = self.settings_state.assistant_card;
+        let prev_mdd = self.settings_state.model_dropdown_open;
+        let prev_mcm = self.settings_state.model_custom_mode;
+        let prev_vdd = self.settings_state.voice_dropdown_open;
+        let prev_ptab = self.settings_state.ai_provider_tab;
+        let prev_adv = self.settings_state.ob_show_advanced;
+        let prev_mcp = self.settings_state.ob_show_mcp_copy;
+        let prev_gcal_guide = self.settings_state.gcal_show_guide;
+        let prev_gcal_link = !self.settings_state.gcal_auth_url.is_empty();
+        let prev_sel_integ = self.settings_state.selected_integration;
+        draw_settings(
+            d2d,
+            &mut self.settings_hits,
+            full_rect,
+            &self.settings,
+            &self.custom_photo,
+            accent,
+            &self.ai_limits,
+            &self.hotkey_failures,
+            &mut self.settings_state,
+            &mut self.comp_renderer,
+            &self.svc.store,
+            &self.svc.ui,
+            &self.svc.voice,
+            &self.svc.bridge,
+            &self.svc.rt,
+            input,
+        );
+        draw_tooltip(d2d, &self.settings_hits, input.now_ms, canvas_w);
+        self.settings_hits.end(input);
+
+        let nav_moving = (self.settings_state.nav_indicator_y - prev_nav).abs() > 0.15;
+        let scroll_moving = (self.settings_state.scroll.offset - self.settings_state.scroll.target)
+            .abs()
+            > 0.25
+            || (self.settings_state.scroll.offset - prev_scroll).abs() > 0.25;
+        let layout_changed = self.settings_state.section != prev_sec
+            || self.settings_state.assistant_card != prev_asst
+            || self.settings_state.model_dropdown_open != prev_mdd
+            || self.settings_state.model_custom_mode != prev_mcm
+            || self.settings_state.voice_dropdown_open != prev_vdd
+            || self.settings_state.ai_provider_tab != prev_ptab
+            || self.settings_state.ob_show_advanced != prev_adv
+            || self.settings_state.ob_show_mcp_copy != prev_mcp
+            || self.settings_state.gcal_show_guide != prev_gcal_guide
+            || (!self.settings_state.gcal_auth_url.is_empty()) != prev_gcal_link
+            || self.settings_state.selected_integration != prev_sel_integ;
+        let anim = nav_moving
+            || scroll_moving
+            || layout_changed
+            || self.settings_hits.any_switch_animating()
+            || self.settings_state.mic_testing
+            || self.settings_state.whisper_dl_active
+            || self.settings_state.openbot_testing
+            || self.settings_state.hooks_syncing
+            || self.settings_state.gcal_busy
+            || self.settings_state.update_checking
+            || self.settings_state.update_downloading;
+        (self.settings_hits.active_cursor(), anim)
+    }
 }
 
 pub fn should_companion_sleep(
@@ -3037,6 +3459,10 @@ pub fn should_defer_approval(
     popup_is_ask: bool,
 ) -> bool {
     popup_is_approval || (!is_internal && (voice_busy || popup_is_ask))
+}
+
+pub fn ask_shell_uses_island(is_island_mode: bool) -> bool {
+    is_island_mode
 }
 
 #[cfg(test)]
@@ -3097,6 +3523,7 @@ mod tests {
             end_time: String::new(),
             end_at: 0,
             note: String::new(),
+            ..Default::default()
         };
         assert!(calendar_event_epoch_ms(&ev).is_some());
     }
@@ -3135,5 +3562,11 @@ mod tests {
         assert!(!should_defer_approval(false, true, true, false));
         // But queues if another ApprovalCard is currently on screen
         assert!(should_defer_approval(true, true, false, false));
+    }
+
+    #[test]
+    fn ask_mode_shell_follows_notch_or_island_mode() {
+        assert!(!ask_shell_uses_island(false));
+        assert!(ask_shell_uses_island(true));
     }
 }

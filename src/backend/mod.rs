@@ -1,12 +1,16 @@
+pub mod agent_hooks;
 pub mod ai_usage;
 pub mod approval_gate;
 pub mod audio_out;
+pub mod bridge_server;
 pub mod click_through;
 pub mod clipboard;
 pub mod crypto;
 pub mod display;
 pub mod drop_target;
+pub mod gcal;
 pub mod installer;
+pub mod integrations;
 pub mod logfile;
 pub mod lrc;
 pub mod notif;
@@ -18,6 +22,7 @@ pub mod screenshot;
 pub mod smtc;
 pub mod store;
 pub mod system;
+pub mod translate;
 pub mod ui_auto;
 pub mod updater;
 pub mod web;
@@ -140,6 +145,7 @@ pub struct BackendServices {
     pub voice: Arc<VoiceManager>,
     pub rt: tokio::runtime::Handle,
     pub ui: UiSender,
+    pub bridge: Arc<bridge_server::BridgeServerController>,
 }
 
 #[cfg(test)]

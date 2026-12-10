@@ -211,6 +211,7 @@ async fn request_user_approval(
         detail: detail.to_string(),
         cwd: String::new(),
         ts,
+        ..Default::default()
     };
     let s = svc.store.get_settings();
     if s.dn_extras_ai && !s.dnd {
@@ -242,6 +243,7 @@ pub async fn request_ask_inline_approval(
         detail: detail.to_string(),
         cwd: String::new(),
         ts,
+        ..Default::default()
     };
     let s = svc.store.get_settings();
     if s.dn_extras_ai && !s.dnd {
@@ -336,6 +338,7 @@ fn friendly_step_label(step: &PlanStep) -> String {
             format!("currency_rate {}->{}", from.to_uppercase(), to.to_uppercase())
         }
         "rate_usd_idr" => "rate_usd_idr".to_string(),
+        "selabar_integration" => format!("selabar_integration ({})", g("action")),
         "memory_save" => format!("memory_save \"{}\"", g("fact").chars().take(28).collect::<String>()),
         "memory_delete" => {
             let lbl = if !g("query").is_empty() { g("query") } else { g("id") };
@@ -773,6 +776,11 @@ pub(crate) fn step_needs_approval(step: &PlanStep, access_mode: &str) -> Option<
             Some(("Izinkan aksi AI?".to_string(), friendly_step_label(step)))
         }
         "calendar_list" | "todo_list" | "notifs_list" | "memory_list" => None,
+        "selabar_integration"
+            if matches!(g("action"), "status" | "open_settings") =>
+        {
+            None
+        }
         _ => Some(("Izinkan aksi AI?".to_string(), friendly_step_label(step))),
     }
 }
@@ -1285,7 +1293,12 @@ async fn execute_tool_ext(
                 at_iso: at_iso.clone(),
                 note: note.clone(),
             };
-            ask::accept_proposal_to_calendar(&svc.store, &svc.ui, &prop);
+            let saved_ev = ask::accept_proposal_to_calendar(&svc.store, &svc.ui, &prop);
+            let st_c = svc.store.clone();
+            let ui_c = svc.ui.clone();
+            svc.rt.spawn(async move {
+                crate::backend::gcal::push_create_event(st_c, ui_c, saved_ev).await;
+            });
             let note_info = if note.is_empty() {
                 String::new()
             } else {
@@ -1347,6 +1360,14 @@ async fn execute_tool_ext(
             if let Ok(v) = serde_json::to_value(&list) {
                 svc.store.set(Some(&svc.ui), "calendarEvents", v);
             }
+            if !updated.gcal_id.trim().is_empty() {
+                let st_c = svc.store.clone();
+                let ui_c = svc.ui.clone();
+                let ev_c = updated.clone();
+                svc.rt.spawn(async move {
+                    crate::backend::gcal::push_update_event(st_c, ui_c, ev_c).await;
+                });
+            }
             Ok(format!(
                 "Jadwal '{}' diperbarui ({} {}){}.",
                 updated.title,
@@ -1377,6 +1398,15 @@ async fn execute_tool_ext(
             let removed = list.remove(idx);
             if let Ok(v) = serde_json::to_value(&list) {
                 svc.store.set(Some(&svc.ui), "calendarEvents", v);
+            }
+            if !removed.gcal_id.trim().is_empty() {
+                let st_c = svc.store.clone();
+                let ui_c = svc.ui.clone();
+                let cid = removed.gcal_calendar_id.clone();
+                let gid = removed.gcal_id.clone();
+                svc.rt.spawn(async move {
+                    crate::backend::gcal::push_delete_event(st_c, ui_c, cid, gid).await;
+                });
             }
             Ok(format!("Jadwal '{}' ({} {}) dihapus.", removed.title, removed.date, removed.time))
         }
@@ -1558,9 +1588,148 @@ async fn execute_tool_ext(
                 .map(|s| s.to_string());
             ui_auto::desktop_act(action, app, target, text, key).await
         }
+        "selabar_integration" => {
+            let action = g_str("action");
+            match action.as_str() {
+                "status" => {
+                    let s = svc.store.get_settings();
+                    let hooks = crate::backend::agent_hooks::inspect_agent_hooks_status();
+                    let ob = crate::backend::integrations::probe_openbot(&svc.store).await;
+                    let mcp_connected =
+                        crate::backend::integrations::read_openbot_mcp_connected(s.bridge_server_port);
+                    let events: Vec<CalendarEvent> =
+                        serde_json::from_value(svc.store.get("calendarEvents")).unwrap_or_default();
+                    let gcal_count = events.iter().filter(|e| !e.gcal_id.trim().is_empty()).count();
+                    let has_cid = !s.gcal_client_id.trim().is_empty();
+                    let gem_ok = !svc.store.read_gemini_api_key(None).is_empty();
+                    let oai_ok = !svc.store.read_openai_api_key(None).is_empty();
+                    let rtr_ok = !s.dn_router_base_url.trim().is_empty();
+                    let bots_list = if ob.agents.is_empty() {
+                        "belum ada".to_string()
+                    } else {
+                        ob.agents
+                            .iter()
+                            .map(|(_, n)| n.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    Ok(format!(
+                        "Status Integrasi SelaBar:\n\
+                        - Google Calendar (Gmail): {} (akun: {}, Client ID terisi: {}, event tersinkron: {})\n\
+                        - OpenBot: diaktifkan={}, online={}, bot terdeteksi: {} (MCP port {}: {})\n\
+                        - Agent Hooks: {}\n\
+                        - API Key AI: Gemini={}, OpenAI/Groq={}, LocalRouter={}",
+                        if s.gcal_enabled { "Terhubung" } else { "Belum terhubung" },
+                        if s.gcal_account_email.trim().is_empty() { "-" } else { s.gcal_account_email.trim() },
+                        if has_cid { "ya" } else { "belum" },
+                        gcal_count,
+                        if s.openbot_enabled { "ya" } else { "tidak" },
+                        if ob.ok { "ya" } else { "tidak" },
+                        bots_list,
+                        s.bridge_server_port,
+                        if mcp_connected { "terdeteksi aktif" } else { "belum terpasang di OpenBot" },
+                        hooks.summary_line(),
+                        if gem_ok { "ya" } else { "belum" },
+                        if oai_ok { "ya" } else { "belum" },
+                        if rtr_ok { "ya" } else { "belum" },
+                    ))
+                }
+                "open_settings" => {
+                    let target = g_str("target");
+                    let target_eff = if target.is_empty() {
+                        "integrations".to_string()
+                    } else {
+                        target
+                    };
+                    let open_guide = args
+                        .get("open_guide")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    svc.ui.send(UiEvent::OpenIntegrationSettings {
+                        target: target_eff.clone(),
+                        open_guide,
+                    });
+                    Ok(format!(
+                        "Panel pengaturan '{}' sudah dibuka langsung di layar pengguna.",
+                        target_eff
+                    ))
+                }
+                "gcal_open_console" => {
+                    system::open_url_async("https://console.cloud.google.com/apis/credentials");
+                    svc.ui.send(UiEvent::OpenIntegrationSettings {
+                        target: "gcal".to_string(),
+                        open_guide: true,
+                    });
+                    Ok("Google Cloud Console sudah dibuka di browser bersama panel Google Calendar + Panduan Setup di SelaBar Settings.".to_string())
+                }
+                "gcal_generate_link" => {
+                    let s = svc.store.get_settings();
+                    let cid = s.gcal_client_id.trim().to_string();
+                    let csec = svc.store.read_gcal_client_secret(None);
+                    if cid.is_empty() {
+                        svc.ui.send(UiEvent::OpenIntegrationSettings {
+                            target: "gcal".to_string(),
+                            open_guide: true,
+                        });
+                        return Ok("Client ID Google belum diisi, jadi link login belum bisa dibuat. Saya sudah membuka panel Google Calendar + Panduan Setup di SelaBar Settings. Pandu pengguna membuat Desktop OAuth Client ID (aktifkan Google Calendar API, pilih Audience External + tambah email ke Test users, buat Desktop app Client ID) lalu tempel Client ID & Secret ke kotak yang terbuka.".to_string());
+                    }
+                    svc.ui.send(UiEvent::OpenIntegrationSettings {
+                        target: "gcal".to_string(),
+                        open_guide: false,
+                    });
+                    let st_c = svc.store.clone();
+                    let ui_c = svc.ui.clone();
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    svc.rt.spawn(async move {
+                        crate::backend::gcal::start_oauth_flow(
+                            st_c,
+                            ui_c,
+                            cid,
+                            csec,
+                            false,
+                            cancel_flag,
+                        )
+                        .await;
+                    });
+                    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                    Ok("Link login Google Calendar sudah dibuat dan disalin ke clipboard pengguna! Arahkan pengguna untuk paste (Ctrl+V) di browser tempat akun Google mereka login, pilih akun, lalu klik Allow — SelaBar akan otomatis tersambung.".to_string())
+                }
+                "gcal_sync" => {
+                    match crate::backend::gcal::sync_events(&svc.store, &svc.ui).await {
+                        Ok(cnt) => Ok(format!("Google Calendar berhasil disinkronkan ({} event).", cnt)),
+                        Err(e) => Err(e),
+                    }
+                }
+                "openbot_enable" => {
+                    let mut m = serde_json::Map::new();
+                    m.insert("openbotEnabled".to_string(), Value::Bool(true));
+                    m.insert("bridgeServerEnabled".to_string(), Value::Bool(true));
+                    svc.store.patch_settings(Some(&svc.ui), m);
+                    svc.ui.send(UiEvent::OpenIntegrationSettings {
+                        target: "openbot".to_string(),
+                        open_guide: false,
+                    });
+                    let ob = crate::backend::integrations::probe_openbot(&svc.store).await;
+                    let s = svc.store.get_settings();
+                    let mcp_ok =
+                        crate::backend::integrations::read_openbot_mcp_connected(s.bridge_server_port);
+                    Ok(format!(
+                        "OpenBot & MCP Bridge diaktifkan dan panel OpenBot dibuka. {} Status MCP di OpenBot: {}.",
+                        ob.message,
+                        if mcp_ok { "sudah terpasang ✓" } else { "salin URL & Header MCP dari panel OpenBot yang terbuka lalu tempel di OpenBot -> MCP Servers -> HTTP" }
+                    ))
+                }
+                _ => Err("action selabar_integration tidak dikenali".to_string()),
+            }
+        }
         "shell" => {
             let cmd = g_str("cmd");
-            let res = system::run_sandboxed_shell_cancellable(&cmd, cancel).await;
+            let ws_dir = {
+                let d = svc.store.get_settings().ai_workspace_dir;
+                let t = d.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            };
+            let res = system::run_sandboxed_shell_in_dir(&cmd, ws_dir, cancel).await;
             if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                 let out = res.get("out").and_then(|v| v.as_str()).unwrap_or("").trim();
                 if out.is_empty() {
@@ -2043,6 +2212,103 @@ pub fn format_attachment_summary(attachments: &[PastedAttachment]) -> String {
         .join(" ")
 }
 
+const MAX_WEB_SEARCHES_PER_TURN: usize = 2;
+const MAX_WEB_FETCHES_PER_TURN: usize = 2;
+
+pub fn user_explicitly_requested_file_ops(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    [
+        "cari file",
+        "search file",
+        "folder",
+        "direktori",
+        "downloads",
+        "download ",
+        "desktop",
+        "documents",
+        "baca file",
+        "read file",
+        "hapus file",
+        "delete file",
+        "convert",
+        "konversi",
+        "kompres",
+        "resize",
+        "simpan ke",
+        "save to",
+        "powershell",
+        "terminal",
+        "cmd",
+        "jalankan perintah",
+        "run command",
+        "c:\\",
+        "d:\\",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+pub fn user_explicitly_requested_browser_or_desktop(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    [
+        "browser",
+        "chrome",
+        "edge",
+        "msedge",
+        "firefox",
+        "zen",
+        "buka tab",
+        "buka situs",
+        "buka web",
+        "buka link",
+        "buka url",
+        "buka aplikasi",
+        "buka app",
+        "open app",
+        "open tab",
+        "klik",
+        "click",
+        "isi form",
+        "fill form",
+        "submit",
+        "scroll",
+        "youtube",
+        "whatsapp",
+        "wa web",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+pub fn should_block_tool_for_image_qa(
+    used_images: bool,
+    user_text: &str,
+    tool_name: &str,
+) -> Option<&'static str> {
+    if !used_images {
+        return None;
+    }
+    if matches!(
+        tool_name,
+        "browser_snapshot" | "browser_act" | "desktop_snapshot" | "desktop_act" | "open_tab" | "open_app"
+    ) && !user_explicitly_requested_browser_or_desktop(user_text)
+    {
+        return Some(
+            "DIBLOKIR: Pengguna hanya bertanya soal dari gambar terlampir dan tidak meminta mengontrol browser atau layar. Jawab langsung dari gambar & pengetahuan dasarmu, atau jika gambar kurang jelas minta pengguna kirim ulang foto/teks yang lebih jelas.",
+        );
+    }
+    if matches!(
+        tool_name,
+        "search_file" | "read_file" | "delete_file" | "shell"
+    ) && !user_explicitly_requested_file_ops(user_text)
+    {
+        return Some(
+            "DIBLOKIR: Pengguna tidak meminta mencari folder/file atau menjalankan perintah shell. Jawab langsung dari gambar terlampir dan pengetahuan dasarmu.",
+        );
+    }
+    None
+}
+
 async fn build_user_message_with_attachments(
     svc: &BackendServices,
     text: &str,
@@ -2054,19 +2320,30 @@ async fn build_user_message_with_attachments(
 
     let atts = attachments.to_vec();
     let ocr_opt = svc.ocr.clone();
+    let include_img_path = user_explicitly_requested_file_ops(text);
     let (manifest, image_urls) = tokio::task::spawn_blocking(move || {
         use base64::Engine as _;
         let mut lines = vec!["[Lampiran dari pengguna]:".to_string()];
         let mut imgs: Vec<String> = Vec::new();
         for att in &atts {
-            let kind_lbl = match att.kind {
-                AttachmentKind::Image => "IMG",
-                AttachmentKind::File => "FILE",
-            };
-            lines.push(format!(
-                "- [{}] {} (path: {}, size: {} bytes)",
-                kind_lbl, att.name, att.path, att.size_bytes
-            ));
+            match att.kind {
+                AttachmentKind::Image => {
+                    if include_img_path {
+                        lines.push(format!(
+                            "- [IMG] {} (path: {}, size: {} bytes)",
+                            att.name, att.path, att.size_bytes
+                        ));
+                    } else {
+                        lines.push(format!("- [IMG] {}", att.name));
+                    }
+                }
+                AttachmentKind::File => {
+                    lines.push(format!(
+                        "- [FILE] {} (path: {}, size: {} bytes)",
+                        att.name, att.path, att.size_bytes
+                    ));
+                }
+            }
             match att.kind {
                 AttachmentKind::Image => {
                     if imgs.len() < 4 {
@@ -2288,7 +2565,29 @@ pub async fn handle_text_command_detailed(
     silent: bool,
     surface: RouterSurface,
 ) -> ExecutionOutput {
-    execute_command_inner(svc, text, &[], silent, surface, None, None, None).await
+    execute_command_inner(svc, text, &[], silent, surface, None, None, None, false).await
+}
+
+/// Executes a command directly via SelaBar's local intents/AI without delegating back to
+/// external OpenBot or Muse VM webhooks (prevents recursion from incoming `/mcp` & `/webhook`).
+pub async fn handle_text_command_direct(
+    svc: &BackendServices,
+    text: &str,
+    silent: bool,
+) -> String {
+    execute_command_inner(
+        svc,
+        text,
+        &[],
+        silent,
+        RouterSurface::General,
+        None,
+        None,
+        None,
+        true,
+    )
+    .await
+    .text
 }
 
 pub async fn handle_text_command_with_attachments(
@@ -2298,7 +2597,7 @@ pub async fn handle_text_command_with_attachments(
     silent: bool,
     surface: RouterSurface,
 ) -> ExecutionOutput {
-    execute_command_inner(svc, text, attachments, silent, surface, None, None, None).await
+    execute_command_inner(svc, text, attachments, silent, surface, None, None, None, false).await
 }
 
 pub async fn handle_text_command_for_session(
@@ -2310,7 +2609,18 @@ pub async fn handle_text_command_for_session(
     session_id: Option<String>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> ExecutionOutput {
-    execute_command_inner(svc, text, attachments, silent, surface, None, session_id, cancel).await
+    execute_command_inner(
+        svc,
+        text,
+        attachments,
+        silent,
+        surface,
+        None,
+        session_id,
+        cancel,
+        false,
+    )
+    .await
 }
 
 pub async fn run_ask_harness(svc: &BackendServices, run_id: u64, text: &str) {
@@ -2352,6 +2662,7 @@ pub async fn run_ask_harness_with_attachments(
         Some(run_id),
         Some(session_id.clone()),
         cancel.clone(),
+        false,
     )
     .await;
     if is_cancelled(&cancel) {
@@ -2415,6 +2726,7 @@ async fn execute_command_inner(
     ask_run_id: Option<u64>,
     session_id: Option<String>,
     cancel: Option<Arc<AtomicBool>>,
+    skip_external_bridges: bool,
 ) -> ExecutionOutput {
     let trimmed = text.trim();
     if (trimmed.is_empty() && attachments.is_empty()) || is_cancelled(&cancel) {
@@ -2429,6 +2741,63 @@ async fn execute_command_inner(
     if attachments.is_empty() && prefer_local_parser(surface) {
         if let Some(out) = try_local_voice_instant(svc, trimmed, silent, &cancel).await {
             return out;
+        }
+    }
+
+    if !skip_external_bridges && attachments.is_empty() {
+        let s = svc.store.get_settings();
+        if s.openbot_enabled && s.openbot_route_chat {
+            if let Some(rid) = ask_run_id {
+                svc.ui.send(UiEvent::AskHarnessStep {
+                    run_id: rid,
+                    step_label: "Meneruskan ke agent OpenBot…".to_string(),
+                    cmd_display: Some("openbot".to_string()),
+                    done: false,
+                    ok: true,
+                });
+            }
+            match crate::backend::integrations::run_openbot_task(
+                &svc.store,
+                trimmed,
+                cancel.as_ref(),
+            )
+            .await
+            {
+                Ok(reply) if !reply.trim().is_empty() => {
+                    let clean_reply = crate::logic::router::clean_markdown(&reply);
+                    if let Some(rid) = ask_run_id {
+                        svc.ui.send(UiEvent::AskHarnessStep {
+                            run_id: rid,
+                            step_label: "Selesai via OpenBot".to_string(),
+                            cmd_display: Some("openbot".to_string()),
+                            done: true,
+                            ok: true,
+                        });
+                    }
+                    say_if_enabled_cancellable(svc, silent, &cancel, &clean_reply);
+                    return ExecutionOutput {
+                        text: clean_reply,
+                        cmd: "openbot".to_string(),
+                        cmd_ok: Some(true),
+                        ok: true,
+                    };
+                }
+                Ok(_) => {}
+                Err(_err) => {
+                    if is_cancelled(&cancel) {
+                        return cancelled_output();
+                    }
+                    if let Some(rid) = ask_run_id {
+                        svc.ui.send(UiEvent::AskHarnessStep {
+                            run_id: rid,
+                            step_label: "OpenBot offline, fallback ke AI SelaBar…".to_string(),
+                            cmd_display: Some("openbot (fallback)".to_string()),
+                            done: true,
+                            ok: false,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -2576,6 +2945,8 @@ async fn run_agent_loop(
     let mut voice_steps: Vec<VoiceStepStatus> = Vec::new();
     let mut last_err_sig = String::new();
     let mut consecutive_err_count = 0u32;
+    let mut web_search_calls = 0usize;
+    let mut web_fetch_calls = 0usize;
 
     for turn in 0..MAX_STEPS {
         if is_cancelled(&cancel) {
@@ -2671,6 +3042,49 @@ async fn run_agent_loop(
         for tc in &turn_res.tool_calls {
             if is_cancelled(&cancel) {
                 return cancelled_output();
+            }
+            if let Some(block_msg) = should_block_tool_for_image_qa(used_images, text, &tc.name) {
+                if turn_res.used_native_tools {
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": block_msg,
+                    }));
+                } else {
+                    text_observations.push(format!("[HASIL {}]: {}", tc.name, block_msg));
+                }
+                continue;
+            }
+            if tc.name == "web_search" {
+                if web_search_calls >= MAX_WEB_SEARCHES_PER_TURN {
+                    let cap_msg = "Batas pencarian web per pertanyaan (2x) tercapai. Gunakan hasil yang sudah ada dan pengetahuan dasarmu untuk langsung menjawab pengguna dengan singkat.";
+                    if turn_res.used_native_tools {
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": cap_msg,
+                        }));
+                    } else {
+                        text_observations.push(format!("[HASIL web_search]: {}", cap_msg));
+                    }
+                    continue;
+                }
+                web_search_calls += 1;
+            } else if tc.name == "web_fetch" {
+                if web_fetch_calls >= MAX_WEB_FETCHES_PER_TURN {
+                    let cap_msg = "Batas pembacaan halaman web per pertanyaan (2x) tercapai. Segera rangkum dan jawab langsung dari data yang sudah ada.";
+                    if turn_res.used_native_tools {
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": cap_msg,
+                        }));
+                    } else {
+                        text_observations.push(format!("[HASIL web_fetch]: {}", cap_msg));
+                    }
+                    continue;
+                }
+                web_fetch_calls += 1;
             }
             let step = PlanStep {
                 tool: tc.name.clone(),
@@ -3332,8 +3746,11 @@ fn start_voice_session_turn(
                 }
 
                 set_voice_ui_gen(&svc_async, my_gen, "Mentranskripsi", "", None);
-                let trimmed = trim_silence(&raw, 16000);
+                let noise_mode = svc_async.voice.noise_suppression_mode();
+                let cleaned = crate::voice::dsp::denoise_speech_16k(&raw, noise_mode);
                 drop(raw);
+                let trimmed = trim_silence(&cleaned, 16000);
+                drop(cleaned);
                 let (norm, peak) = normalize_audio(&trimmed, 0.85);
                 drop(trimmed);
                 if is_stale() {
@@ -3432,6 +3849,7 @@ fn start_voice_session_turn(
                             None,
                             None,
                             Some(Arc::clone(&cancel_task)),
+                            false,
                         )
                         .await
                         .text;
@@ -3749,5 +4167,30 @@ mod tests {
         assert!(super::is_continue_prompt("lanjutin"));
         assert!(super::is_continue_prompt("Coba lagi dong"));
         assert!(!super::is_continue_prompt("cek cuaca jakarta"));
+    }
+
+    #[test]
+    fn image_qa_blocks_unrequested_browser_and_folder_tools() {
+        let prompt = "coba jawab soal ini";
+        assert!(super::should_block_tool_for_image_qa(true, prompt, "browser_snapshot").is_some());
+        assert!(super::should_block_tool_for_image_qa(true, prompt, "browser_act").is_some());
+        assert!(super::should_block_tool_for_image_qa(true, prompt, "open_tab").is_some());
+        assert!(super::should_block_tool_for_image_qa(true, prompt, "search_file").is_some());
+        assert!(super::should_block_tool_for_image_qa(true, prompt, "read_file").is_some());
+        assert!(super::should_block_tool_for_image_qa(true, prompt, "shell").is_some());
+        assert!(super::should_block_tool_for_image_qa(true, prompt, "web_search").is_none());
+
+        assert!(super::should_block_tool_for_image_qa(true, "isi form ini di chrome", "browser_snapshot").is_none());
+        assert!(super::should_block_tool_for_image_qa(true, "isi form ini di chrome", "browser_act").is_none());
+        assert!(super::should_block_tool_for_image_qa(true, "kompres foto ini ke folder Downloads", "shell").is_none());
+        assert!(super::should_block_tool_for_image_qa(false, prompt, "search_file").is_none());
+        assert!(super::should_block_tool_for_image_qa(true, prompt, "selabar_integration").is_none());
+
+        let integ_status = crate::logic::router::PlanStep {
+            tool: "selabar_integration".to_string(),
+            args: [("action".to_string(), serde_json::json!("status"))].into_iter().collect(),
+        };
+        assert!(super::step_needs_approval(&integ_status, "manual").is_none());
+        assert!(super::step_needs_approval(&integ_status, "auto").is_none());
     }
 }

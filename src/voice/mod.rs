@@ -2,6 +2,7 @@ pub mod downloader;
 pub mod dsp;
 pub mod edge_tts;
 pub mod hotkey;
+pub mod local_tts;
 pub mod mic;
 pub mod tts;
 pub mod vad;
@@ -11,10 +12,13 @@ use crate::events::{PttMode, UiEvent, UiSender};
 use downloader::WhisperDownloader;
 use hotkey::HotkeyManager;
 use mic::MicCapture;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tts::WinRtTts;
-use vad::{normalize_audio, trim_silence, VadConfig, VadFinishReason, VoiceActivityDetector};
+use vad::{
+    normalize_audio, trim_silence, NoiseSuppressionMode, VadConfig, VadFinishReason,
+    VoiceActivityDetector,
+};
 
 type DoneCallback = Box<dyn FnOnce(u64, Vec<f32>, VadFinishReason) + Send + 'static>;
 
@@ -29,6 +33,7 @@ pub struct VoiceManager {
     recording_gen: Arc<AtomicU64>,
     active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     active_abort: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+    noise_mode: Arc<AtomicU8>,
 }
 
 impl VoiceManager {
@@ -52,7 +57,17 @@ impl VoiceManager {
             recording_gen: Arc::new(AtomicU64::new(0)),
             active_cancel: Arc::new(Mutex::new(None)),
             active_abort: Arc::new(Mutex::new(None)),
+            noise_mode: Arc::new(AtomicU8::new(NoiseSuppressionMode::Auto.as_u8())),
         }
+    }
+
+    pub fn set_noise_suppression(&self, setting: &str) {
+        let mode = NoiseSuppressionMode::from_setting(setting);
+        self.noise_mode.store(mode.as_u8(), Ordering::Relaxed);
+    }
+
+    pub fn noise_suppression_mode(&self) -> NoiseSuppressionMode {
+        NoiseSuppressionMode::from_u8(self.noise_mode.load(Ordering::Relaxed))
     }
 
     pub fn list_voices(&self) -> Vec<serde_json::Value> {
@@ -81,6 +96,14 @@ impl VoiceManager {
             .as_ref()
             .map(|t| t.has_indonesian_voice())
             .unwrap_or(false)
+    }
+
+    pub fn rescan_local_tts(&self) -> usize {
+        self.tts.as_ref().map(|t| t.rescan_local_tts()).unwrap_or(0)
+    }
+
+    pub fn local_tts_count(&self) -> usize {
+        self.tts.as_ref().map(|t| t.local_tts_count()).unwrap_or(0)
     }
 
     pub fn set_voice_preference(&self, preferred: &str) {
@@ -153,9 +176,14 @@ impl VoiceManager {
         self.hotkeys.set_busy(true);
         self.hotkeys.set_escape_captured(true);
 
-        let silence_ms = match mode {
-            PttMode::Dictate => 3000,
-            PttMode::Command => 1500,
+        let noise_mode = self.noise_suppression_mode();
+        let silence_ms = match (mode, noise_mode) {
+            (PttMode::Dictate, NoiseSuppressionMode::Strong) => 2200,
+            (PttMode::Dictate, NoiseSuppressionMode::Auto) => 2600,
+            (PttMode::Dictate, NoiseSuppressionMode::Off) => 3000,
+            (PttMode::Command, NoiseSuppressionMode::Strong) => 950,
+            (PttMode::Command, NoiseSuppressionMode::Auto) => 1100,
+            (PttMode::Command, NoiseSuppressionMode::Off) => 1500,
         };
 
         let vad_config = VadConfig {
@@ -163,8 +191,9 @@ impl VoiceManager {
             min_speech_chunks: 2,
             no_speech_timeout: std::time::Duration::from_secs(no_speech_secs.max(3)),
             silence_duration: std::time::Duration::from_millis(silence_ms),
-            // Unlimited speaking duration: stop only after silence timeout (1.5s live / 3s dictate) or manual cancel.
+            // Unlimited speaking duration: stop only after silence timeout or manual cancel.
             hard_cap_duration: std::time::Duration::ZERO,
+            noise_mode,
         };
 
         let mut detector = VoiceActivityDetector::new(vad_config);
@@ -365,6 +394,7 @@ impl VoiceManager {
         let buffer = Arc::new(Mutex::new(Vec::<f32>::new()));
         let buf_c = Arc::clone(&buffer);
         let ui_lv = ui.clone();
+        let noise_mode = self.noise_suppression_mode();
 
         let cap = match MicCapture::start(move |chunk| {
             let rms = VoiceActivityDetector::calculate_rms(chunk);
@@ -394,7 +424,10 @@ impl VoiceManager {
                 .lock()
                 .map(|mut b| std::mem::take(&mut *b))
                 .unwrap_or_default();
-            let trimmed = trim_silence(&raw, 16000);
+            let cleaned = dsp::denoise_speech_16k(&raw, noise_mode);
+            drop(raw);
+            let trimmed = trim_silence(&cleaned, 16000);
+            drop(cleaned);
             let (norm, peak) = normalize_audio(&trimmed, 0.85);
             if peak < 0.0005 {
                 ui_c.send(UiEvent::VoiceMicTestResult {

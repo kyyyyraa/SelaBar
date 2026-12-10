@@ -1,13 +1,25 @@
+use crate::backend::agent_hooks::{
+    inspect_agent_hooks_status, install_agent_hook, uninstall_agent_hook, AgentHookStatus,
+    AgentHookTarget,
+};
 use crate::backend::ai_usage;
+use crate::backend::bridge_server::BridgeServerController;
+use crate::backend::clipboard;
 use crate::backend::display;
+use crate::backend::gcal;
+use crate::backend::integrations;
 use crate::backend::store::StoreManager;
 use crate::backend::system;
 use crate::backend::updater::{self, UpdateReleaseInfo};
-use crate::events::{AiLimitItem, DisplayInfo, HwndHandle, UiEvent, UiSender};
-use crate::logic::router;
-use crate::state::{avatar_hex, Settings};
+use crate::events::{
+    AiLimitItem, DisplayInfo, HwndHandle, OpenBotAgentInfo, OpenBotChannelInfo, UiEvent, UiSender,
+};
+use crate::logic::memory;
+use crate::logic::router::{self, AiProviderKind};
+use crate::state::{avatar_hex, AiMemoryEntry, Settings};
 use crate::ui::d2d::{Color, D2dEngine, Rect, TextStyle};
 use crate::ui::icons::IconId;
+use crate::ui::tabs::conversation::{draw_openbot_avatar, draw_openbot_channel_avatar};
 use crate::ui::widgets::{
     draw_pill_btn, draw_segmented, draw_switch_visual, CursorKind, HitRegistry, ScrollState,
     TextInputState, UiInput, VK_ESCAPE,
@@ -17,22 +29,51 @@ use crate::voice::{
     hotkey::{self, HotkeyBindings},
     whisper, VoiceManager,
 };
+use chrono::Local;
 use serde_json::{Map, Value};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
     Notch,
     Companion,
+    Assistant,
     Voice,
+    Integrations,
     Layout,
     General,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AssistantCard {
+    #[default]
+    Soul,
+    Memory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegrationPanel {
+    OpenBot,
+    GoogleCalendar,
 }
 
 pub struct SettingsTabState {
     pub section: SettingsSection,
     pub scroll: ScrollState,
     pub displays: Vec<DisplayInfo>,
+    pub assistant_card: AssistantCard,
+    pub mem_items: Vec<AiMemoryEntry>,
+    pub mem_loaded: bool,
+    pub mem_fact_inp: TextInputState,
+    pub mem_cat_idx: usize,
+    pub mem_msg: String,
+    pub soul_date_str: String,
+    pub ai_provider_tab: usize, // 0 = Gemini, 1 = OpenAI, 2 = Local Router
+    pub ai_testing: bool,
+    pub model_dropdown_open: bool,
+    pub model_custom_mode: bool,
+    pub gemini_models: Vec<String>,
+    pub openai_models: Vec<String>,
     pub router_url_inp: TextInputState,
     pub router_key_inp: TextInputState,
     pub router_model_inp: TextInputState,
@@ -41,6 +82,39 @@ pub struct SettingsTabState {
     pub openai_url_inp: TextInputState,
     pub openai_key_inp: TextInputState,
     pub openai_model_inp: TextInputState,
+    pub openbot_url_inp: TextInputState,
+    pub openbot_token_inp: TextInputState,
+    pub openbot_agent_inp: TextInputState,
+    pub openbot_testing: bool,
+    pub openbot_online: Option<bool>,
+    pub openbot_msg: String,
+    pub openbot_agents: Vec<(String, String)>,
+    pub ob_workspace_agents: Vec<OpenBotAgentInfo>,
+    pub ob_workspace_channels: Vec<OpenBotChannelInfo>,
+    pub ob_ws_requested: bool,
+    pub ob_mcp_detected: bool,
+    pub ob_show_mcp_copy: bool,
+    pub ob_show_advanced: bool,
+    pub bridge_port_inp: TextInputState,
+    pub bridge_secret_inp: TextInputState,
+    pub bridge_msg: String,
+    pub gcal_client_id_inp: TextInputState,
+    pub gcal_client_secret_inp: TextInputState,
+    pub gcal_busy: bool,
+    pub gcal_msg: String,
+    pub gcal_show_guide: bool,
+    pub gcal_auth_url: String,
+    pub gcal_auth_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub selected_integration: Option<IntegrationPanel>,
+    pub ai_dir_inp: TextInputState,
+    pub soul_inp: TextInputState,
+    pub soul_msg: String,
+    pub hooks_syncing: bool,
+    pub hooks_status: String,
+    pub hooks_detail: AgentHookStatus,
+    pub hooks_msg: String,
+    pub local_tts_dir_inp: TextInputState,
+    pub local_tts_msg: String,
     pub router_loaded: bool,
     pub router_models: Vec<String>,
     pub router_msg: String,
@@ -52,6 +126,11 @@ pub struct SettingsTabState {
     pub whisper_dl_mb: f32,
     pub whisper_dl_total_mb: f32,
     pub whisper_dl_msg: String,
+    pub whisper_cache_valid: bool,
+    pub whisper_backend_lbl: Option<String>,
+    pub whisper_has_model: bool,
+    pub whisper_cpu_ok: bool,
+    pub whisper_cuda_ok: bool,
     pub recording_hotkey: Option<usize>,
     pub hotkey_err: String,
     pub voice_dropdown_open: bool,
@@ -59,7 +138,7 @@ pub struct SettingsTabState {
     pub update_downloading: bool,
     pub update_status: String,
     pub update_info: Option<UpdateReleaseInfo>,
-    pub measured_h: [f32; 5],
+    pub measured_h: [f32; 7],
     pub nav_indicator_y: f32,
 }
 
@@ -69,6 +148,19 @@ impl Default for SettingsTabState {
             section: SettingsSection::Notch,
             scroll: ScrollState::default(),
             displays: Vec::new(),
+            assistant_card: AssistantCard::Soul,
+            mem_items: Vec::new(),
+            mem_loaded: false,
+            mem_fact_inp: TextInputState::default(),
+            mem_cat_idx: 0,
+            mem_msg: String::new(),
+            soul_date_str: String::new(),
+            ai_provider_tab: 0,
+            ai_testing: false,
+            model_dropdown_open: false,
+            model_custom_mode: false,
+            gemini_models: Vec::new(),
+            openai_models: Vec::new(),
             router_url_inp: TextInputState::default(),
             router_key_inp: TextInputState::default(),
             router_model_inp: TextInputState::default(),
@@ -77,6 +169,39 @@ impl Default for SettingsTabState {
             openai_url_inp: TextInputState::default(),
             openai_key_inp: TextInputState::default(),
             openai_model_inp: TextInputState::default(),
+            openbot_url_inp: TextInputState::default(),
+            openbot_token_inp: TextInputState::default(),
+            openbot_agent_inp: TextInputState::default(),
+            openbot_testing: false,
+            openbot_online: None,
+            openbot_msg: String::new(),
+            openbot_agents: Vec::new(),
+            ob_workspace_agents: Vec::new(),
+            ob_workspace_channels: Vec::new(),
+            ob_ws_requested: false,
+            ob_mcp_detected: false,
+            ob_show_mcp_copy: false,
+            ob_show_advanced: false,
+            bridge_port_inp: TextInputState::default(),
+            bridge_secret_inp: TextInputState::default(),
+            bridge_msg: String::new(),
+            gcal_client_id_inp: TextInputState::default(),
+            gcal_client_secret_inp: TextInputState::default(),
+            gcal_busy: false,
+            gcal_msg: String::new(),
+            gcal_show_guide: false,
+            gcal_auth_url: String::new(),
+            gcal_auth_cancel: None,
+            selected_integration: None,
+            ai_dir_inp: TextInputState::default(),
+            soul_inp: TextInputState::default(),
+            soul_msg: String::new(),
+            hooks_syncing: false,
+            hooks_status: String::new(),
+            hooks_detail: AgentHookStatus::default(),
+            hooks_msg: String::new(),
+            local_tts_dir_inp: TextInputState::default(),
+            local_tts_msg: String::new(),
             router_loaded: false,
             router_models: Vec::new(),
             router_msg: String::new(),
@@ -88,6 +213,11 @@ impl Default for SettingsTabState {
             whisper_dl_mb: 0.0,
             whisper_dl_total_mb: 0.0,
             whisper_dl_msg: String::new(),
+            whisper_cache_valid: false,
+            whisper_backend_lbl: None,
+            whisper_has_model: false,
+            whisper_cpu_ok: false,
+            whisper_cuda_ok: false,
             recording_hotkey: None,
             hotkey_err: String::new(),
             voice_dropdown_open: false,
@@ -95,7 +225,7 @@ impl Default for SettingsTabState {
             update_downloading: false,
             update_status: String::new(),
             update_info: None,
-            measured_h: [360.0, 260.0, 520.0, 260.0, 620.0],
+            measured_h: [460.0, 260.0, 620.0, 600.0, 580.0, 260.0, 460.0],
             nav_indicator_y: 0.0,
         }
     }
@@ -105,14 +235,41 @@ pub fn sec_index(s: SettingsSection) -> usize {
     match s {
         SettingsSection::Notch => 0,
         SettingsSection::Companion => 1,
-        SettingsSection::Voice => 2,
-        SettingsSection::Layout => 3,
-        SettingsSection::General => 4,
+        SettingsSection::Assistant => 2,
+        SettingsSection::Voice => 3,
+        SettingsSection::Integrations => 4,
+        SettingsSection::Layout => 5,
+        SettingsSection::General => 6,
     }
 }
 
+fn format_mm_dd_yy_from_meta(path: &std::path::Path) -> String {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if let Ok(mtime) = meta.modified() {
+            let dt: chrono::DateTime<Local> = mtime.into();
+            return dt.format("%m.%d.%y").to_string();
+        }
+    }
+    Local::now().format("%m.%d.%y").to_string()
+}
+
 impl SettingsTabState {
+    pub fn refresh_whisper_cache(&mut self) {
+        self.whisper_backend_lbl = whisper::active_backend_label();
+        self.whisper_has_model = whisper::has_complete_model();
+        self.whisper_cpu_ok = whisper::has_cpu_cli() && self.whisper_has_model;
+        self.whisper_cuda_ok = whisper::has_cuda_cli() && self.whisper_has_model;
+        self.whisper_cache_valid = true;
+    }
+
     pub fn ensure_synced(&mut self, store: &StoreManager, settings: &Settings) {
+        if !self.whisper_cache_valid {
+            self.refresh_whisper_cache();
+        }
+        if !self.mem_loaded {
+            self.mem_loaded = true;
+            self.mem_items = memory::load(store);
+        }
         if !self.router_loaded {
             self.router_loaded = true;
             self.displays = display::get_displays_info();
@@ -122,11 +279,54 @@ impl SettingsTabState {
             self.router_model_inp.set_text(&settings.dn_router_model);
             let gk = store.read_gemini_api_key(None);
             self.gemini_key_inp.set_text(&gk);
-            self.gemini_model_inp.set_text(&settings.dn_gemini_model);
+            let clean_gm = router::normalize_model_id(AiProviderKind::Gemini, &settings.dn_gemini_model);
+            self.gemini_model_inp.set_text(if clean_gm.is_empty() {
+                router::DEFAULT_GEMINI_MODEL
+            } else {
+                &clean_gm
+            });
             self.openai_url_inp.set_text(&settings.dn_openai_base_url);
             let ok = store.read_openai_api_key(None);
             self.openai_key_inp.set_text(&ok);
-            self.openai_model_inp.set_text(&settings.dn_openai_model);
+            self.openai_model_inp.set_text(if settings.dn_openai_model.trim().is_empty() {
+                router::DEFAULT_OPENAI_MODEL
+            } else {
+                &settings.dn_openai_model
+            });
+            self.ai_provider_tab = match settings.dn_ai_primary_provider.trim().to_ascii_lowercase().as_str() {
+                "openai" => 1,
+                "router" => 2,
+                _ => {
+                    if !gk.trim().is_empty() || settings.dn_ai_primary_provider.eq_ignore_ascii_case("gemini") {
+                        0
+                    } else if !ok.trim().is_empty() {
+                        1
+                    } else {
+                        0
+                    }
+                }
+            };
+            self.openbot_url_inp.set_text(&settings.openbot_url);
+            let obt = store.read_openbot_token(None);
+            self.openbot_token_inp.set_text(&obt);
+            self.openbot_agent_inp.set_text(&settings.openbot_agent_id);
+            self.bridge_port_inp
+                .set_text(&settings.bridge_server_port.to_string());
+            let brs = store.read_bridge_secret(None);
+            self.bridge_secret_inp.set_text(&brs);
+            self.gcal_client_id_inp.set_text(&settings.gcal_client_id);
+            let gsec = store.read_gcal_client_secret(None);
+            self.gcal_client_secret_inp.set_text(&gsec);
+            self.ai_dir_inp.set_text(&settings.ai_workspace_dir);
+            let soul_txt = store.read_soul_md();
+            self.soul_inp.multiline = true;
+            self.soul_inp.set_text(&soul_txt);
+            self.soul_date_str = format_mm_dd_yy_from_meta(&store.soul_md_path());
+            let st = inspect_agent_hooks_status();
+            self.hooks_status = st.summary_line();
+            self.hooks_detail = st;
+            self.ob_mcp_detected = integrations::read_openbot_mcp_connected(settings.bridge_server_port);
+            self.local_tts_dir_inp.set_text(&settings.local_tts_dir);
         }
     }
 }
@@ -158,28 +358,45 @@ pub fn draw_settings(
     store: &StoreManager,
     ui: &UiSender,
     voice_mgr: &Arc<VoiceManager>,
+    bridge: &Arc<BridgeServerController>,
     rt: &tokio::runtime::Handle,
     input: &UiInput,
 ) {
     state.ensure_synced(store, settings);
 
-    let area = Rect::new(
-        notch_rect.x + 14.0,
-        notch_rect.y + 40.0,
-        notch_rect.w - 28.0,
-        notch_rect.h - 52.0,
-    );
-    let side = Rect::new(area.x, area.y, 128.0, area.h);
-    let body = Rect::new(side.right() + 14.0, area.y, area.w - 142.0, area.h);
+    let standalone = notch_rect.w >= 660.0 || notch_rect.h >= 440.0;
+    let area = if standalone {
+        Rect::new(
+            notch_rect.x + 20.0,
+            notch_rect.y + 16.0,
+            notch_rect.w - 40.0,
+            notch_rect.h - 32.0,
+        )
+    } else {
+        Rect::new(
+            notch_rect.x + 14.0,
+            notch_rect.y + 40.0,
+            notch_rect.w - 28.0,
+            notch_rect.h - 52.0,
+        )
+    };
+    let side_w = if standalone { 176.0 } else { 128.0 };
+    let side = Rect::new(area.x, area.y, side_w, area.h);
+    let body = Rect::new(side.right() + 18.0, area.y, area.w - side_w - 18.0, area.h);
 
-    // Subtle vertical separator between sidebar and body (Tauri Foto 5 style, no outer boxes)
+    if standalone {
+        d2d.fill_rounded_rect(side, 14.0, Color::white(0.024));
+        d2d.stroke_rounded_rect(side, 14.0, 1.0, Color::white(0.06));
+    }
+
+    // Subtle vertical separator between sidebar and body
     d2d.draw_line(
-        side.right() + 4.0,
+        side.right() + 9.0,
         area.y + 6.0,
-        side.right() + 4.0,
+        side.right() + 9.0,
         area.bottom() - 6.0,
         1.0,
-        Color::white(0.06),
+        Color::white(0.055),
     );
 
     let is_id = settings.is_id();
@@ -188,7 +405,9 @@ pub fn draw_settings(
     let sections = [
         (SettingsSection::Notch, "notch", IconId::Monitor, "Notch"),
         (SettingsSection::Companion, "comp", IconId::Sparkles, "Companion"),
+        (SettingsSection::Assistant, "assist", IconId::Cpu, tr_s("Assistant", "Asisten")),
         (SettingsSection::Voice, "voice", IconId::Mic, tr_s("Voice", "Suara")),
+        (SettingsSection::Integrations, "integ", IconId::Zap, tr_s("Integrations", "Integrasi")),
         (SettingsSection::Layout, "layout", IconId::Layers, tr_s("Layout", "Tata Letak")),
         (SettingsSection::General, "gen", IconId::Sliders, tr_s("General", "Umum")),
     ];
@@ -236,6 +455,7 @@ pub fn draw_settings(
         if h.clicked && state.section != sec {
             state.section = sec;
             state.voice_dropdown_open = false;
+            state.model_dropdown_open = false;
             state.scroll.offset = 0.0;
             state.scroll.target = 0.0;
         }
@@ -275,22 +495,37 @@ pub fn draw_settings(
         system::open_url_async(updater::REPO_URL);
     }
 
-    // Right scrollable pane directly on Obsidian dark background
-    let inner = body.inset(4.0, 4.0);
+    // Right scrollable pane directly on Obsidian dark background.
+    // Keep scroll hitbox across full right pane while centering content to a calm max-width
+    // so maximized/fullscreen windows never stretch cards or distort proportions.
+    let scroll_pane = body.inset(4.0, 4.0);
+    let content_w = if standalone {
+        (scroll_pane.w - 20.0).min(660.0).max(340.0)
+    } else {
+        (scroll_pane.w - 10.0).max(240.0)
+    };
+    let content_x = if standalone {
+        scroll_pane.x + ((scroll_pane.w - content_w - 10.0) * 0.5).max(4.0)
+    } else {
+        scroll_pane.x
+    };
+    let inner = Rect::new(content_x, scroll_pane.y, content_w, scroll_pane.h);
     let s_idx = sec_index(state.section);
-    state.scroll.update_bounds(inner.h, state.measured_h[s_idx], input);
-    state.scroll.handle_wheel(inner, false, input);
+    state.scroll.update_bounds(scroll_pane.h, state.measured_h[s_idx], input);
+    state.scroll.handle_wheel(scroll_pane, false, input);
 
-    d2d.push_clip_rect(inner);
-    hits.push_clip(inner);
+    d2d.push_clip_rect(scroll_pane);
+    hits.push_clip(scroll_pane);
     let start_y = inner.y - state.scroll.offset + 2.0;
     let mut y = start_y;
-    let w = inner.w - 10.0;
+    let w = content_w;
 
     let page_title = match state.section {
         SettingsSection::Notch => "Notch",
         SettingsSection::Companion => "Companion",
+        SettingsSection::Assistant => tr_s("Assistant", "Asisten"),
         SettingsSection::Voice => tr_s("Voice", "Suara"),
+        SettingsSection::Integrations => tr_s("Integrations", "Integrasi"),
         SettingsSection::Layout => tr_s("Layout", "Tata Letak"),
         SettingsSection::General => tr_s("General", "Umum"),
     };
@@ -307,39 +542,125 @@ pub fn draw_settings(
 
     match state.section {
         SettingsSection::Notch => {
-            y = group_label(d2d, inner.x, y, w, tr_s("Appearance & Clock", "Tampilan & Jam"));
-            draw_card_box(d2d, Rect::new(inner.x, y, w, 176.0));
-            d2d.draw_text(
-                tr_s("Bar Shape", "Bentuk Bar"),
-                Rect::new(inner.x + 12.0, y + 6.0, 190.0, 18.0),
-                &TextStyle::default().size(12.0).medium().color(Color::white(0.92)).vcenter(),
-            );
-            d2d.draw_text(
-                tr_s("Notch sticks to top · Floating Island + bottom tabs", "Notch menempel di atas · Floating Island + tab bawah"),
-                Rect::new(inner.x + 12.0, y + 25.0, (w - 186.0).max(120.0), 16.0),
-                &TextStyle::default().size(10.0).color(Color::white(0.48)).vcenter().ellipsis(),
-            );
-            if let Some(mode) = draw_segmented(
-                d2d,
-                hits,
-                "set_shell_mode",
-                Rect::new(inner.x + w - 172.0, y + 11.0, 160.0, 26.0),
-                &[("notch", "Notch"), ("island", "Island")],
-                &settings.shell_mode,
-                None,
-                input,
-            ) {
-                patch_str(store, ui, "shellMode", &mode);
+            y = group_label(d2d, inner.x, y, w, tr_s("Bar Shape", "Bentuk Bar"));
+            let shape_gap = 10.0;
+            let shape_w = ((w - shape_gap) * 0.5).max(120.0);
+            let shape_h = 106.0;
+            for (idx, (mode_key, title_txt, sub_txt)) in [
+                (
+                    "notch",
+                    "Notch",
+                    tr_s("Flush with top screen edge", "Menempel di tepi atas layar"),
+                ),
+                (
+                    "island",
+                    "Dynamic Island",
+                    tr_s("Floating capsule + bottom tabs", "Kapsul melayang + tab bawah"),
+                ),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let cx = inner.x + idx as f32 * (shape_w + shape_gap);
+                let cr = Rect::new(cx, y, shape_w, shape_h);
+                let active = settings.shell_mode == *mode_key;
+                let ch = hits.register(
+                    format!("set_shape_card_{}", mode_key),
+                    cr,
+                    CursorKind::Pointer,
+                    Some((*sub_txt).to_string()),
+                    input,
+                );
+                d2d.fill_rounded_rect(
+                    cr,
+                    12.0,
+                    if active {
+                        Color::white(0.075)
+                    } else if ch.hovered {
+                        Color::white(0.055)
+                    } else {
+                        Color::white(0.032)
+                    },
+                );
+                d2d.stroke_rounded_rect(
+                    cr,
+                    12.0,
+                    if active { 1.4 } else { 1.0 },
+                    if active {
+                        Color::white(0.36)
+                    } else if ch.hovered {
+                        Color::white(0.16)
+                    } else {
+                        Color::white(0.07)
+                    },
+                );
+
+                let prev = Rect::new(cr.x + 10.0, cr.y + 10.0, cr.w - 20.0, 52.0);
+                d2d.fill_rounded_rect(prev, 8.0, Color::rgba(22, 24, 32, 0.90));
+                d2d.stroke_rounded_rect(prev, 8.0, 1.0, Color::white(0.08));
+                if *mode_key == "notch" {
+                    let nw = (prev.w * 0.52).clamp(56.0, 96.0);
+                    let nr = Rect::new(prev.center_x() - nw * 0.5, prev.y, nw, 20.0);
+                    d2d.fill_rounded_rect(nr, 7.0, Color::rgb(9, 9, 12));
+                    d2d.fill_rect(Rect::new(nr.x, prev.y, nr.w, 8.0), Color::rgb(9, 9, 12));
+                    d2d.fill_circle(nr.x + 11.0, nr.center_y() + 1.0, 3.6, Color::white(0.82));
+                    d2d.fill_rounded_rect(
+                        Rect::new(nr.right() - 26.0, nr.center_y() - 2.0, 18.0, 5.0),
+                        2.5,
+                        Color::white(0.38),
+                    );
+                } else {
+                    let iw = (prev.w * 0.50).clamp(54.0, 92.0);
+                    let ir = Rect::new(prev.center_x() - iw * 0.5, prev.y + 8.0, iw, 18.0);
+                    d2d.fill_rounded_rect(ir, 9.0, Color::rgb(9, 9, 12));
+                    d2d.stroke_rounded_rect(ir, 9.0, 1.0, Color::white(0.16));
+                    d2d.fill_circle(ir.x + 11.0, ir.center_y(), 3.4, Color::white(0.82));
+                    d2d.fill_rounded_rect(
+                        Rect::new(ir.right() - 24.0, ir.center_y() - 2.5, 16.0, 5.0),
+                        2.5,
+                        Color::white(0.42),
+                    );
+                    let dock = Rect::new(prev.center_x() - 20.0, prev.bottom() - 10.0, 40.0, 6.0);
+                    d2d.fill_rounded_rect(dock, 3.0, Color::white(0.16));
+                }
+
+                d2d.draw_text(
+                    title_txt,
+                    Rect::new(cr.x + 12.0, prev.bottom() + 6.0, cr.w - 46.0, 16.0),
+                    &TextStyle::default()
+                        .size(12.0)
+                        .semibold()
+                        .color(Color::white(if active { 0.96 } else { 0.82 }))
+                        .vcenter(),
+                );
+                if active {
+                    let chk_r = Rect::new(cr.right() - 28.0, prev.bottom() + 6.0, 16.0, 16.0);
+                    d2d.fill_circle(chk_r.center_x(), chk_r.center_y(), 7.5, Color::white(0.92));
+                    d2d.draw_icon(
+                        IconId::Check,
+                        Rect::new(chk_r.center_x() - 4.5, chk_r.center_y() - 4.5, 9.0, 9.0),
+                        Color::rgb(11, 12, 16),
+                        2.4,
+                        1.0,
+                    );
+                }
+                d2d.draw_text(
+                    sub_txt,
+                    Rect::new(cr.x + 12.0, prev.bottom() + 23.0, cr.w - 24.0, 14.0),
+                    &TextStyle::default()
+                        .size(9.8)
+                        .color(Color::white(0.48))
+                        .vcenter()
+                        .ellipsis(),
+                );
+                if ch.clicked {
+                    patch_str(store, ui, "shellMode", mode_key);
+                }
             }
-            y += 48.0;
-            d2d.draw_line(
-                inner.x + 12.0,
-                y,
-                inner.x + w - 12.0,
-                y,
-                1.0,
-                Color::white(0.06),
-            );
+            y += shape_h + 14.0;
+
+            y = group_label(d2d, inner.x, y, w, tr_s("Appearance & Clock", "Tampilan & Jam"));
+            draw_card_box(d2d, Rect::new(inner.x, y, w, 128.0));
             d2d.draw_text(
                 tr_s("Notch Size", "Ukuran Notch"),
                 Rect::new(inner.x + 12.0, y, 130.0, 40.0),
@@ -427,8 +748,44 @@ pub fn draw_settings(
             }
             y += 40.0 + 14.0;
 
-            y = group_label(d2d, inner.x, y, w, "Home cards");
+            let active_cards = settings.active_home_card_count();
+            let at_card_limit = active_cards >= 4;
+            d2d.draw_text(
+                tr_s("Home cards", "Kartu Home"),
+                Rect::new(inner.x + 2.0, y, w - 110.0, 16.0),
+                &TextStyle::default().size(11.0).medium().color(Color::white(0.45)),
+            );
+            let cnt_lbl = format!("{}/4 {}", active_cards, tr_s("active", "aktif"));
+            let cnt_r = Rect::new(inner.x + w - 84.0, y - 1.0, 84.0, 18.0);
+            d2d.fill_rounded_rect(
+                cnt_r,
+                9.0,
+                if at_card_limit {
+                    Color::white(0.11)
+                } else {
+                    Color::white(0.06)
+                },
+            );
+            d2d.draw_text(
+                &cnt_lbl,
+                cnt_r,
+                &TextStyle::default()
+                    .size(9.5)
+                    .semibold()
+                    .color(if at_card_limit {
+                        Color::rgb(226, 184, 114)
+                    } else {
+                        Color::white(0.62)
+                    })
+                    .center()
+                    .vcenter(),
+            );
+            y += 21.0;
 
+            let limit_hint = tr_s(
+                "Max 4 cards active — turn off one card first",
+                "Maks. 4 kartu aktif — matikan 1 kartu lain dulu",
+            );
             let card_rows: [(&str, &str, &str, Option<&str>, bool); 5] = [
                 ("av", "showAvatar", "Companion", None, settings.show_avatar),
                 ("mus", "showMusic", "Now playing", None, settings.show_music),
@@ -444,19 +801,27 @@ pub fn draw_settings(
                     "aiu",
                     "showAiUsage",
                     "AI usage",
-                    Some("Claude, Codex & Antigravity (AGY)"),
+                    Some("Concentric ring · Gemini/AGY, GPT/Codex & Claude"),
                     settings.show_ai_usage,
                 ),
             ];
             let card_h: f32 = card_rows
                 .iter()
-                .map(|r| if r.3.is_some() { 48.0 } else { 38.0 })
+                .map(|(_, _, _, det, cur)| {
+                    if det.is_some() || (!cur && at_card_limit) {
+                        48.0
+                    } else {
+                        38.0
+                    }
+                })
                 .sum();
             let card_r = Rect::new(inner.x, y, w, card_h);
             draw_card_box(d2d, card_r);
 
             for (i, (id, key, lbl, detail, cur)) in card_rows.iter().enumerate() {
-                let rh = if detail.is_some() { 48.0 } else { 38.0 };
+                let locked = !*cur && at_card_limit;
+                let eff_detail = if locked { Some(limit_hint) } else { *detail };
+                let rh = if eff_detail.is_some() { 48.0 } else { 38.0 };
                 let row_r = Rect::new(inner.x, y, w, rh);
                 if i > 0 {
                     d2d.draw_line(row_r.x + 12.0, row_r.y, row_r.right() - 12.0, row_r.y, 1.0, Color::white(0.06));
@@ -467,19 +832,21 @@ pub fn draw_settings(
                     &format!("set_card_{}", id),
                     row_r,
                     lbl,
-                    *detail,
+                    eff_detail,
                     *cur,
-                    false,
+                    locked,
                     input,
                 ) {
-                    patch_bool(store, ui, key, v);
+                    if !v || settings.active_home_card_count() < 4 {
+                        patch_bool(store, ui, key, v);
+                    }
                 }
                 y += rh;
             }
             y += 14.0;
 
             d2d.draw_text(
-                "AI CLI Usage (Local)",
+                tr_s("AI CLI Usage (Auto-Detect Plan)", "AI CLI Usage (Deteksi Paket Otomatis)"),
                 Rect::new(inner.x + 2.0, y, w - 76.0, 16.0),
                 &TextStyle::default().size(11.0).medium().color(Color::white(0.45)),
             );
@@ -503,28 +870,25 @@ pub fn draw_settings(
 
             let rows: Vec<(&str, &str, String, bool)> = if ai_limits.is_empty() {
                 vec![
-                    ("claude", "Claude Code", "Scanning Claude Code...".to_string(), false),
-                    ("codex", "OpenAI Codex CLI", "Scanning Codex CLI...".to_string(), false),
-                    ("agy_5h", "Antigravity (AGY · 5 Hours)", "Scanning agy usage...".to_string(), false),
-                    ("agy_weekly", "Antigravity (AGY · Weekly)", "Scanning agy usage...".to_string(), false),
+                    ("agy", "Gemini / Antigravity (AGY)", "Scanning local quota...".to_string(), false),
+                    ("codex", "OpenAI GPT / Codex CLI", "Scanning local quota...".to_string(), false),
+                    ("claude", "Claude Code", "Scanning local quota...".to_string(), false),
                 ]
             } else {
                 ai_limits
                     .iter()
                     .map(|item| {
                         let pname = match item.id.as_str() {
+                            "agy" => "Gemini / Antigravity (AGY)",
+                            "codex" => "OpenAI GPT / Codex CLI",
                             "claude" => "Claude Code",
-                            "codex" => "OpenAI Codex CLI",
-                            "agy_5h" => "Antigravity (AGY · 5 Hours)",
-                            "agy_weekly" => "Antigravity (AGY · Weekly)",
-                            "gemini" => "Gemini CLI",
                             _ => item.label.as_str(),
                         };
                         (
                             item.id.as_str(),
                             pname,
                             if item.detail.is_empty() {
-                                item.reset_label.clone()
+                                item.plan_label.clone()
                             } else {
                                 item.detail.clone()
                             },
@@ -547,18 +911,59 @@ pub fn draw_settings(
                         Color::white(0.06),
                     );
                 }
+                let brand_icon = match *pid {
+                    "claude" => IconId::LogoClaude,
+                    "codex" => IconId::LogoOpenAi,
+                    _ => IconId::LogoAntigravity,
+                };
                 let visible = !settings.hidden_limits.iter().any(|h| h == pid);
-                if let Some(next_vis) = grouped_toggle_row(
-                    d2d,
-                    hits,
-                    &format!("set_cli_{}", pid),
+                let dis = !*is_installed;
+                let h = hits.register(
+                    format!("set_cli_{}", pid),
                     row_r,
-                    pname,
-                    Some(detail.as_str()),
-                    visible && *is_installed,
-                    !*is_installed,
+                    if dis { CursorKind::Arrow } else { CursorKind::Pointer },
+                    None,
                     input,
-                ) {
+                );
+                if h.hovered && !dis {
+                    d2d.fill_rounded_rect(row_r.inset(2.0, 2.0), 8.0, Color::white(0.03));
+                }
+                let badge_r = Rect::new(row_r.x + 12.0, row_r.center_y() - 12.0, 24.0, 24.0);
+                d2d.fill_rounded_rect(badge_r, 7.0, Color::white(if dis { 0.04 } else { 0.07 }));
+                d2d.stroke_rounded_rect(badge_r, 7.0, 1.0, Color::white(0.08));
+                d2d.draw_icon(
+                    brand_icon,
+                    badge_r.inset(4.5, 4.5),
+                    Color::white(if dis { 0.38 } else { 0.90 }),
+                    1.6,
+                    1.0,
+                );
+                let tx = badge_r.right() + 10.0;
+                let tw = (row_r.w - 46.0 - 54.0).max(80.0);
+                d2d.draw_text(
+                    pname,
+                    Rect::new(tx, row_r.y + 7.0, tw, 17.0),
+                    &TextStyle::default()
+                        .size(12.0)
+                        .medium()
+                        .color(Color::white(if dis { 0.45 } else { 0.92 }))
+                        .vcenter()
+                        .ellipsis(),
+                );
+                d2d.draw_text(
+                    detail.as_str(),
+                    Rect::new(tx, row_r.y + 24.0, tw, 15.0),
+                    &TextStyle::default()
+                        .size(10.5)
+                        .color(Color::white(0.42))
+                        .vcenter()
+                        .ellipsis(),
+                );
+                let checked = visible && *is_installed;
+                let sw_r = Rect::new(row_r.right() - 42.0, row_r.center_y() - 9.0, 30.0, 18.0);
+                draw_switch_visual(d2d, hits, &format!("set_cli_{}", pid), sw_r, checked, h.hovered, dis);
+                if h.clicked && !dis {
+                    let next_vis = !checked;
                     let mut next = settings.hidden_limits.clone();
                     if next_vis {
                         next.retain(|h| h != pid);
@@ -815,7 +1220,845 @@ pub fn draw_settings(
                     store.patch_settings(Some(ui), m);
                 }
             }
-            y += dur_h;
+            y += dur_h + 14.0;
+        }
+
+        SettingsSection::Assistant => {
+            if state.model_dropdown_open && input.keys.iter().any(|k| k.vk == VK_ESCAPE) {
+                state.model_dropdown_open = false;
+            }
+            if state.soul_date_str.is_empty() {
+                state.soul_date_str = format_mm_dd_yy_from_meta(&store.soul_md_path());
+            }
+
+            // 1. Two Foto-5 Organic Mesh Gradient Cards side-by-side: SOUL & MEMORY
+            let card_gap = 12.0;
+            let card_w = ((w - card_gap) * 0.5).max(130.0);
+            let card_h = 132.0;
+            let soul_r = Rect::new(inner.x, y, card_w, card_h);
+            let mem_r = Rect::new(soul_r.right() + card_gap, y, card_w, card_h);
+
+            let soul_h = hits.register(
+                "set_asst_card_soul",
+                soul_r,
+                CursorKind::Pointer,
+                Some("Edit persona & aturan AI (SOUL.md)".to_string()),
+                input,
+            );
+            let mem_h = hits.register(
+                "set_asst_card_mem",
+                mem_r,
+                CursorKind::Pointer,
+                Some("Kelola memori jangka panjang AI".to_string()),
+                input,
+            );
+            if soul_h.clicked {
+                state.assistant_card = AssistantCard::Soul;
+                state.model_dropdown_open = false;
+            }
+            if mem_h.clicked {
+                state.assistant_card = AssistantCard::Memory;
+                state.mem_items = memory::load(store);
+                state.model_dropdown_open = false;
+            }
+
+            let mem_date = state
+                .mem_items
+                .first()
+                .and_then(|m| {
+                    let secs = m.at / 1000;
+                    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
+                        .map(|dt| dt.with_timezone(&Local).format("%m.%d.%y").to_string())
+                })
+                .unwrap_or_else(|| Local::now().format("%m.%d.%y").to_string());
+
+            draw_assistant_gradient_card(
+                d2d,
+                "asst_grad_soul",
+                soul_r,
+                true,
+                "SOUL",
+                "ACCESS WITH CARE",
+                &state.soul_date_str,
+                None,
+                state.assistant_card == AssistantCard::Soul,
+                soul_h.hovered,
+            );
+            let mem_badge = if state.mem_items.is_empty() {
+                None
+            } else {
+                Some(format!("{}", state.mem_items.len()))
+            };
+            draw_assistant_gradient_card(
+                d2d,
+                "asst_grad_mem",
+                mem_r,
+                false,
+                "MEMORY",
+                "ACCESS WITH CARE",
+                &mem_date,
+                mem_badge.as_deref(),
+                state.assistant_card == AssistantCard::Memory,
+                mem_h.hovered,
+            );
+            y += card_h + 14.0;
+
+            // 2. Expanded Editor Panel for whichever card is active (SOUL or MEMORY)
+            let rx = inner.x + 12.0;
+            let rw = w - 24.0;
+            match state.assistant_card {
+                AssistantCard::Soul => {
+                    let msg_h = if state.soul_msg.is_empty() { 0.0 } else { 20.0 };
+                    let p_top = y;
+                    let p_h = 186.0 + msg_h;
+                    draw_card_box(d2d, Rect::new(inner.x, p_top, w, p_h));
+                    y += 10.0;
+                    d2d.draw_text(
+                        "SOUL.md · Kepribadian & Aturan AI",
+                        Rect::new(rx, y, rw - 80.0, 17.0),
+                        &TextStyle::default().size(12.0).semibold().color(Color::white(0.92)).vcenter(),
+                    );
+                    y += 19.0;
+                    d2d.draw_text(
+                        "Tulis gaya bahasa atau instruksi pribadi yang selalu diikuti asisten.",
+                        Rect::new(rx, y, rw, 15.0),
+                        &TextStyle::default().size(10.2).color(Color::white(0.48)).ellipsis(),
+                    );
+                    y += 18.0;
+                    state.soul_inp.multiline = true;
+                    let soul_st = TextStyle::default()
+                        .size(11.0)
+                        .color(Color::white(0.92))
+                        .line_height(15.0);
+                    state.soul_inp.draw(
+                        d2d,
+                        hits,
+                        "set_soul_md",
+                        Rect::new(rx, y, rw, 94.0),
+                        "Contoh: Selalu jawab ringkas, santai, pakai Bahasa Indonesia.",
+                        false,
+                        Some(soul_st),
+                        input,
+                    );
+                    y += 100.0;
+                    if draw_primary_btn(
+                        d2d,
+                        hits,
+                        "set_soul_save",
+                        Rect::new(rx, y, 114.0, 26.0),
+                        "Simpan SOUL",
+                        input,
+                    ) {
+                        match store.write_soul_md(&state.soul_inp.text) {
+                            Ok(p) => {
+                                state.soul_date_str = format_mm_dd_yy_from_meta(&p);
+                                state.soul_msg = "SOUL.md tersimpan ✓".to_string();
+                            }
+                            Err(e) => state.soul_msg = e,
+                        }
+                    }
+                    if draw_pill_btn(
+                        d2d,
+                        hits,
+                        "set_soul_open",
+                        Rect::new(rx + 122.0, y + 1.0, 96.0, 24.0),
+                        "Buka File",
+                        false,
+                        None,
+                        input,
+                    ) {
+                        let p = store.soul_md_path();
+                        if !p.exists() {
+                            let _ = store.write_soul_md(&state.soul_inp.text);
+                        }
+                        system::open_path_async(&p.to_string_lossy());
+                    }
+                    if draw_pill_btn(
+                        d2d,
+                        hits,
+                        "set_soul_reload",
+                        Rect::new(rx + 226.0, y + 1.0, 96.0, 24.0),
+                        "Muat Ulang",
+                        false,
+                        None,
+                        input,
+                    ) {
+                        let fresh = store.read_soul_md();
+                        state.soul_inp.set_text(&fresh);
+                        state.soul_date_str = format_mm_dd_yy_from_meta(&store.soul_md_path());
+                        state.soul_msg = "SOUL.md dimuat ulang.".to_string();
+                    }
+                    y += 30.0;
+                    if !state.soul_msg.is_empty() {
+                        d2d.draw_text(
+                            &state.soul_msg,
+                            Rect::new(rx, y, rw, 16.0),
+                            &TextStyle::default().size(10.2).color(Color::rgb(134, 211, 174)).ellipsis(),
+                        );
+                    }
+                    y = p_top + p_h + 14.0;
+                }
+                AssistantCard::Memory => {
+                    const CATS: [&str; 4] = ["profil", "preferensi", "proyek", "umum"];
+                    let cur_cat = CATS[state.mem_cat_idx % CATS.len()];
+                    let shown_items: Vec<AiMemoryEntry> = state.mem_items.iter().take(6).cloned().collect();
+                    let list_h = if shown_items.is_empty() {
+                        34.0
+                    } else {
+                        shown_items.len() as f32 * 30.0
+                    };
+                    let msg_h = if state.mem_msg.is_empty() { 0.0 } else { 18.0 };
+                    let footer_h = if state.mem_items.is_empty() { 0.0 } else { 28.0 };
+                    let p_top = y;
+                    let p_h = 84.0 + list_h + footer_h + msg_h;
+                    draw_card_box(d2d, Rect::new(inner.x, p_top, w, p_h));
+                    y += 10.0;
+                    d2d.draw_text(
+                        "MEMORY · Ingatan Jangka Panjang Asisten",
+                        Rect::new(rx, y, rw - 70.0, 17.0),
+                        &TextStyle::default().size(12.0).semibold().color(Color::white(0.92)).vcenter(),
+                    );
+                    y += 18.0;
+                    d2d.draw_text(
+                        "Fakta tentang kamu (nama, proyek, kebiasaan) agar AI selalu ingat.",
+                        Rect::new(rx, y, rw, 15.0),
+                        &TextStyle::default().size(10.2).color(Color::white(0.48)).ellipsis(),
+                    );
+                    y += 20.0;
+
+                    let cat_w = 80.0;
+                    let add_w = 72.0;
+                    let inp_w = (rw - cat_w - add_w - 12.0).max(110.0);
+                    let mem_act = state.mem_fact_inp.draw(
+                        d2d,
+                        hits,
+                        "set_mem_inp",
+                        Rect::new(rx, y, inp_w, 26.0),
+                        "Tambah fakta, misal: Nama saya Raka, kuliah Teknik Informatika",
+                        false,
+                        None,
+                        input,
+                    );
+                    if draw_pill_btn(
+                        d2d,
+                        hits,
+                        "set_mem_cat",
+                        Rect::new(rx + inp_w + 6.0, y + 1.0, cat_w, 24.0),
+                        cur_cat,
+                        false,
+                        None,
+                        input,
+                    ) {
+                        state.mem_cat_idx = (state.mem_cat_idx + 1) % CATS.len();
+                    }
+                    let add_mem_clicked = draw_primary_btn(
+                        d2d,
+                        hits,
+                        "set_mem_add",
+                        Rect::new(rx + inp_w + cat_w + 12.0, y, add_w, 26.0),
+                        "+ Simpan",
+                        input,
+                    );
+                    if add_mem_clicked || mem_act.submitted {
+                        let fact = state.mem_fact_inp.text.trim().to_string();
+                        if !fact.is_empty() {
+                            let saved = memory::save(store, Some(ui), &fact, cur_cat);
+                            state.mem_fact_inp.clear();
+                            state.mem_items = memory::load(store);
+                            state.mem_msg = if saved.is_some() {
+                                "Memori tersimpan ✓".to_string()
+                            } else {
+                                "Gagal menyimpan memori.".to_string()
+                            };
+                        }
+                    }
+                    y += 34.0;
+
+                    if shown_items.is_empty() {
+                        d2d.draw_text(
+                            "Belum ada memori tersimpan. Tambahkan di atas atau minta lewat chat AI.",
+                            Rect::new(rx, y, rw, 24.0),
+                            &TextStyle::default().size(10.5).color(Color::white(0.42)).vcenter().ellipsis(),
+                        );
+                        y += 30.0;
+                    } else {
+                        for (mi, item) in shown_items.iter().enumerate() {
+                            let row_r = Rect::new(rx, y, rw, 26.0);
+                            d2d.fill_rounded_rect(row_r, 8.0, Color::white(0.035));
+                            let cat_pill = Rect::new(row_r.x + 6.0, row_r.center_y() - 8.5, 62.0, 17.0);
+                            d2d.fill_rounded_rect(cat_pill, 6.0, Color::white(0.08));
+                            d2d.draw_text(
+                                &item.category,
+                                cat_pill,
+                                &TextStyle::default()
+                                    .size(9.0)
+                                    .semibold()
+                                    .color(Color::white(0.76))
+                                    .center()
+                                    .vcenter()
+                                    .ellipsis(),
+                            );
+                            d2d.draw_text(
+                                &item.fact,
+                                Rect::new(cat_pill.right() + 8.0, row_r.y, (row_r.w - 102.0).max(60.0), row_r.h),
+                                &TextStyle::default()
+                                    .size(10.8)
+                                    .color(Color::white(0.88))
+                                    .vcenter()
+                                    .ellipsis(),
+                            );
+                            let del_r = Rect::new(row_r.right() - 24.0, row_r.center_y() - 9.0, 18.0, 18.0);
+                            let dh = hits.register(
+                                &format!("set_mem_del_{}", mi),
+                                del_r,
+                                CursorKind::Pointer,
+                                Some("Hapus memori ini".to_string()),
+                                input,
+                            );
+                            if dh.hovered {
+                                d2d.fill_circle(del_r.center_x(), del_r.center_y(), 8.5, Color::rgba(239, 68, 68, 0.22));
+                            }
+                            d2d.draw_text(
+                                "×",
+                                del_r,
+                                &TextStyle::default()
+                                    .size(12.5)
+                                    .color(if dh.hovered { Color::rgb(248, 113, 113) } else { Color::white(0.45) })
+                                    .center()
+                                    .vcenter(),
+                            );
+                            if dh.clicked {
+                                let removed = memory::delete(store, Some(ui), &item.id);
+                                state.mem_items = memory::load(store);
+                                state.mem_msg = if removed > 0 {
+                                    "Memori dihapus.".to_string()
+                                } else {
+                                    String::new()
+                                };
+                            }
+                            y += 30.0;
+                        }
+                        if draw_pill_btn(
+                            d2d,
+                            hits,
+                            "set_mem_clear",
+                            Rect::new(rx + rw - 112.0, y, 112.0, 22.0),
+                            "Hapus Semua",
+                            false,
+                            None,
+                            input,
+                        ) {
+                            memory::clear(store, Some(ui));
+                            state.mem_items.clear();
+                            state.mem_msg = "Semua memori dibersihkan.".to_string();
+                        }
+                        y += footer_h;
+                    }
+                    if !state.mem_msg.is_empty() {
+                        d2d.draw_text(
+                            &state.mem_msg,
+                            Rect::new(rx, y, rw, 16.0),
+                            &TextStyle::default().size(10.0).color(Color::rgb(134, 211, 174)).ellipsis(),
+                        );
+                    }
+                    y = p_top + p_h + 14.0;
+                }
+            }
+
+            // 3. Redesigned User-Friendly AI API Key & Model Card
+            y = group_label(d2d, inner.x, y, w, "Otak AI (API Key & Model)");
+
+            // Build model list options for active provider tab
+            let cur_tab = state.ai_provider_tab;
+            let dd_options: Vec<(String, String)> = match cur_tab {
+                0 => {
+                    let mut opts: Vec<(String, String)> = router::GEMINI_CURATED_MODELS
+                        .iter()
+                        .map(|(id, tag)| ((*id).to_string(), (*tag).to_string()))
+                        .collect();
+                    for m in &state.gemini_models {
+                        let clean = router::normalize_model_id(AiProviderKind::Gemini, m);
+                        if !clean.is_empty() && !opts.iter().any(|(x, _)| x == &clean) {
+                            opts.push((clean, "Live API".to_string()));
+                        }
+                    }
+                    opts
+                }
+                1 => {
+                    let mut opts: Vec<(String, String)> = [
+                        ("gpt-4o-mini", "OpenAI · Cepat"),
+                        ("gpt-4o", "OpenAI · Pintar"),
+                        ("llama-3.3-70b-versatile", "Groq · Gratis/Cepat"),
+                        ("openai/gpt-4o-mini", "OpenRouter"),
+                    ]
+                    .iter()
+                    .map(|(id, tag)| ((*id).to_string(), (*tag).to_string()))
+                    .collect();
+                    for m in &state.openai_models {
+                        if !opts.iter().any(|(x, _)| x == m) {
+                            opts.push((m.clone(), "Live API".to_string()));
+                        }
+                    }
+                    opts
+                }
+                _ => {
+                    let mut opts: Vec<(String, String)> = state
+                        .router_models
+                        .iter()
+                        .map(|m| (m.clone(), "Router".to_string()))
+                        .collect();
+                    if opts.is_empty() {
+                        opts.push(("gemini-2.5-flash".to_string(), "Default".to_string()));
+                        opts.push(("qwen2.5:7b".to_string(), "Ollama".to_string()));
+                    }
+                    opts
+                }
+            };
+            let model_dd_open = state.model_dropdown_open && !state.model_custom_mode;
+            let dd_shown_count = dd_options.len().min(7);
+            let dd_panel_h = if model_dd_open {
+                12.0 + (dd_shown_count as f32) * 28.0
+            } else {
+                0.0
+            };
+
+            let provider_body_h = match cur_tab {
+                0 => 142.0, // Gemini: 1. Key + Create Link, 2. Model Dropdown
+                1 => 176.0, // OpenAI/Groq: Presets + URL + Key + Model Dropdown
+                _ => 142.0, // Router: URL + Key + Model Dropdown
+            };
+            let msg_extra = if state.router_msg.is_empty() { 0.0 } else { 22.0 };
+            let card_top = y;
+            let card_h = 84.0 + provider_body_h + dd_panel_h + 78.0 + msg_extra;
+            draw_card_box(d2d, Rect::new(inner.x, card_top, w, card_h));
+            y += 10.0;
+
+            // Provider Switcher Tabs — quiet monochrome surface with authentic brand marks
+            let p_tabs: [(usize, IconId, &str); 3] = [
+                (0, IconId::LogoGemini, "Gemini API"),
+                (1, IconId::LogoOpenAi, "OpenAI / Groq"),
+                (2, IconId::Globe, "Local Router"),
+            ];
+            let pt_gap = 8.0;
+            let pt_w = ((rw - pt_gap * 2.0) / 3.0).max(80.0);
+            for (idx, p_icon, p_lbl) in p_tabs {
+                let tr_r = Rect::new(rx + idx as f32 * (pt_w + pt_gap), y, pt_w, 30.0);
+                let act = state.ai_provider_tab == idx;
+                let th = hits.register(
+                    format!("set_ai_ptab_{}", idx),
+                    tr_r,
+                    CursorKind::Pointer,
+                    None,
+                    input,
+                );
+                d2d.fill_rounded_rect(
+                    tr_r,
+                    9.0,
+                    if act {
+                        Color::white(0.11)
+                    } else if th.hovered {
+                        Color::white(0.06)
+                    } else {
+                        Color::white(0.025)
+                    },
+                );
+                d2d.stroke_rounded_rect(
+                    tr_r,
+                    9.0,
+                    1.0,
+                    if act {
+                        Color::white(0.24)
+                    } else {
+                        Color::white(0.07)
+                    },
+                );
+                d2d.draw_icon(
+                    p_icon,
+                    Rect::new(tr_r.x + 10.0, tr_r.center_y() - 6.5, 13.0, 13.0),
+                    Color::white(if act { 0.94 } else { 0.56 }),
+                    1.8,
+                    1.0,
+                );
+                d2d.draw_text(
+                    p_lbl,
+                    Rect::new(tr_r.x + 28.0, tr_r.y, tr_r.w - 34.0, tr_r.h),
+                    &TextStyle::default()
+                        .size(11.0)
+                        .semibold()
+                        .color(Color::white(if act { 0.96 } else { 0.60 }))
+                        .vcenter()
+                        .ellipsis(),
+                );
+                if th.clicked && state.ai_provider_tab != idx {
+                    state.ai_provider_tab = idx;
+                    state.model_dropdown_open = false;
+                    state.model_custom_mode = false;
+                }
+            }
+            y += 38.0;
+
+            // Active Priority row
+            let prio_seg_w = 248.0_f32.min((rw * 0.66).max(160.0));
+            let prio_lbl_w = (rw - prio_seg_w - 8.0).max(60.0);
+            d2d.draw_text(
+                "Prioritas Utama",
+                Rect::new(rx, y, prio_lbl_w, 26.0),
+                &TextStyle::default().size(11.0).medium().color(Color::white(0.76)).vcenter(),
+            );
+            if let Some(prio) = draw_segmented(
+                d2d,
+                hits,
+                "set_ai_prio",
+                Rect::new(rx + rw - prio_seg_w, y, prio_seg_w, 24.0),
+                &[
+                    ("auto", "Auto"),
+                    ("gemini", "Gemini"),
+                    ("openai", "OpenAI"),
+                    ("router", "Router"),
+                ],
+                &settings.dn_ai_primary_provider,
+                None,
+                input,
+            ) {
+                patch_str(store, ui, "dnAiPrimaryProvider", &prio);
+            }
+            y += 34.0;
+            d2d.draw_line(rx, y, rx + rw, y, 1.0, Color::white(0.06));
+            y += 10.0;
+
+            // Provider-Specific Form + Model Dropdown
+            if cur_tab == 0 {
+                // Step 1: Gemini API Key + quick get key link
+                d2d.draw_text(
+                    "1. Tempel Gemini API Key",
+                    Rect::new(rx, y, rw - 118.0, 18.0),
+                    &TextStyle::default().size(11.2).medium().color(Color::white(0.90)).vcenter(),
+                );
+                if draw_pill_btn(
+                    d2d,
+                    hits,
+                    "set_g_getkey",
+                    Rect::new(rx + rw - 110.0, y - 2.0, 110.0, 20.0),
+                    "Buat API Key ↗",
+                    false,
+                    None,
+                    input,
+                ) {
+                    system::open_url_async("https://aistudio.google.com/apikey");
+                }
+                y += 22.0;
+                state.gemini_key_inp.draw(
+                    d2d,
+                    hits,
+                    "set_g_key",
+                    Rect::new(rx, y, rw, 26.0),
+                    "Tempel key Google AI Studio di sini (AIzaSy...)",
+                    true,
+                    None,
+                    input,
+                );
+                y += 34.0;
+
+                // Step 2: Gemini Model Dropdown + editable field
+                d2d.draw_text(
+                    "2. Pilih Model Gemini",
+                    Rect::new(rx, y, rw, 18.0),
+                    &TextStyle::default().size(11.2).medium().color(Color::white(0.90)).vcenter(),
+                );
+                y += 22.0;
+            } else if cur_tab == 1 {
+                // Quick Presets row
+                d2d.draw_text(
+                    "Preset cepat:",
+                    Rect::new(rx, y, 78.0, 22.0),
+                    &TextStyle::default().size(10.5).color(Color::white(0.55)).vcenter(),
+                );
+                let mut px = rx + 80.0;
+                for (pid, plbl, purl, pmod) in [
+                    ("oa", "OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"),
+                    ("gq", "Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+                    ("or", "OpenRouter", "https://openrouter.ai/api/v1", "openai/gpt-4o-mini"),
+                ] {
+                    if draw_pill_btn(
+                        d2d,
+                        hits,
+                        &format!("set_oa_pre_{}", pid),
+                        Rect::new(px, y, 76.0, 22.0),
+                        plbl,
+                        state.openai_url_inp.text.trim() == purl,
+                        None,
+                        input,
+                    ) {
+                        state.openai_url_inp.set_text(purl);
+                        state.openai_model_inp.set_text(pmod);
+                    }
+                    px += 82.0;
+                }
+                y += 28.0;
+                d2d.draw_text("Endpoint URL", Rect::new(rx, y, 92.0, 24.0), &TextStyle::default().size(11.0).color(Color::white(0.72)).vcenter());
+                state.openai_url_inp.draw(d2d, hits, "set_oa_url", Rect::new(rx + 96.0, y, rw - 96.0, 25.0), "https://api.openai.com/v1", false, None, input);
+                y += 30.0;
+                d2d.draw_text("API Key", Rect::new(rx, y, 92.0, 24.0), &TextStyle::default().size(11.0).color(Color::white(0.72)).vcenter());
+                state.openai_key_inp.draw(d2d, hits, "set_oa_key", Rect::new(rx + 96.0, y, rw - 96.0, 25.0), "sk-... / gsk_...", true, None, input);
+                y += 32.0;
+                d2d.draw_text("Model", Rect::new(rx, y, rw, 18.0), &TextStyle::default().size(11.0).medium().color(Color::white(0.84)).vcenter());
+                y += 22.0;
+            } else {
+                d2d.draw_text("Router URL", Rect::new(rx, y, 92.0, 24.0), &TextStyle::default().size(11.0).color(Color::white(0.72)).vcenter());
+                state.router_url_inp.draw(d2d, hits, "set_r_url", Rect::new(rx + 96.0, y, rw - 96.0, 25.0), "http://127.0.0.1:11434/v1", false, None, input);
+                y += 30.0;
+                d2d.draw_text("API Key", Rect::new(rx, y, 92.0, 24.0), &TextStyle::default().size(11.0).color(Color::white(0.72)).vcenter());
+                state.router_key_inp.draw(d2d, hits, "set_r_key", Rect::new(rx + 96.0, y, rw - 96.0, 25.0), "Opsional untuk localhost", true, None, input);
+                y += 32.0;
+                d2d.draw_text("Default Model", Rect::new(rx, y, rw, 18.0), &TextStyle::default().size(11.0).medium().color(Color::white(0.84)).vcenter());
+                y += 22.0;
+            }
+
+            // Single Clean Unified Model Selector (no duplicate side-by-side input!)
+            let cur_model_txt = match cur_tab {
+                0 => router::normalize_model_id(AiProviderKind::Gemini, &state.gemini_model_inp.text),
+                1 => state.openai_model_inp.text.trim().to_string(),
+                _ => state.router_model_inp.text.trim().to_string(),
+            };
+            let toggle_w = 72.0;
+            let main_w = (rw - toggle_w - 8.0).max(160.0);
+            let main_r = Rect::new(rx, y, main_w, 27.0);
+            if !state.model_custom_mode {
+                let dd_h = hits.register(
+                    "set_ai_mod_dd_toggle",
+                    main_r,
+                    CursorKind::Pointer,
+                    None,
+                    input,
+                );
+                d2d.fill_rounded_rect(
+                    main_r,
+                    8.0,
+                    Color::white(if dd_h.hovered || state.model_dropdown_open { 0.11 } else { 0.06 }),
+                );
+                d2d.stroke_rounded_rect(
+                    main_r,
+                    8.0,
+                    1.0,
+                    Color::white(if state.model_dropdown_open { 0.28 } else { 0.11 }),
+                );
+                let dd_label = if cur_model_txt.is_empty() {
+                    "Pilih model...".to_string()
+                } else {
+                    cur_model_txt.clone()
+                };
+                d2d.draw_text(
+                    &dd_label,
+                    Rect::new(main_r.x + 10.0, main_r.y, main_r.w - 30.0, main_r.h),
+                    &TextStyle::default().size(11.0).medium().color(Color::white(0.92)).vcenter().ellipsis(),
+                );
+                d2d.draw_icon(
+                    IconId::ChevronDown,
+                    Rect::new(main_r.right() - 19.0, main_r.center_y() - 5.5, 11.0, 11.0),
+                    Color::white(0.68),
+                    1.8,
+                    1.0,
+                );
+                if dd_h.clicked {
+                    state.model_dropdown_open = !state.model_dropdown_open;
+                }
+            } else {
+                match cur_tab {
+                    0 => {
+                        state.gemini_model_inp.draw(d2d, hits, "set_g_mod", main_r, "Ketik ID model Gemini...", false, None, input);
+                    }
+                    1 => {
+                        state.openai_model_inp.draw(d2d, hits, "set_oa_mod", main_r, "Ketik ID model OpenAI/Groq...", false, None, input);
+                    }
+                    _ => {
+                        state.router_model_inp.draw(d2d, hits, "set_r_mod", main_r, "Ketik ID model Router...", false, None, input);
+                    }
+                }
+            }
+            if draw_pill_btn(
+                d2d,
+                hits,
+                "set_ai_mod_custom_toggle",
+                Rect::new(main_r.right() + 8.0, y + 1.0, toggle_w, 25.0),
+                if state.model_custom_mode { "Daftar" } else { "Custom" },
+                state.model_custom_mode,
+                None,
+                input,
+            ) {
+                state.model_custom_mode = !state.model_custom_mode;
+                if state.model_custom_mode {
+                    state.model_dropdown_open = false;
+                }
+            }
+            y += 33.0;
+
+            if model_dd_open {
+                let panel = Rect::new(rx, y, rw, dd_panel_h - 4.0);
+                d2d.fill_rounded_rect(panel, 10.0, Color::rgba(16, 18, 24, 0.98));
+                d2d.stroke_rounded_rect(panel, 10.0, 1.0, Color::white(0.12));
+                for (mi, (m_id, m_tag)) in dd_options.iter().take(dd_shown_count).enumerate() {
+                    let opt_r = Rect::new(panel.x + 5.0, panel.y + 4.0 + mi as f32 * 28.0, panel.w - 10.0, 26.0);
+                    let is_sel = cur_model_txt.eq_ignore_ascii_case(m_id);
+                    let oh = hits.register(
+                        format!("set_ai_mod_opt_{}", mi),
+                        opt_r,
+                        CursorKind::Pointer,
+                        None,
+                        input,
+                    );
+                    if is_sel {
+                        d2d.fill_rounded_rect(opt_r, 7.0, Color::white(0.10));
+                    } else if oh.hovered {
+                        d2d.fill_rounded_rect(opt_r, 7.0, Color::white(0.055));
+                    }
+                    if is_sel {
+                        d2d.draw_icon(
+                            IconId::Check,
+                            Rect::new(opt_r.x + 7.0, opt_r.center_y() - 5.5, 11.0, 11.0),
+                            Color::white(0.92),
+                            2.0,
+                            1.0,
+                        );
+                    }
+                    d2d.draw_text(
+                        m_id,
+                        Rect::new(opt_r.x + 24.0, opt_r.y, (opt_r.w - 150.0).max(80.0), opt_r.h),
+                        &TextStyle::default()
+                            .size(11.0)
+                            .medium()
+                            .color(Color::white(if is_sel { 0.98 } else { 0.80 }))
+                            .vcenter()
+                            .ellipsis(),
+                    );
+                    d2d.draw_text(
+                        m_tag,
+                        Rect::new(opt_r.right() - 124.0, opt_r.y, 118.0, opt_r.h),
+                        &TextStyle::default()
+                            .size(9.5)
+                            .color(Color::white(0.48))
+                            .right()
+                            .vcenter()
+                            .ellipsis(),
+                    );
+                    if oh.clicked {
+                        match cur_tab {
+                            0 => {
+                                state.gemini_model_inp.set_text(m_id);
+                                patch_str(store, ui, "dnGeminiModel", m_id);
+                            }
+                            1 => {
+                                state.openai_model_inp.set_text(m_id);
+                                patch_str(store, ui, "dnOpenaiModel", m_id);
+                            }
+                            _ => {
+                                state.router_model_inp.set_text(m_id);
+                                patch_str(store, ui, "dnRouterModel", m_id);
+                            }
+                        }
+                        state.model_dropdown_open = false;
+                    }
+                }
+                y += dd_panel_h;
+            }
+
+            y += 6.0;
+            d2d.draw_line(rx, y, rx + rw, y, 1.0, Color::white(0.06));
+            y += 10.0;
+
+            // Action row: Save & Test directly persists edits FIRST before testing!
+            let test_lbl = if state.ai_testing {
+                "Menghubungkan..."
+            } else {
+                match cur_tab {
+                    0 => "Simpan & Tes Gemini",
+                    1 => "Simpan & Tes OpenAI",
+                    _ => "Simpan & Tes Router",
+                }
+            };
+            if draw_primary_btn(
+                d2d,
+                hits,
+                "set_ai_save_test",
+                Rect::new(rx, y, 154.0, 26.0),
+                test_lbl,
+                input,
+            ) && !state.ai_testing
+            {
+                let clean_gm = router::normalize_model_id(AiProviderKind::Gemini, &state.gemini_model_inp.text);
+                let final_gm = if clean_gm.is_empty() {
+                    router::DEFAULT_GEMINI_MODEL.to_string()
+                } else {
+                    clean_gm
+                };
+                state.gemini_model_inp.set_text(&final_gm);
+
+                let mut m = Map::new();
+                m.insert("dnRouterBaseUrl".to_string(), Value::String(state.router_url_inp.text.trim().to_string()));
+                m.insert("dnRouterModel".to_string(), Value::String(state.router_model_inp.text.trim().to_string()));
+                m.insert("dnGeminiModel".to_string(), Value::String(final_gm));
+                m.insert("dnOpenaiBaseUrl".to_string(), Value::String(state.openai_url_inp.text.trim().to_string()));
+                m.insert("dnOpenaiModel".to_string(), Value::String(state.openai_model_inp.text.trim().to_string()));
+                store.patch_settings(Some(ui), m);
+                let _ = store.write_router_api_key(Some(ui), state.router_key_inp.text.trim());
+                let _ = store.write_gemini_api_key(Some(ui), state.gemini_key_inp.text.trim());
+                let _ = store.write_openai_api_key(Some(ui), state.openai_key_inp.text.trim());
+
+                let (kind, pname) = match cur_tab {
+                    0 => (AiProviderKind::Gemini, "gemini"),
+                    1 => (AiProviderKind::OpenAi, "openai"),
+                    _ => (AiProviderKind::Router, "router"),
+                };
+                if cur_tab == 0 && !state.gemini_key_inp.text.trim().is_empty() && settings.dn_ai_primary_provider == "auto" {
+                    patch_str(store, ui, "dnAiPrimaryProvider", "gemini");
+                }
+                state.ai_testing = true;
+                state.router_msg = "Menyimpan key & menguji koneksi API...".to_string();
+                let st = store.clone();
+                let u = ui.clone();
+                let p_tag = pname.to_string();
+                rt.spawn(async move {
+                    let (ok, models, msg) = router::probe_single_provider(&st, Some(&u), kind).await;
+                    u.send(UiEvent::RouterModelsResult {
+                        provider: p_tag,
+                        ok,
+                        models,
+                        msg,
+                    });
+                });
+            }
+
+            // AI Access (Auto / Manual) right-aligned neatly
+            if let Some(mode) = draw_segmented(
+                d2d,
+                hits,
+                "set_ai_access",
+                Rect::new(rx + rw - 134.0, y, 134.0, 25.0),
+                &[("auto", "Auto"), ("manual", "Manual")],
+                &settings.dn_ai_access_mode,
+                None,
+                input,
+            ) {
+                patch_str(store, ui, "dnAiAccessMode", &mode);
+            }
+            d2d.draw_text(
+                "Izin Aksi",
+                Rect::new(rx + rw - 196.0, y, 56.0, 25.0),
+                &TextStyle::default().size(10.2).color(Color::white(0.55)).right().vcenter(),
+            );
+            y += 32.0;
+
+            if !state.router_msg.is_empty() {
+                let is_good = state.router_msg.contains("✓") || state.router_msg.contains("OK");
+                d2d.draw_text(
+                    &state.router_msg,
+                    Rect::new(rx, y, rw, 18.0),
+                    &TextStyle::default()
+                        .size(10.5)
+                        .color(if is_good { Color::rgb(134, 211, 174) } else { Color::rgb(226, 184, 114) })
+                        .ellipsis(),
+                );
+            }
+            y = card_top + card_h + 14.0;
         }
 
         SettingsSection::Voice => {
@@ -826,7 +2069,7 @@ pub fn draw_settings(
                 state.voice_dropdown_open = false;
             }
 
-            let stt_detail = if let Some(lbl) = whisper::active_backend_label() {
+            let stt_detail = if let Some(lbl) = state.whisper_backend_lbl.as_deref() {
                 format!("Local runtime ready ({})", lbl)
             } else {
                 "Voice model not installed — download CPU or CUDA below".to_string()
@@ -852,7 +2095,19 @@ pub fn draw_settings(
                     true,
                 ));
             }
-            for v in all_voices.iter().filter(|v| !v.is_edge_neural()) {
+            for v in all_voices.iter().filter(|v| v.is_local_neural()) {
+                voice_opts.push((
+                    v.id.clone(),
+                    format!("{} ({})", v.name, v.language),
+                    v.name.clone(),
+                    "Local Neural",
+                    true,
+                ));
+            }
+            for v in all_voices
+                .iter()
+                .filter(|v| !v.is_edge_neural() && !v.is_local_neural())
+            {
                 let short = v
                     .name
                     .replace("Microsoft ", "")
@@ -884,15 +2139,17 @@ pub fn draw_settings(
             let has_id_voice = voice_mgr.has_indonesian_voice();
             let row2_h = if !has_id_voice { 32.0 } else { 0.0 };
             let msg_h = if state.mic_test_msg.is_empty() { 0.0 } else { 22.0 };
-            let act_h = 44.0 + row2_h + msg_h;
+            let local_msg_h = if state.local_tts_msg.is_empty() { 0.0 } else { 20.0 };
+            let act_h = 44.0 + row2_h + msg_h + local_msg_h;
+            let voice_dd_open = state.voice_dropdown_open;
             let dd_item_h = 30.0_f32;
             let dd_panel_h = 10.0 + (voice_opts.len() as f32) * dd_item_h;
-            let dd_block_h = if state.voice_dropdown_open {
+            let dd_block_h = if voice_dd_open {
                 dd_panel_h + 8.0
             } else {
                 0.0
             };
-            let card_h = 4.0 * 48.0 + dd_block_h + act_h;
+            let card_h = 5.0 * 48.0 + dd_block_h + act_h;
             draw_card_box(d2d, Rect::new(inner.x, y, w, card_h));
 
             // Row 1: Balasan Suara (TTS) toggle
@@ -1000,7 +2257,7 @@ pub fn draw_settings(
             }
             y += 48.0;
 
-            if state.voice_dropdown_open {
+            if voice_dd_open {
                 let panel = Rect::new(inner.x + 12.0, y + 2.0, w - 24.0, dd_panel_h);
                 d2d.fill_rounded_rect(panel, 10.0, Color::rgba(14, 16, 22, 0.96));
                 d2d.stroke_rounded_rect(panel, 10.0, 1.0, Color::white(0.14));
@@ -1061,11 +2318,7 @@ pub fn draw_settings(
                     d2d.fill_rounded_rect(
                         badge_r,
                         9.0,
-                        if *is_neural {
-                            Color::rgba(56, 189, 248, 0.14)
-                        } else {
-                            Color::white(0.07)
-                        },
+                        Color::white(if *is_neural { 0.11 } else { 0.05 }),
                     );
                     d2d.draw_text(
                         badge,
@@ -1073,11 +2326,7 @@ pub fn draw_settings(
                         &TextStyle::default()
                             .size(9.5)
                             .medium()
-                            .color(if *is_neural {
-                                Color::rgb(125, 211, 252)
-                            } else {
-                                Color::white(0.55)
-                            })
+                            .color(Color::white(if *is_neural { 0.82 } else { 0.50 }))
                             .center()
                             .vcenter(),
                     );
@@ -1134,6 +2383,59 @@ pub fn draw_settings(
                 y += 48.0;
             }
 
+            // Row 5: Mic Noise Suppression (Cooling Pad / Fan filter)
+            let ns_r = Rect::new(inner.x, y, w, 48.0);
+            d2d.draw_line(
+                ns_r.x + 12.0,
+                ns_r.y,
+                ns_r.right() - 12.0,
+                ns_r.y,
+                1.0,
+                Color::white(0.06),
+            );
+            let ns_seg_w = 180.0_f32;
+            let ns_tw = (ns_r.w - ns_seg_w - 32.0).max(90.0);
+            d2d.draw_text(
+                tr_s("Mic Noise Suppression", "Filter Noise Mic"),
+                Rect::new(ns_r.x + 12.0, ns_r.y + 7.0, ns_tw, 17.0),
+                &TextStyle::default()
+                    .size(12.0)
+                    .medium()
+                    .color(Color::white(0.92))
+                    .vcenter()
+                    .ellipsis(),
+            );
+            d2d.draw_text(
+                tr_s(
+                    "Filters cooling pad & fan hum during voice",
+                    "Saring suara kipas/cooling pad saat voice",
+                ),
+                Rect::new(ns_r.x + 12.0, ns_r.y + 24.0, ns_tw, 15.0),
+                &TextStyle::default()
+                    .size(10.2)
+                    .color(Color::white(0.44))
+                    .vcenter()
+                    .ellipsis(),
+            );
+            if let Some(ns) = draw_segmented(
+                d2d,
+                hits,
+                "set_mic_noise_supp",
+                Rect::new(ns_r.right() - ns_seg_w - 12.0, ns_r.center_y() - 13.0, ns_seg_w, 26.0),
+                &[
+                    ("off", "Off"),
+                    ("auto", "Auto"),
+                    ("strong", tr_s("Strong", "Kuat")),
+                ],
+                &settings.mic_noise_suppression,
+                None,
+                input,
+            ) {
+                voice_mgr.set_noise_suppression(&ns);
+                patch_str(store, ui, "micNoiseSuppression", &ns);
+            }
+            y += 48.0;
+
             d2d.draw_line(inner.x + 12.0, y, inner.x + w - 12.0, y, 1.0, Color::white(0.06));
             if draw_pill_btn(
                 d2d,
@@ -1142,7 +2444,7 @@ pub fn draw_settings(
                 Rect::new(inner.x + 12.0, y + 10.0, 90.0, 24.0),
                 "Test Voice",
                 false,
-                Some(accent),
+                None,
                 input,
             ) {
                 let vm = Arc::clone(voice_mgr);
@@ -1154,10 +2456,10 @@ pub fn draw_settings(
                 d2d,
                 hits,
                 "set_test_mic",
-                Rect::new(inner.x + 108.0, y + 10.0, 118.0, 24.0),
+                Rect::new(inner.x + 108.0, y + 10.0, 114.0, 24.0),
                 if state.mic_testing { "Recording 5s..." } else { "Test Mic (5s)" },
                 state.mic_testing,
-                Some(Color::rgb(255, 159, 10)),
+                None,
                 input,
             ) && !state.mic_testing
             {
@@ -1170,6 +2472,28 @@ pub fn draw_settings(
                     state.mic_test_msg = "Listening for 4.5 seconds...".to_string();
                     voice_mgr.run_mic_test(rt, ui.clone());
                 }
+            }
+            if draw_pill_btn(
+                d2d,
+                hits,
+                "set_rescan_tts",
+                Rect::new(inner.x + 228.0, y + 10.0, 134.0, 24.0),
+                tr_s("Rescan Local TTS", "Scan Ulang TTS"),
+                false,
+                None,
+                input,
+            ) {
+                let vm = Arc::clone(voice_mgr);
+                let u = ui.clone();
+                let dir = state.local_tts_dir_inp.text.trim().to_string();
+                rt.spawn_blocking(move || {
+                    crate::voice::local_tts::set_custom_tts_dir(&dir);
+                    let count = vm.rescan_local_tts();
+                    u.send(UiEvent::LocalTtsRescanned {
+                        count,
+                        message: format!("Ditemukan {} model TTS lokal (Supertonic/Kokoro/Piper).", count),
+                    });
+                });
             }
 
             if !has_id_voice {
@@ -1194,14 +2518,21 @@ pub fn draw_settings(
                     &TextStyle::default().size(10.5).color(Color::white(0.75)).ellipsis(),
                 );
             }
+            if !state.local_tts_msg.is_empty() {
+                d2d.draw_text(
+                    &state.local_tts_msg,
+                    Rect::new(inner.x + 12.0, y + 40.0 + row2_h + msg_h, w - 24.0, 18.0),
+                    &TextStyle::default().size(10.2).color(Color::rgb(125, 211, 252)).ellipsis(),
+                );
+            }
             y += act_h + 14.0;
 
             y = group_label(d2d, inner.x, y, w, "Download Voice Model (Whisper STT)");
             let dl_active = state.whisper_dl_active || voice_mgr.downloader.is_downloading();
             let has_gpu = downloader::has_nvidia_gpu();
-            let has_model = whisper::has_complete_model();
-            let cpu_installed = whisper::has_cpu_cli() && has_model;
-            let cuda_installed = whisper::has_cuda_cli() && has_model;
+            let has_model = state.whisper_has_model;
+            let cpu_installed = state.whisper_cpu_ok;
+            let cuda_installed = state.whisper_cuda_ok;
             let dl_msg_h = if !dl_active && !state.whisper_dl_msg.is_empty() {
                 20.0
             } else {
@@ -1210,7 +2541,7 @@ pub fn draw_settings(
             let dl_card_h = if dl_active { 66.0 } else { 66.0 + dl_msg_h };
             draw_card_box(d2d, Rect::new(inner.x, y, w, dl_card_h));
 
-            let hint_txt = if let Some(active_lbl) = whisper::active_backend_label() {
+            let hint_txt = if let Some(active_lbl) = state.whisper_backend_lbl.as_deref() {
                 if has_gpu {
                     format!("Installed: {} • NVIDIA GPU detected", active_lbl)
                 } else {
@@ -1300,11 +2631,7 @@ pub fn draw_settings(
                     Rect::new(inner.x + 12.0, y + 29.0, btn_w, 26.0),
                     cpu_lbl,
                     cpu_installed,
-                    Some(if cpu_installed {
-                        Color::rgb(52, 211, 153)
-                    } else {
-                        Color::rgb(56, 189, 248)
-                    }),
+                    None,
                     input,
                 ) && !cpu_installed
                 {
@@ -1324,11 +2651,7 @@ pub fn draw_settings(
                     Rect::new(inner.x + 12.0 + btn_w + 10.0, y + 29.0, btn_w, 26.0),
                     cuda_lbl,
                     cuda_installed,
-                    Some(if cuda_installed {
-                        Color::rgb(52, 211, 153)
-                    } else {
-                        Color::rgb(168, 85, 247)
-                    }),
+                    None,
                     input,
                 ) && !cuda_installed
                 {
@@ -1533,6 +2856,1114 @@ pub fn draw_settings(
             }
         }
 
+        SettingsSection::Integrations => {
+            if !state.ob_ws_requested {
+                state.ob_ws_requested = true;
+                state.ob_mcp_detected = integrations::read_openbot_mcp_connected(settings.bridge_server_port);
+                let st_c = store.clone();
+                let u = ui.clone();
+                rt.spawn(async move {
+                    let info = integrations::probe_openbot(&st_c).await;
+                    u.send(UiEvent::OpenBotProbeResult {
+                        ok: info.ok,
+                        agents: info.agents,
+                        message: info.message,
+                    });
+                });
+            }
+
+            let rx = inner.x + 12.0;
+            let rw = w - 24.0;
+            let eff_port = if settings.bridge_server_port < 1024 {
+                19480
+            } else {
+                settings.bridge_server_port
+            };
+            let mut sec_val = state.bridge_secret_inp.text.trim().to_string();
+            if sec_val.is_empty() {
+                sec_val = store.read_bridge_secret(None);
+            }
+            if sec_val.is_empty() {
+                sec_val = crate::backend::bridge_server::generate_bridge_secret();
+                let _ = store.write_bridge_secret(Some(ui), &sec_val);
+                state.bridge_secret_inp.set_text(&sec_val);
+            }
+
+            // 1. Clickable Brand Tiles (OpenBot & Gmail / Google Calendar)
+            let ob_online = state.openbot_online == Some(true);
+            let bot_cnt = if !state.ob_workspace_agents.is_empty() {
+                state.ob_workspace_agents.len()
+            } else {
+                state.openbot_agents.len()
+            };
+            let gc_connected = settings.gcal_enabled;
+
+            y = group_label(d2d, inner.x, y, w, "Integrasi Aplikasi (Klik logo untuk mengatur)");
+            let tile_gap = 10.0;
+            let tile_w = ((w - tile_gap) * 0.5).max(150.0);
+            let tile_h = 74.0;
+            let ob_tile_r = Rect::new(inner.x, y, tile_w, tile_h);
+            let gc_tile_r = Rect::new(inner.x + tile_w + tile_gap, y, tile_w, tile_h);
+
+            let ob_sel = state.selected_integration == Some(IntegrationPanel::OpenBot);
+            let gc_sel = state.selected_integration == Some(IntegrationPanel::GoogleCalendar);
+
+            let ob_th = hits.register(
+                "set_integ_tile_openbot",
+                ob_tile_r,
+                CursorKind::Pointer,
+                Some("Buka pengaturan OpenBot Desktop & MCP".to_string()),
+                input,
+            );
+            let gc_th = hits.register(
+                "set_integ_tile_gcal",
+                gc_tile_r,
+                CursorKind::Pointer,
+                Some("Buka pengaturan Google Calendar & Gmail OAuth".to_string()),
+                input,
+            );
+
+            let ob_sub = if ob_online && bot_cnt > 0 {
+                format!("Terhubung · {} bot", bot_cnt)
+            } else if ob_online {
+                "Terhubung ✓".to_string()
+            } else if settings.openbot_enabled {
+                "Aktif · Klik atur".to_string()
+            } else {
+                "Belum terhubung".to_string()
+            };
+            let ob_dot = if ob_online {
+                Color::rgb(52, 211, 153)
+            } else if settings.openbot_enabled {
+                Color::rgb(251, 191, 36)
+            } else {
+                Color::white(0.32)
+            };
+
+            let gc_sub = if gc_connected {
+                let acct = settings.gcal_account_email.trim();
+                if acct.is_empty() {
+                    "Terhubung ✓".to_string()
+                } else {
+                    acct.to_string()
+                }
+            } else {
+                "Gmail · Klik hubungkan".to_string()
+            };
+            let gc_dot = if gc_connected {
+                Color::rgb(52, 211, 153)
+            } else {
+                Color::white(0.32)
+            };
+
+            for (tr_r, sel, hov, icon, title, sub, dot_col) in [
+                (
+                    ob_tile_r,
+                    ob_sel,
+                    ob_th.hovered,
+                    IconId::LogoOpenBot,
+                    "OpenBot",
+                    ob_sub,
+                    ob_dot,
+                ),
+                (
+                    gc_tile_r,
+                    gc_sel,
+                    gc_th.hovered,
+                    IconId::LogoGmail,
+                    "Google Calendar",
+                    gc_sub,
+                    gc_dot,
+                ),
+            ] {
+                d2d.fill_rounded_rect(
+                    tr_r,
+                    12.0,
+                    if sel {
+                        Color::white(0.085)
+                    } else if hov {
+                        Color::white(0.055)
+                    } else {
+                        Color::white(0.032)
+                    },
+                );
+                d2d.stroke_rounded_rect(
+                    tr_r,
+                    12.0,
+                    if sel { 1.35 } else { 1.0 },
+                    if sel {
+                        Color::white(0.36)
+                    } else if hov {
+                        Color::white(0.16)
+                    } else {
+                        Color::white(0.07)
+                    },
+                );
+
+                let badge_r = Rect::new(tr_r.x + 12.0, tr_r.center_y() - 19.0, 38.0, 38.0);
+                d2d.fill_rounded_rect(badge_r, 10.0, Color::white(0.065));
+                d2d.stroke_rounded_rect(badge_r, 10.0, 1.0, Color::white(0.10));
+                d2d.draw_icon(icon, badge_r.inset(8.0, 8.0), Color::white(1.0), 1.8, 1.0);
+
+                let tx = badge_r.right() + 11.0;
+                let tw = (tr_r.right() - 28.0 - tx).max(40.0);
+                d2d.draw_text(
+                    title,
+                    Rect::new(tx, tr_r.y + 16.0, tw, 18.0),
+                    &TextStyle::default()
+                        .size(12.5)
+                        .semibold()
+                        .color(Color::white(0.95))
+                        .vcenter()
+                        .ellipsis(),
+                );
+                d2d.fill_circle(tx + 3.5, tr_r.y + 45.0, 3.2, dot_col);
+                d2d.draw_text(
+                    &sub,
+                    Rect::new(tx + 11.0, tr_r.y + 36.0, (tw - 11.0).max(20.0), 18.0),
+                    &TextStyle::default()
+                        .size(10.5)
+                        .color(Color::white(if sel || hov { 0.78 } else { 0.54 }))
+                        .vcenter()
+                        .ellipsis(),
+                );
+                d2d.draw_icon(
+                    if sel {
+                        IconId::ChevronDown
+                    } else {
+                        IconId::ChevronRight
+                    },
+                    Rect::new(tr_r.right() - 22.0, tr_r.center_y() - 6.0, 12.0, 12.0),
+                    Color::white(if sel { 0.85 } else { 0.42 }),
+                    1.9,
+                    1.0,
+                );
+            }
+
+            if ob_th.clicked {
+                state.selected_integration = if ob_sel {
+                    None
+                } else {
+                    Some(IntegrationPanel::OpenBot)
+                };
+            }
+            if gc_th.clicked {
+                state.selected_integration = if gc_sel {
+                    None
+                } else {
+                    Some(IntegrationPanel::GoogleCalendar)
+                };
+            }
+            y += tile_h + 12.0;
+
+            // 1a. Unified User-Friendly OpenBot & 2-Way MCP Card (expanded on click)
+            if state.selected_integration == Some(IntegrationPanel::OpenBot) {
+                y = group_label(d2d, inner.x, y, w, "OpenBot Desktop (2-Arah & Bot Aktif)");
+
+            let has_bots = !state.ob_workspace_agents.is_empty() || !state.openbot_agents.is_empty();
+            let bots_h = if has_bots { 54.0 } else { 0.0 };
+            let show_copy_box = !state.ob_mcp_detected || state.ob_show_mcp_copy;
+            let mcp_box_h = if show_copy_box { 108.0 } else { 36.0 };
+            let adv_h = if state.ob_show_advanced { 216.0 } else { 0.0 };
+            let msg_h = if state.openbot_msg.is_empty() && state.bridge_msg.is_empty() {
+                0.0
+            } else {
+                20.0
+            };
+
+            let ob_top = y;
+            let ob_h = 88.0 + bots_h + mcp_box_h + 36.0 + adv_h + msg_h;
+            draw_card_box(d2d, Rect::new(inner.x, ob_top, w, ob_h));
+
+            // Row 1: Hubungkan OpenBot (otomatis hidupkan server MCP lokal!)
+            let row1 = Rect::new(inner.x, y, w - 38.0, 44.0);
+            if let Some(v) = grouped_toggle_row(
+                d2d,
+                hits,
+                "set_ob_enable",
+                row1,
+                "Hubungkan OpenBot",
+                Some(if ob_online {
+                    "Tersambung ✓ (Chat & MCP 2-arah aktif otomatis)"
+                } else {
+                    "Otomatis aktifkan MCP lokal & baca bot OpenBot"
+                }),
+                settings.openbot_enabled,
+                false,
+                input,
+            ) {
+                patch_bool(store, ui, "openbotEnabled", v);
+                if v && !settings.bridge_server_enabled {
+                    patch_bool(store, ui, "bridgeServerEnabled", true);
+                }
+            }
+            let ref_r = Rect::new(inner.x + w - 34.0, y + 11.0, 22.0, 22.0);
+            let rh = hits.register(
+                "set_ob_refresh",
+                ref_r,
+                CursorKind::Pointer,
+                Some("Cek ulang koneksi OpenBot & MCP".to_string()),
+                input,
+            );
+            d2d.fill_rounded_rect(ref_r, 8.0, Color::white(if rh.hovered { 0.14 } else { 0.07 }));
+            d2d.draw_icon(
+                IconId::Refresh,
+                Rect::new(ref_r.center_x() - 5.5, ref_r.center_y() - 5.5, 11.0, 11.0),
+                Color::white(if state.openbot_testing { 0.4 } else { 0.85 }),
+                1.8,
+                1.0,
+            );
+            if rh.clicked && !state.openbot_testing {
+                state.openbot_testing = true;
+                state.openbot_msg = "Memeriksa OpenBot & status MCP...".to_string();
+                let st_c = store.clone();
+                let u = ui.clone();
+                rt.spawn(async move {
+                    let info = integrations::probe_openbot(&st_c).await;
+                    u.send(UiEvent::OpenBotProbeResult {
+                        ok: info.ok,
+                        agents: info.agents,
+                        message: info.message,
+                    });
+                });
+            }
+            y += 44.0;
+
+            d2d.draw_line(rx, y, rx + rw, y, 1.0, Color::white(0.06));
+            if let Some(v) = grouped_toggle_row(
+                d2d,
+                hits,
+                "set_ob_route",
+                Rect::new(inner.x, y, w, 40.0),
+                "Pakai OpenBot di Ask Mode",
+                Some("Jawab pertanyaan Ask Mode lewat bot OpenBot utama (fallback AI SelaBar jika offline)"),
+                settings.openbot_route_chat,
+                !settings.openbot_enabled,
+                input,
+            ) {
+                patch_bool(store, ui, "openbotRouteChat", v);
+            }
+            y += 44.0;
+
+            // Connected Bots & Channels showcase with real OpenBot Bloub avatars!
+            if has_bots {
+                d2d.draw_line(rx, y, rx + rw, y, 1.0, Color::white(0.06));
+                y += 8.0;
+                d2d.draw_text(
+                    "Bot & Channel Terdeteksi (klik untuk pilih bot utama Ask)",
+                    Rect::new(rx, y, rw, 15.0),
+                    &TextStyle::default().size(10.0).color(Color::white(0.50)).ellipsis(),
+                );
+                y += 18.0;
+
+                let mut bx = rx;
+                let bots_snap: Vec<(String, String, String, String)> =
+                    if !state.ob_workspace_agents.is_empty() {
+                        state
+                            .ob_workspace_agents
+                            .iter()
+                            .map(|a| (a.id.clone(), a.name.clone(), a.avatar_color.clone(), a.avatar_seed.clone()))
+                            .collect()
+                    } else {
+                        state
+                            .openbot_agents
+                            .iter()
+                            .map(|(id, nm)| {
+                                (
+                                    id.clone(),
+                                    nm.clone(),
+                                    integrations::resolve_openbot_avatar_hex(id, None, None),
+                                    id.clone(),
+                                )
+                            })
+                            .collect()
+                    };
+                let active_aid = if !state.openbot_agent_inp.text.trim().is_empty() {
+                    state.openbot_agent_inp.text.trim().to_string()
+                } else {
+                    bots_snap.first().map(|b| b.0.clone()).unwrap_or_default()
+                };
+
+                for (bi, (aid, aname, acol, aseed)) in bots_snap.iter().take(4).enumerate() {
+                    let chip_w = ((aname.len() as f32 * 6.5) + 42.0).clamp(84.0, 146.0);
+                    if bx + chip_w > rx + rw {
+                        break;
+                    }
+                    let chip_r = Rect::new(bx, y, chip_w, 24.0);
+                    let sel = active_aid == *aid;
+                    let bh = hits.register(
+                        format!("set_ob_ag_{}", bi),
+                        chip_r,
+                        CursorKind::Pointer,
+                        Some(format!("Pilih {} sebagai bot utama Ask Mode", aname)),
+                        input,
+                    );
+                    d2d.fill_rounded_rect(
+                        chip_r,
+                        12.0,
+                        if sel {
+                            Color::from_hex(acol).with_alpha(0.22)
+                        } else if bh.hovered {
+                            Color::white(0.10)
+                        } else {
+                            Color::white(0.05)
+                        },
+                    );
+                    d2d.stroke_rounded_rect(
+                        chip_r,
+                        12.0,
+                        1.0,
+                        if sel {
+                            Color::from_hex(acol).with_alpha(0.72)
+                        } else {
+                            Color::white(0.10)
+                        },
+                    );
+                    draw_openbot_avatar(
+                        d2d,
+                        Rect::new(chip_r.x + 7.0, chip_r.center_y() - 5.5, 14.0, 11.0),
+                        acol,
+                        aseed,
+                    );
+                    d2d.draw_text(
+                        aname,
+                        Rect::new(chip_r.x + 25.0, chip_r.y, chip_r.w - 32.0, chip_r.h),
+                        &TextStyle::default()
+                            .size(10.5)
+                            .semibold()
+                            .color(Color::white(if sel { 0.98 } else { 0.80 }))
+                            .vcenter()
+                            .ellipsis(),
+                    );
+                    if bh.clicked {
+                        state.openbot_agent_inp.set_text(aid);
+                        patch_str(store, ui, "openbotAgentId", aid);
+                    }
+                    bx += chip_w + 6.0;
+                }
+
+                // Channel pill on right if any
+                if let Some(ch) = state.ob_workspace_channels.first() {
+                    let ch_lbl = format!("# {}", ch.name);
+                    let ch_w = ((ch_lbl.len() as f32 * 6.2) + 34.0).clamp(76.0, 128.0);
+                    if bx + ch_w <= rx + rw {
+                        let ch_r = Rect::new(bx, y, ch_w, 24.0);
+                        d2d.fill_rounded_rect(ch_r, 12.0, Color::white(0.06));
+                        d2d.stroke_rounded_rect(ch_r, 12.0, 1.0, Color::white(0.10));
+                        let pairs: Vec<(&str, &str)> = bots_snap
+                            .iter()
+                            .take(2)
+                            .map(|b| (b.2.as_str(), b.3.as_str()))
+                            .collect();
+                        draw_openbot_channel_avatar(
+                            d2d,
+                            Rect::new(ch_r.x + 6.0, ch_r.center_y() - 6.0, 15.0, 12.0),
+                            &pairs,
+                        );
+                        d2d.draw_text(
+                            &ch_lbl,
+                            Rect::new(ch_r.x + 24.0, ch_r.y, ch_r.w - 30.0, ch_r.h),
+                            &TextStyle::default()
+                                .size(10.0)
+                                .medium()
+                                .color(Color::white(0.78))
+                                .vcenter()
+                                .ellipsis(),
+                        );
+                    }
+                }
+                y += 28.0;
+            }
+
+            // Koneksi 2-Arah (OpenBot -> SelaBar via MCP)
+            d2d.draw_line(rx, y, rx + rw, y, 1.0, Color::white(0.06));
+            y += 8.0;
+            let mcp_badge_txt = if state.ob_mcp_detected && bridge.is_running() {
+                "✓ MCP SelaBar aktif & sudah terpasang di OpenBot"
+            } else if bridge.is_running() {
+                "MCP SelaBar siap (tempel URL & Header ini di OpenBot)"
+            } else {
+                "Nyalakan Hubungkan OpenBot di atas untuk menyalakan MCP"
+            };
+            d2d.draw_text(
+                mcp_badge_txt,
+                Rect::new(rx, y, rw - 104.0, 20.0),
+                &TextStyle::default()
+                    .size(10.8)
+                    .semibold()
+                    .color(if state.ob_mcp_detected && bridge.is_running() {
+                        Color::rgb(134, 211, 174)
+                    } else {
+                        Color::white(0.84)
+                    })
+                    .vcenter()
+                    .ellipsis(),
+            );
+            if state.ob_mcp_detected {
+                if draw_pill_btn(
+                    d2d,
+                    hits,
+                    "set_ob_mcp_toggle",
+                    Rect::new(rx + rw - 100.0, y, 100.0, 20.0),
+                    if state.ob_show_mcp_copy { "Sembunyikan" } else { "Salin Ulang" },
+                    false,
+                    None,
+                    input,
+                ) {
+                    state.ob_show_mcp_copy = !state.ob_show_mcp_copy;
+                }
+            }
+            y += 28.0;
+
+            if show_copy_box {
+                let url_txt = format!("http://127.0.0.1:{}/mcp", eff_port);
+                let hdr_preview = "Authorization: Bearer ••••••••••••";
+                let hdr_full = format!("Authorization: Bearer {}", sec_val);
+
+                // Row 1: URL MCP + 1-click Copy URL
+                let r_url = Rect::new(rx, y, rw, 26.0);
+                d2d.fill_rounded_rect(r_url, 7.0, Color::white(0.04));
+                d2d.draw_text(
+                    "1. URL",
+                    Rect::new(r_url.x + 8.0, r_url.y, 58.0, r_url.h),
+                    &TextStyle::default().size(10.2).semibold().color(Color::white(0.65)).vcenter(),
+                );
+                d2d.draw_text(
+                    &url_txt,
+                    Rect::new(r_url.x + 68.0, r_url.y, r_url.w - 166.0, r_url.h),
+                    &TextStyle::default().size(10.5).mono().color(Color::white(0.90)).vcenter().ellipsis(),
+                );
+                if draw_pill_btn(
+                    d2d,
+                    hits,
+                    "set_ob_copy_url",
+                    Rect::new(r_url.right() - 92.0, r_url.y + 3.0, 88.0, 20.0),
+                    "Salin URL",
+                    false,
+                    None,
+                    input,
+                ) {
+                    if !settings.bridge_server_enabled {
+                        patch_bool(store, ui, "bridgeServerEnabled", true);
+                    }
+                    state.openbot_msg = if clipboard::copy_text(&url_txt) {
+                        "URL MCP disalin! Tempel di kolom URL OpenBot -> MCP Servers.".to_string()
+                    } else {
+                        "Gagal menyalin URL.".to_string()
+                    };
+                }
+                y += 30.0;
+
+                // Row 2: Header Auth + 1-click Copy Header
+                let r_hdr = Rect::new(rx, y, rw, 26.0);
+                d2d.fill_rounded_rect(r_hdr, 7.0, Color::white(0.04));
+                d2d.draw_text(
+                    "2. Header",
+                    Rect::new(r_hdr.x + 8.0, r_hdr.y, 58.0, r_hdr.h),
+                    &TextStyle::default().size(10.2).semibold().color(Color::white(0.65)).vcenter(),
+                );
+                d2d.draw_text(
+                    hdr_preview,
+                    Rect::new(r_hdr.x + 68.0, r_hdr.y, r_hdr.w - 166.0, r_hdr.h),
+                    &TextStyle::default().size(10.5).mono().color(Color::white(0.75)).vcenter().ellipsis(),
+                );
+                if draw_pill_btn(
+                    d2d,
+                    hits,
+                    "set_ob_copy_hdr",
+                    Rect::new(r_hdr.right() - 92.0, r_hdr.y + 3.0, 88.0, 20.0),
+                    "Salin Header",
+                    false,
+                    None,
+                    input,
+                ) {
+                    if !settings.bridge_server_enabled {
+                        patch_bool(store, ui, "bridgeServerEnabled", true);
+                    }
+                    state.openbot_msg = if clipboard::copy_text(&hdr_full) {
+                        "Header Authorization disalin! Tempel di kolom Header OpenBot.".to_string()
+                    } else {
+                        "Gagal menyalin Header.".to_string()
+                    };
+                }
+                y += 28.0;
+                d2d.draw_text(
+                    "OpenBot -> MCP Servers -> HTTP -> tempel URL & Header. (Kirim chat SelaBar -> OpenBot butuh Local Scripts OpenBot)",
+                    Rect::new(rx, y, rw, 14.0),
+                    &TextStyle::default().size(9.5).color(Color::white(0.42)).ellipsis(),
+                );
+                y += 14.0;
+            }
+
+            // Collapsible Pengaturan Lanjutan (URL, Token, Agent ID, Port, Secret)
+            d2d.draw_line(rx, y, rx + rw, y, 1.0, Color::white(0.06));
+            let adv_r = Rect::new(rx, y + 4.0, rw, 26.0);
+            let adv_h = hits.register(
+                "set_ob_adv_toggle",
+                adv_r,
+                CursorKind::Pointer,
+                None,
+                input,
+            );
+            d2d.draw_text(
+                if state.ob_show_advanced {
+                    "▾ Pengaturan Lanjutan (Port, Token & Secret)"
+                } else {
+                    "▸ Pengaturan Lanjutan (Port, Token & Secret)"
+                },
+                adv_r,
+                &TextStyle::default()
+                    .size(10.5)
+                    .medium()
+                    .color(Color::white(if adv_h.hovered { 0.88 } else { 0.56 }))
+                    .vcenter(),
+            );
+            if adv_h.clicked {
+                state.ob_show_advanced = !state.ob_show_advanced;
+            }
+            y += 32.0;
+
+            if state.ob_show_advanced {
+                d2d.draw_text("OpenBot URL", Rect::new(rx, y, 96.0, 24.0), &TextStyle::default().size(10.8).color(Color::white(0.70)).vcenter());
+                state.openbot_url_inp.draw(d2d, hits, "set_ob_url", Rect::new(rx + 100.0, y, rw - 100.0, 25.0), "http://127.0.0.1:4800", false, None, input);
+                y += 30.0;
+                d2d.draw_text("Auth Token", Rect::new(rx, y, 96.0, 24.0), &TextStyle::default().size(10.8).color(Color::white(0.70)).vcenter());
+                state.openbot_token_inp.draw(d2d, hits, "set_ob_tok", Rect::new(rx + 100.0, y, rw - 100.0, 25.0), "Kosong = auto-baca OpenBot", true, None, input);
+                y += 30.0;
+                d2d.draw_text("Agent ID", Rect::new(rx, y, 96.0, 24.0), &TextStyle::default().size(10.8).color(Color::white(0.70)).vcenter());
+                state.openbot_agent_inp.draw(d2d, hits, "set_ob_agent", Rect::new(rx + 100.0, y, rw - 100.0, 25.0), "Kosong = otomatis bot pertama", false, None, input);
+                y += 30.0;
+                d2d.draw_text("Local Port", Rect::new(rx, y, 96.0, 24.0), &TextStyle::default().size(10.8).color(Color::white(0.70)).vcenter());
+                state.bridge_port_inp.draw(d2d, hits, "set_br_port", Rect::new(rx + 100.0, y, 100.0, 25.0), "19480", false, None, input);
+                y += 30.0;
+                d2d.draw_text("Bridge Secret", Rect::new(rx, y, 96.0, 24.0), &TextStyle::default().size(10.8).color(Color::white(0.70)).vcenter());
+                state.bridge_secret_inp.draw(d2d, hits, "set_br_sec", Rect::new(rx + 100.0, y, rw - 100.0, 25.0), "Bearer secret", true, None, input);
+                y += 34.0;
+
+                if draw_primary_btn(d2d, hits, "set_ob_save_adv", Rect::new(rx, y, 134.0, 25.0), "Simpan & Restart", input) {
+                    let port: u16 = state.bridge_port_inp.text.trim().parse::<u16>().unwrap_or(19480).max(1024);
+                    state.bridge_port_inp.set_text(&port.to_string());
+                    let mut m = Map::new();
+                    m.insert("openbotUrl".to_string(), Value::String(state.openbot_url_inp.text.trim().to_string()));
+                    m.insert("openbotAgentId".to_string(), Value::String(state.openbot_agent_inp.text.trim().to_string()));
+                    m.insert("bridgeServerPort".to_string(), Value::from(port));
+                    store.patch_settings(Some(ui), m);
+                    let _ = store.write_openbot_token(Some(ui), state.openbot_token_inp.text.trim());
+                    let _ = store.write_bridge_secret(Some(ui), state.bridge_secret_inp.text.trim());
+                    state.openbot_msg = format!("Pengaturan lanjutan tersimpan (port {}) ✓", port);
+                }
+                if draw_pill_btn(d2d, hits, "set_br_regen", Rect::new(rx + 142.0, y, 132.0, 24.0), "Buat Secret Baru", false, None, input) {
+                    let g = crate::backend::bridge_server::generate_bridge_secret();
+                    state.bridge_secret_inp.set_text(&g);
+                    let _ = store.write_bridge_secret(Some(ui), &g);
+                    state.openbot_msg = "Bridge Secret baru dibuat — salin ulang Header di atas.".to_string();
+                }
+                y += 32.0;
+            }
+
+            let shown_msg = if !state.openbot_msg.is_empty() {
+                state.openbot_msg.as_str()
+            } else {
+                state.bridge_msg.as_str()
+            };
+            if !shown_msg.is_empty() {
+                d2d.draw_text(
+                    shown_msg,
+                    Rect::new(rx, y, rw, 16.0),
+                    &TextStyle::default().size(10.2).color(Color::rgb(125, 211, 252)).ellipsis(),
+                );
+            }
+            y = ob_top + ob_h + 14.0;
+            }
+
+            // 1b. Google Calendar (OAuth 2.0 · 2-Arah) (expanded on click)
+            if state.selected_integration == Some(IntegrationPanel::GoogleCalendar) {
+                y = group_label(d2d, inner.x, y, w, "Google Calendar (OAuth 2.0 · 2-Arah)");
+                let gc_top = y;
+            let gc_link_h = if !gc_connected && !state.gcal_auth_url.is_empty() {
+                36.0
+            } else {
+                0.0
+            };
+            let gc_guide_h = if state.gcal_show_guide { 96.0 } else { 0.0 };
+            let gc_msg_h = if state.gcal_msg.is_empty() { 0.0 } else { 20.0 };
+            let gc_h = 138.0 + gc_link_h + gc_guide_h + gc_msg_h;
+            draw_card_box(d2d, Rect::new(inner.x, gc_top, w, gc_h));
+            y += 10.0;
+            let gc_dot_col = if gc_connected {
+                Color::rgb(52, 211, 153)
+            } else {
+                Color::white(0.32)
+            };
+            d2d.fill_circle(rx + 6.0, y + 9.0, 3.8, gc_dot_col);
+            let gc_status_txt = if gc_connected {
+                let acct = if settings.gcal_account_email.trim().is_empty() {
+                    "Akun Google terhubung".to_string()
+                } else {
+                    settings.gcal_account_email.trim().to_string()
+                };
+                if settings.gcal_last_sync_ms > 0 {
+                    format!("{} · Sinkron otomatis 2-arah aktif", acct)
+                } else {
+                    acct
+                }
+            } else {
+                "Belum terhubung — baca, tambah & hapus event 2-arah".to_string()
+            };
+            d2d.draw_text(
+                &gc_status_txt,
+                Rect::new(rx + 16.0, y, rw - 110.0, 18.0),
+                &TextStyle::default()
+                    .size(11.2)
+                    .semibold()
+                    .color(if gc_connected {
+                        Color::white(0.92)
+                    } else {
+                        Color::white(0.64)
+                    })
+                    .vcenter()
+                    .ellipsis(),
+            );
+            if draw_pill_btn(
+                d2d,
+                hits,
+                "set_gcal_guide_btn",
+                Rect::new(rx + rw - 92.0, y - 1.0, 92.0, 20.0),
+                if state.gcal_show_guide {
+                    "Tutup Panduan"
+                } else {
+                    "Panduan Setup"
+                },
+                state.gcal_show_guide,
+                None,
+                input,
+            ) {
+                state.gcal_show_guide = !state.gcal_show_guide;
+            }
+            y += 26.0;
+
+            d2d.draw_text(
+                "Client ID",
+                Rect::new(rx, y, 88.0, 24.0),
+                &TextStyle::default().size(10.8).color(Color::white(0.70)).vcenter(),
+            );
+            state.gcal_client_id_inp.draw(
+                d2d,
+                hits,
+                "set_gcal_cid",
+                Rect::new(rx + 92.0, y, rw - 92.0, 25.0),
+                "xxxx.apps.googleusercontent.com",
+                false,
+                None,
+                input,
+            );
+            y += 30.0;
+
+            d2d.draw_text(
+                "Client Secret",
+                Rect::new(rx, y, 88.0, 24.0),
+                &TextStyle::default().size(10.8).color(Color::white(0.70)).vcenter(),
+            );
+            state.gcal_client_secret_inp.draw(
+                d2d,
+                hits,
+                "set_gcal_csec",
+                Rect::new(rx + 92.0, y, rw - 92.0, 25.0),
+                "Opsional untuk Desktop App (DPAPI tersimpan aman)",
+                true,
+                None,
+                input,
+            );
+            y += 32.0;
+
+            if !gc_connected {
+                let link_lbl = if state.gcal_busy && !state.gcal_auth_url.is_empty() {
+                    "Buat Ulang Link"
+                } else {
+                    "Generate & Salin Link"
+                };
+                let mut auto_open_req: Option<bool> = None;
+                if draw_primary_btn(
+                    d2d,
+                    hits,
+                    "set_gcal_gen_link",
+                    Rect::new(rx, y, 158.0, 25.0),
+                    link_lbl,
+                    input,
+                ) {
+                    auto_open_req = Some(false);
+                }
+                if draw_pill_btn(
+                    d2d,
+                    hits,
+                    "set_gcal_connect",
+                    Rect::new(rx + 166.0, y + 1.0, 118.0, 23.0),
+                    "Buka di Browser",
+                    false,
+                    None,
+                    input,
+                ) {
+                    auto_open_req = Some(true);
+                }
+                if let Some(auto_open) = auto_open_req {
+                    let cid = state.gcal_client_id_inp.text.trim().to_string();
+                    let csec = state.gcal_client_secret_inp.text.trim().to_string();
+                    if cid.is_empty() {
+                        state.gcal_msg = "Masukkan Google OAuth Client ID terlebih dahulu.".to_string();
+                    } else {
+                        if let Some(prev) = state.gcal_auth_cancel.take() {
+                            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        state.gcal_auth_cancel = Some(Arc::clone(&cancel));
+                        state.gcal_busy = true;
+                        state.gcal_auth_url.clear();
+                        state.gcal_msg = if auto_open {
+                            "Membuka login Google di browser...".to_string()
+                        } else {
+                            "Membuat link login & menyalin ke clipboard...".to_string()
+                        };
+                        let st_c = store.clone();
+                        let ui_c = ui.clone();
+                        rt.spawn(async move {
+                            gcal::start_oauth_flow(st_c, ui_c, cid, csec, auto_open, cancel).await;
+                        });
+                    }
+                }
+            } else {
+                let sync_lbl = if state.gcal_busy {
+                    "Menyinkronkan..."
+                } else {
+                    "Sinkron Sekarang"
+                };
+                if draw_primary_btn(
+                    d2d,
+                    hits,
+                    "set_gcal_sync_now",
+                    Rect::new(rx, y, 136.0, 25.0),
+                    sync_lbl,
+                    input,
+                ) && !state.gcal_busy
+                {
+                    state.gcal_busy = true;
+                    state.gcal_msg = "Menyinkronkan Google Calendar...".to_string();
+                    let st_c = store.clone();
+                    let ui_c = ui.clone();
+                    rt.spawn(async move {
+                        let _ = gcal::sync_events(&st_c, &ui_c).await;
+                    });
+                }
+                if draw_pill_btn(
+                    d2d,
+                    hits,
+                    "set_gcal_disconnect",
+                    Rect::new(rx + 144.0, y + 1.0, 88.0, 23.0),
+                    "Putuskan",
+                    false,
+                    Some(Color::rgb(248, 113, 113)),
+                    input,
+                ) && !state.gcal_busy
+                {
+                    gcal::disconnect(store, ui);
+                    state.gcal_msg = "Koneksi Google Calendar diputuskan.".to_string();
+                }
+            }
+            y += 32.0;
+
+            if !gc_connected && !state.gcal_auth_url.is_empty() {
+                let link_box = Rect::new(rx, y, rw, 28.0);
+                d2d.fill_rounded_rect(link_box, 8.0, Color::white(0.04));
+                d2d.stroke_rounded_rect(link_box, 8.0, 1.0, Color::white(0.08));
+                d2d.draw_text(
+                    &state.gcal_auth_url,
+                    Rect::new(link_box.x + 10.0, link_box.y, link_box.w - 134.0, link_box.h),
+                    &TextStyle::default()
+                        .size(10.0)
+                        .mono()
+                        .color(Color::white(0.74))
+                        .vcenter()
+                        .ellipsis(),
+                );
+                if draw_pill_btn(
+                    d2d,
+                    hits,
+                    "set_gcal_copy_url",
+                    Rect::new(link_box.right() - 120.0, link_box.y + 4.0, 56.0, 20.0),
+                    "Salin",
+                    false,
+                    None,
+                    input,
+                ) {
+                    if clipboard::copy_text(&state.gcal_auth_url) {
+                        state.gcal_msg =
+                            "Link disalin! Tempel di browser pilihanmu, pilih akun Google, lalu Allow."
+                                .to_string();
+                    }
+                }
+                if draw_pill_btn(
+                    d2d,
+                    hits,
+                    "set_gcal_cancel_url",
+                    Rect::new(link_box.right() - 60.0, link_box.y + 4.0, 54.0, 20.0),
+                    "Batal",
+                    false,
+                    Some(Color::rgb(248, 113, 113)),
+                    input,
+                ) {
+                    if let Some(c) = state.gcal_auth_cancel.take() {
+                        c.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    state.gcal_auth_url.clear();
+                    state.gcal_busy = false;
+                    state.gcal_msg = "Login Google dibatalkan.".to_string();
+                }
+                y += 36.0;
+            }
+
+            if state.gcal_show_guide {
+                let guide_r = Rect::new(rx, y, rw, 88.0);
+                d2d.fill_rounded_rect(guide_r, 8.0, Color::white(0.035));
+                d2d.stroke_rounded_rect(guide_r, 8.0, 1.0, Color::white(0.07));
+                d2d.draw_text(
+                    "1. Aktifkan Google Calendar API (APIs & Services -> Library).\n2. Di Google Auth Platform -> Audience: pilih External, lalu tambah emailmu di Test users.\n3. Di Clients -> Create Client -> pilih Desktop app, tempel Client ID & Secret di atas, lalu klik Generate & Salin Link.",
+                    Rect::new(guide_r.x + 10.0, guide_r.y + 6.0, guide_r.w - 134.0, guide_r.h - 12.0),
+                    &TextStyle::default().size(9.8).color(Color::white(0.68)).line_height(13.5),
+                );
+                if draw_pill_btn(
+                    d2d,
+                    hits,
+                    "set_gcal_open_console",
+                    Rect::new(guide_r.right() - 120.0, guide_r.center_y() - 12.0, 110.0, 24.0),
+                    "Google Console",
+                    false,
+                    None,
+                    input,
+                ) {
+                    system::open_url_async("https://console.cloud.google.com/apis/credentials");
+                }
+                y += 94.0;
+            }
+
+            if !state.gcal_msg.is_empty() {
+                d2d.draw_text(
+                    &state.gcal_msg,
+                    Rect::new(rx, y, rw, 16.0),
+                    &TextStyle::default().size(10.2).color(Color::rgb(125, 211, 252)).ellipsis(),
+                );
+            }
+            y = gc_top + gc_h + 14.0;
+            }
+
+            // 2. Individual Per-Agent Notch Hooks with Authentic Official Brand Logos
+            y = group_label(
+                d2d,
+                inner.x,
+                y,
+                w,
+                "Notch Hooks AI Agent (Aktifkan Satu Per Satu)",
+            );
+            let hk_rows: [(AgentHookTarget, &str, IconId, bool, bool); 5] = [
+                (
+                    AgentHookTarget::Claude,
+                    "claude",
+                    IconId::LogoClaude,
+                    state.hooks_detail.claude,
+                    state.hooks_detail.claude_detected,
+                ),
+                (
+                    AgentHookTarget::Codex,
+                    "codex",
+                    IconId::LogoOpenAi,
+                    state.hooks_detail.codex,
+                    state.hooks_detail.codex_detected,
+                ),
+                (
+                    AgentHookTarget::OpenCode,
+                    "opencode",
+                    IconId::LogoOpenCode,
+                    state.hooks_detail.opencode,
+                    state.hooks_detail.opencode_detected,
+                ),
+                (
+                    AgentHookTarget::Agy,
+                    "agy",
+                    IconId::LogoAntigravity,
+                    state.hooks_detail.agy,
+                    state.hooks_detail.agy_detected,
+                ),
+                (
+                    AgentHookTarget::ZCode,
+                    "zcode",
+                    IconId::LogoZCode,
+                    state.hooks_detail.zcode,
+                    state.hooks_detail.zcode_detected,
+                ),
+            ];
+            let hk_top = y;
+            let hk_msg_h = if state.hooks_msg.is_empty() { 0.0 } else { 22.0 };
+            let hk_h = (hk_rows.len() as f32 * 46.0) + hk_msg_h;
+            draw_card_box(d2d, Rect::new(inner.x, hk_top, w, hk_h));
+
+            for (i, (target, tid, icon, is_active, is_det)) in hk_rows.iter().enumerate() {
+                let row_r = Rect::new(inner.x, y, w, 46.0);
+                if i > 0 {
+                    d2d.draw_line(row_r.x + 12.0, row_r.y, row_r.right() - 12.0, row_r.y, 1.0, Color::white(0.06));
+                }
+                let h = hits.register(
+                    format!("set_hook_{}", tid),
+                    row_r,
+                    CursorKind::Pointer,
+                    None,
+                    input,
+                );
+                if h.hovered {
+                    d2d.fill_rounded_rect(row_r.inset(2.0, 2.0), 8.0, Color::white(0.03));
+                }
+                let b_r = Rect::new(row_r.x + 12.0, row_r.center_y() - 12.0, 24.0, 24.0);
+                d2d.fill_rounded_rect(b_r, 7.0, Color::white(if *is_active { 0.09 } else { 0.05 }));
+                d2d.stroke_rounded_rect(b_r, 7.0, 1.0, Color::white(0.09));
+                d2d.draw_icon(
+                    *icon,
+                    b_r.inset(4.5, 4.5),
+                    Color::white(if *is_active { 0.94 } else { 0.72 }),
+                    1.7,
+                    1.0,
+                );
+
+                let tx = b_r.right() + 10.0;
+                let tw = (row_r.w - 46.0 - 54.0).max(80.0);
+                let sub_col = if *is_active
+                    && *target == AgentHookTarget::Codex
+                    && !state.hooks_detail.codex_trusted
+                {
+                    Color::rgb(226, 184, 114)
+                } else if *is_active {
+                    Color::rgb(134, 211, 174)
+                } else {
+                    Color::white(0.44)
+                };
+                let sub = if *is_active {
+                    if *target == AgentHookTarget::Agy {
+                        "Aktif ✓ · Pilihan pertanyaan di Notch (mode Turbo tetap otomatis)"
+                    } else if *target == AgentHookTarget::Codex
+                        && !state.hooks_detail.codex_trusted
+                    {
+                        "Terpasang · Buka Codex -> Settings -> Hooks lalu klik Trust agar aktif"
+                    } else {
+                        "Aktif ✓ · Izin & pilihan pertanyaan muncul di Notch"
+                    }
+                } else if *is_det {
+                    "Terdeteksi di PC — nyalakan jika ingin dipakai di Notch"
+                } else {
+                    "Belum aktif — nyalakan untuk pasang hook CLI ini"
+                };
+                d2d.draw_text(
+                    target.label(),
+                    Rect::new(tx, row_r.y + 6.0, tw, 17.0),
+                    &TextStyle::default().size(12.0).medium().color(Color::white(0.92)).vcenter().ellipsis(),
+                );
+                d2d.draw_text(
+                    sub,
+                    Rect::new(tx, row_r.y + 23.0, tw, 15.0),
+                    &TextStyle::default()
+                        .size(10.2)
+                        .color(sub_col)
+                        .vcenter()
+                        .ellipsis(),
+                );
+                let sw_r = Rect::new(row_r.right() - 42.0, row_r.center_y() - 9.0, 30.0, 18.0);
+                draw_switch_visual(d2d, hits, &format!("set_hook_{}", tid), sw_r, *is_active, h.hovered, state.hooks_syncing);
+                if h.clicked && !state.hooks_syncing {
+                    let tgt = *target;
+                    let turn_on = !*is_active;
+                    state.hooks_syncing = true;
+                    state.hooks_msg = if turn_on {
+                        format!("Memasang hook {}...", tgt.label())
+                    } else {
+                        format!("Mematikan hook {}...", tgt.label())
+                    };
+                    let u = ui.clone();
+                    rt.spawn_blocking(move || {
+                        let res = if turn_on {
+                            install_agent_hook(tgt)
+                        } else {
+                            uninstall_agent_hook(tgt)
+                        };
+                        match res {
+                            Ok(m) => u.send(UiEvent::AgentHooksSynced { ok: true, message: m }),
+                            Err(e) => u.send(UiEvent::AgentHooksSynced { ok: false, message: e }),
+                        }
+                    });
+                }
+                y += 46.0;
+            }
+            if !state.hooks_msg.is_empty() {
+                d2d.draw_line(rx, y, rx + rw, y, 1.0, Color::white(0.06));
+                d2d.draw_text(
+                    &state.hooks_msg,
+                    Rect::new(rx, y + 3.0, rw, 16.0),
+                    &TextStyle::default().size(10.0).color(Color::rgb(125, 211, 252)).ellipsis(),
+                );
+            }
+            y = hk_top + hk_h + 14.0;
+
+            // 3. Local Neural TTS Models Discovery & Custom Folder
+            y = group_label(d2d, inner.x, y, w, "Local Neural TTS (Supertonic-3 / Kokoro / Piper)");
+            let lt_top = y;
+            let local_cnt = voice_mgr
+                .voice_infos()
+                .iter()
+                .filter(|v| v.is_local_neural())
+                .count();
+            let lt_msg_h = if state.local_tts_msg.is_empty() { 0.0 } else { 20.0 };
+            let lt_h = 104.0 + lt_msg_h;
+            draw_card_box(d2d, Rect::new(inner.x, lt_top, w, lt_h));
+            d2d.draw_text(
+                &format!(
+                    "{} model TTS lokal terdeteksi otomatis (OpenBot Supertonic-3, AppData, Kokoro, Piper)",
+                    local_cnt
+                ),
+                Rect::new(rx, y + 8.0, rw, 18.0),
+                &TextStyle::default().size(11.0).color(Color::white(0.84)).vcenter().ellipsis(),
+            );
+            y += 32.0;
+            d2d.draw_text("Custom Folder", Rect::new(rx, y, 96.0, 24.0), &TextStyle::default().size(11.0).color(Color::white(0.72)).vcenter());
+            state.local_tts_dir_inp.draw(d2d, hits, "set_lt_dir", Rect::new(rx + 100.0, y, rw - 100.0, 25.0), "Opsional: folder tambahan berisi Kokoro / Piper / Supertonic", false, None, input);
+            y += 34.0;
+            if draw_pill_btn(
+                d2d,
+                hits,
+                "set_lt_rescan",
+                Rect::new(rx, y, 162.0, 24.0),
+                "Save & Rescan Models",
+                false,
+                None,
+                input,
+            ) {
+                let dir = state.local_tts_dir_inp.text.trim().to_string();
+                patch_str(store, ui, "localTtsDir", &dir);
+                let vm = Arc::clone(voice_mgr);
+                let u = ui.clone();
+                rt.spawn_blocking(move || {
+                    crate::voice::local_tts::set_custom_tts_dir(&dir);
+                    let count = vm.rescan_local_tts();
+                    u.send(UiEvent::LocalTtsRescanned {
+                        count,
+                        message: format!("Scan selesai: {} model TTS lokal aktif di dropdown Voice.", count),
+                    });
+                });
+            }
+            y += 30.0;
+            if !state.local_tts_msg.is_empty() {
+                d2d.draw_text(
+                    &state.local_tts_msg,
+                    Rect::new(rx, y, rw, 18.0),
+                    &TextStyle::default().size(10.5).color(Color::rgb(125, 211, 252)).ellipsis(),
+                );
+            }
+            y = lt_top + lt_h + 14.0;
+        }
+
         SettingsSection::Layout => {
             y = group_label(d2d, inner.x, y, w, "Tabs");
             let tabs = [
@@ -1697,7 +4128,7 @@ pub fn draw_settings(
                 Rect::new(ux + uw - 216.0, y + 14.0, 58.0, 24.0),
                 "★ Star",
                 false,
-                Some(Color::rgb(251, 191, 36)),
+                None,
                 input,
             ) {
                 system::open_url_async(updater::REPO_URL);
@@ -1748,14 +4179,12 @@ pub fn draw_settings(
                 } else {
                     "Download & Install"
                 };
-                if draw_pill_btn(
+                if draw_primary_btn(
                     d2d,
                     hits,
                     "set_upd_install",
-                    Rect::new(ux, y + 52.0, 122.0, 24.0),
+                    Rect::new(ux, y + 52.0, 128.0, 25.0),
                     dl_lbl,
-                    true,
-                    Some(accent),
                     input,
                 ) && !state.update_downloading
                 {
@@ -1912,191 +4341,18 @@ pub fn draw_settings(
             }
             y += 14.0;
 
-            y = group_label(d2d, inner.x, y, w, "AI Providers (Auto-Fallback)");
-            let msg_extra = if !state.router_msg.is_empty() { 22.0 } else { 0.0 };
-            let mod_extra = if !state.router_models.is_empty() { 30.0 } else { 0.0 };
-            let r_card_h = 460.0 + msg_extra + mod_extra;
-            draw_card_box(d2d, Rect::new(inner.x, y, w, r_card_h));
-
-            let rx = inner.x + 12.0;
-            let rw = w - 24.0;
-            y += 10.0;
-
-            // Priority selector
-            let prio_seg_w = 220.0_f32.min((rw * 0.62).max(160.0));
-            let prio_lbl_w = (rw - prio_seg_w - 8.0).max(60.0);
+            let q_card = Rect::new(inner.x, y, w, 44.0);
+            draw_card_box(d2d, q_card);
             d2d.draw_text(
-                "AI Priority",
-                Rect::new(rx, y, prio_lbl_w, 16.0),
-                &TextStyle::default().size(11.5).medium().color(Color::white(0.90)).vcenter(),
+                tr_s("Stop & exit SelaBar", "Hentikan & tutup aplikasi SelaBar"),
+                Rect::new(q_card.x + 12.0, q_card.y, w - 130.0, q_card.h),
+                &TextStyle::default().size(11.5).color(Color::white(0.75)).vcenter().ellipsis(),
             );
-            d2d.draw_text(
-                "Auto fallback on rate limit (429) or failure",
-                Rect::new(rx, y + 16.0, prio_lbl_w, 14.0),
-                &TextStyle::default().size(9.5).color(Color::white(0.45)).ellipsis(),
-            );
-            if let Some(prio) = draw_segmented(
-                d2d,
-                hits,
-                "set_ai_prio",
-                Rect::new(rx + rw - prio_seg_w, y + 2.0, prio_seg_w, 26.0),
-                &[
-                    ("auto", "Auto"),
-                    ("gemini", "Gemini"),
-                    ("openai", "OpenAI"),
-                    ("router", "Router"),
-                ],
-                &settings.dn_ai_primary_provider,
-                None,
-                input,
-            ) {
-                patch_str(store, ui, "dnAiPrimaryProvider", &prio);
-            }
-            y += 38.0;
-            d2d.draw_line(rx, y, rx + rw, y, 1.0, Color::white(0.06));
-            y += 8.0;
-
-            // 1. Google Gemini (AI Studio)
-            d2d.draw_text(
-                "Google Gemini (AI Studio)",
-                Rect::new(rx, y, rw, 15.0),
-                &TextStyle::default().size(10.5).semibold().color(Color::rgb(125, 211, 252)).vcenter(),
-            );
-            y += 18.0;
-            d2d.draw_text("Gemini Key", Rect::new(rx, y, 96.0, 24.0), &TextStyle::default().size(11.0).color(Color::white(0.72)).vcenter());
-            state.gemini_key_inp.draw(d2d, hits, "set_g_key", Rect::new(rx + 100.0, y, rw - 100.0, 25.0), "Paste AI Studio API Key (AIza...)", true, None, input);
-            y += 30.0;
-            d2d.draw_text("Gemini Model", Rect::new(rx, y, 96.0, 24.0), &TextStyle::default().size(11.0).color(Color::white(0.72)).vcenter());
-            state.gemini_model_inp.draw(d2d, hits, "set_g_mod", Rect::new(rx + 100.0, y, rw - 100.0, 25.0), "Default: gemini-2.5-flash", false, None, input);
-            y += 30.0;
-            d2d.draw_line(rx, y + 2.0, rx + rw, y + 2.0, 1.0, Color::white(0.06));
-            y += 10.0;
-
-            // 2. OpenAI-Compatible
-            d2d.draw_text(
-                "OpenAI-Compatible (OpenAI / Groq / OpenRouter)",
-                Rect::new(rx, y, rw, 15.0),
-                &TextStyle::default().size(10.5).semibold().color(Color::white(0.84)).vcenter(),
-            );
-            y += 18.0;
-            d2d.draw_text("Endpoint URL", Rect::new(rx, y, 96.0, 24.0), &TextStyle::default().size(11.0).color(Color::white(0.72)).vcenter());
-            state.openai_url_inp.draw(d2d, hits, "set_oa_url", Rect::new(rx + 100.0, y, rw - 100.0, 25.0), "e.g. https://api.openai.com/v1", false, None, input);
-            y += 30.0;
-            d2d.draw_text("API Key", Rect::new(rx, y, 96.0, 24.0), &TextStyle::default().size(11.0).color(Color::white(0.72)).vcenter());
-            state.openai_key_inp.draw(d2d, hits, "set_oa_key", Rect::new(rx + 100.0, y, rw - 100.0, 25.0), "sk-...", true, None, input);
-            y += 30.0;
-            d2d.draw_text("Model", Rect::new(rx, y, 96.0, 24.0), &TextStyle::default().size(11.0).color(Color::white(0.72)).vcenter());
-            state.openai_model_inp.draw(d2d, hits, "set_oa_mod", Rect::new(rx + 100.0, y, rw - 100.0, 25.0), "e.g. gpt-4o-mini", false, None, input);
-            y += 30.0;
-            d2d.draw_line(rx, y + 2.0, rx + rw, y + 2.0, 1.0, Color::white(0.06));
-            y += 10.0;
-
-            // 3. Local / Custom LLM Endpoint
-            d2d.draw_text(
-                "Local / Custom LLM (Ollama / Custom)",
-                Rect::new(rx, y, rw, 15.0),
-                &TextStyle::default().size(10.5).semibold().color(Color::white(0.84)).vcenter(),
-            );
-            y += 18.0;
-            d2d.draw_text("Router URL", Rect::new(rx, y, 96.0, 24.0), &TextStyle::default().size(11.0).color(Color::white(0.72)).vcenter());
-            state.router_url_inp.draw(d2d, hits, "set_r_url", Rect::new(rx + 100.0, y, rw - 100.0, 25.0), "e.g. http://localhost:11434", false, None, input);
-            y += 30.0;
-            d2d.draw_text("API Key", Rect::new(rx, y, 96.0, 24.0), &TextStyle::default().size(11.0).color(Color::white(0.72)).vcenter());
-            state.router_key_inp.draw(d2d, hits, "set_r_key", Rect::new(rx + 100.0, y, rw - 100.0, 25.0), "Optional for localhost / sk-...", true, None, input);
-            y += 30.0;
-            d2d.draw_text("Default Model", Rect::new(rx, y, 96.0, 24.0), &TextStyle::default().size(11.0).color(Color::white(0.72)).vcenter());
-            state.router_model_inp.draw(d2d, hits, "set_r_mod", Rect::new(rx + 100.0, y, rw - 100.0, 25.0), "e.g. qwen2.5:7b", false, None, input);
-            y += 30.0;
-            d2d.draw_line(rx, y + 2.0, rx + rw, y + 2.0, 1.0, Color::white(0.06));
-            y += 10.0;
-
-            // AI Access
-            d2d.draw_text(
-                "AI Access",
-                Rect::new(rx, y, (rw - 150.0).max(80.0), 17.0),
-                &TextStyle::default().size(11.5).medium().color(Color::white(0.88)).vcenter(),
-            );
-            d2d.draw_text(
-                "Auto: approve key actions only • Manual: ask every action",
-                Rect::new(rx, y + 17.0, (rw - 150.0).max(80.0), 15.0),
-                &TextStyle::default().size(9.5).color(Color::white(0.45)).ellipsis(),
-            );
-            if let Some(mode) = draw_segmented(
-                d2d,
-                hits,
-                "set_ai_access",
-                Rect::new(rx + rw - 140.0, y + 4.0, 140.0, 26.0),
-                &[("auto", "Auto"), ("manual", "Manual")],
-                &settings.dn_ai_access_mode,
-                None,
-                input,
-            ) {
-                patch_str(store, ui, "dnAiAccessMode", &mode);
-            }
-            y += 42.0;
-
-            if draw_pill_btn(
-                d2d,
-                hits,
-                "set_r_save",
-                Rect::new(rx, y, 88.0, 24.0),
-                "Save AI",
-                true,
-                Some(accent),
-                input,
-            ) {
-                let mut m = Map::new();
-                m.insert(
-                    "dnRouterBaseUrl".to_string(),
-                    Value::String(state.router_url_inp.text.trim().to_string()),
-                );
-                m.insert(
-                    "dnRouterModel".to_string(),
-                    Value::String(state.router_model_inp.text.trim().to_string()),
-                );
-                m.insert(
-                    "dnGeminiModel".to_string(),
-                    Value::String(state.gemini_model_inp.text.trim().to_string()),
-                );
-                m.insert(
-                    "dnOpenaiBaseUrl".to_string(),
-                    Value::String(state.openai_url_inp.text.trim().to_string()),
-                );
-                m.insert(
-                    "dnOpenaiModel".to_string(),
-                    Value::String(state.openai_model_inp.text.trim().to_string()),
-                );
-                store.patch_settings(Some(ui), m);
-                let _ = store.write_router_api_key(Some(ui), state.router_key_inp.text.trim());
-                let _ = store.write_gemini_api_key(Some(ui), state.gemini_key_inp.text.trim());
-                let _ = store.write_openai_api_key(Some(ui), state.openai_key_inp.text.trim());
-                state.router_msg = "AI configuration saved (DPAPI encrypted).".to_string();
-            }
-
-            if draw_pill_btn(
-                d2d,
-                hits,
-                "set_r_test",
-                Rect::new(rx + 96.0, y, 108.0, 24.0),
-                "Test Connection",
-                false,
-                None,
-                input,
-            ) {
-                state.router_msg = "Checking all AI providers...".to_string();
-                let st = store.clone();
-                let u = ui.clone();
-                rt.spawn(async move {
-                    let (ok, models, msg) = router::test_connection(&st, Some(&u)).await;
-                    u.send(UiEvent::RouterModelsResult { ok, models, msg });
-                });
-            }
-
             if draw_pill_btn(
                 d2d,
                 hits,
                 "set_quit_app",
-                Rect::new(rx + rw - 104.0, y, 104.0, 24.0),
+                Rect::new(q_card.right() - 108.0, q_card.center_y() - 12.0, 96.0, 24.0),
                 "Quit App",
                 false,
                 Some(Color::rgb(239, 68, 68)),
@@ -2114,50 +4370,17 @@ pub fn draw_settings(
                     }
                 }
             }
-            y += 32.0;
-
-            if !state.router_msg.is_empty() {
-                d2d.draw_text(
-                    &state.router_msg,
-                    Rect::new(rx, y, rw, 18.0),
-                    &TextStyle::default().size(10.5).color(Color::white(0.76)).ellipsis(),
-                );
-                y += 22.0;
-            }
-            if !state.router_models.is_empty() {
-                let mut mx = rx;
-                for (i, md) in state.router_models.iter().take(4).enumerate() {
-                    if mx + 112.0 > rx + rw {
-                        break;
-                    }
-                    if draw_pill_btn(
-                        d2d,
-                        hits,
-                        &format!("set_rmod_{}", i),
-                        Rect::new(mx, y, 110.0, 22.0),
-                        md,
-                        state.router_model_inp.text == *md,
-                        Some(accent),
-                        input,
-                    ) {
-                        state.router_model_inp.set_text(md);
-                        patch_str(store, ui, "dnRouterModel", md);
-                    }
-                    mx += 116.0;
-                }
-                y += 30.0;
-            }
-            y += 6.0 + 12.0;
+            y += 58.0;
         }
     }
 
-    let actual_h = (y - start_y + 16.0).max(inner.h);
+    let actual_h = (y - start_y + 16.0).max(scroll_pane.h);
     state.measured_h[s_idx] = actual_h;
-    state.scroll.update_bounds(inner.h, actual_h, input);
+    state.scroll.update_bounds(scroll_pane.h, actual_h, input);
 
     hits.pop_clip();
     d2d.pop_clip_rect();
-    state.scroll.draw_v_bar(d2d, inner, input);
+    state.scroll.draw_v_bar(d2d, scroll_pane, input);
 }
 
 fn group_label(d2d: &mut D2dEngine, x: f32, y: f32, w: f32, title: &str) -> f32 {
@@ -2170,7 +4393,38 @@ fn group_label(d2d: &mut D2dEngine, x: f32, y: f32, w: f32, title: &str) -> f32 
 }
 
 fn draw_card_box(d2d: &mut D2dEngine, rect: Rect) {
-    d2d.fill_rounded_rect(rect, 12.0, Color::white(0.045));
+    d2d.fill_rounded_rect(rect, 12.0, Color::white(0.036));
+    d2d.stroke_rounded_rect(rect, 12.0, 1.0, Color::white(0.07));
+}
+
+/// High-contrast monochrome primary CTA pill (calm off-white surface, obsidian text — zero neon glare).
+fn draw_primary_btn(
+    d2d: &mut D2dEngine,
+    hits: &mut HitRegistry,
+    id: &str,
+    rect: Rect,
+    label: &str,
+    input: &UiInput,
+) -> bool {
+    let h = hits.register(id, rect, CursorKind::Pointer, None, input);
+    let r = (rect.h * 0.5).min(12.0);
+    d2d.fill_rounded_rect(
+        rect,
+        r,
+        Color::white(if h.hovered { 0.98 } else { 0.88 }),
+    );
+    d2d.draw_text(
+        label,
+        rect.inset(8.0, 0.0),
+        &TextStyle::default()
+            .size(11.0)
+            .semibold()
+            .color(Color::rgb(11, 12, 16))
+            .center()
+            .vcenter()
+            .ellipsis(),
+    );
+    h.clicked
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2239,6 +4493,157 @@ fn grouped_toggle_row(
     } else {
         None
     }
+}
+
+fn build_mesh_card_bgra(is_soul: bool) -> Vec<u8> {
+    const W: usize = 320;
+    const H: usize = 140;
+    const RAD: f32 = 18.0;
+    let mut buf = vec![0u8; W * H * 4];
+
+    for yy in 0..H {
+        let ny = yy as f32 / (H - 1) as f32;
+        for xx in 0..W {
+            let nx = xx as f32 / (W - 1) as f32;
+
+            // Smooth anti-aliased rounded corners baked directly so GPU draws with zero offscreen layer overhead
+            let px = (xx as f32 + 0.5) - W as f32 * 0.5;
+            let py = (yy as f32 + 0.5) - H as f32 * 0.5;
+            let bx = W as f32 * 0.5 - RAD;
+            let by = H as f32 * 0.5 - RAD;
+            let qx = px.abs() - bx;
+            let qy = py.abs() - by;
+            let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - RAD;
+            let cov = (0.75 - dist).clamp(0.0, 1.0);
+            if cov <= 0.002 {
+                continue;
+            }
+
+            // Organic sweeping S-curve wave field inspired directly by Foto 5
+            let wave = (ny * 3.8 + nx * 1.4).sin() * 0.22 + (nx * 2.1 - ny * 1.7).cos() * 0.14;
+            let mix1 = (nx * 0.72 + ny * 0.36 + wave).clamp(0.0, 1.0);
+            let swash = ((1.0 - (nx - (0.62 - 0.18 * (ny * 4.4).sin())).abs() * 2.4).clamp(0.0, 1.0)).powf(1.6);
+
+            // Subtle fine grain noise (deterministic hash)
+            let h = (xx.wrapping_mul(374761393) ^ yy.wrapping_mul(668265263)) as u32;
+            let grain = ((h.wrapping_mul(1274126177) >> 24) as f32 / 255.0 - 0.5) * 10.0;
+
+            let (r0, g0, b0, r1, g1, b1, rs, gs, bs) = if is_soul {
+                // Deep ruby crimson -> warm carmine -> vibrant scarlet swirl
+                (112.0f32, 18.0, 36.0, 170.0, 25.0, 50.0, 204.0, 44.0, 66.0)
+            } else {
+                // Royal cobalt-indigo -> oceanic slate-blue -> calm sky swirl
+                (34.0f32, 46.0, 158.0, 50.0, 92.0, 168.0, 70.0, 132.0, 192.0)
+            };
+
+            let r = (r0 + (r1 - r0) * mix1 + (rs - r1) * swash * 0.65 + grain).clamp(0.0, 255.0);
+            let g = (g0 + (g1 - g0) * mix1 + (gs - g1) * swash * 0.65 + grain).clamp(0.0, 255.0);
+            let b = (b0 + (b1 - b0) * mix1 + (bs - b1) * swash * 0.65 + grain).clamp(0.0, 255.0);
+
+            let idx = (yy * W + xx) * 4;
+            buf[idx] = (b * cov).round() as u8;
+            buf[idx + 1] = (g * cov).round() as u8;
+            buf[idx + 2] = (r * cov).round() as u8;
+            buf[idx + 3] = (cov * 255.0).round() as u8;
+        }
+    }
+    buf
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_assistant_gradient_card(
+    d2d: &mut D2dEngine,
+    slot_id: &str,
+    rect: Rect,
+    is_soul: bool,
+    title: &str,
+    subtitle: &str,
+    date_str: &str,
+    badge: Option<&str>,
+    selected: bool,
+    hovered: bool,
+) {
+    static SOUL_BUF: OnceLock<Vec<u8>> = OnceLock::new();
+    static MEM_BUF: OnceLock<Vec<u8>> = OnceLock::new();
+
+    let pixels = if is_soul {
+        SOUL_BUF.get_or_init(|| build_mesh_card_bgra(true))
+    } else {
+        MEM_BUF.get_or_init(|| build_mesh_card_bgra(false))
+    };
+
+    d2d.update_dynamic_bgra(slot_id, 320, 140, 3, pixels);
+    d2d.draw_dynamic_slot(slot_id, rect, if selected || hovered { 1.0 } else { 0.86 });
+
+    if selected {
+        d2d.stroke_rounded_rect(rect, 18.0, 1.6, Color::white(0.84));
+    } else if hovered {
+        d2d.stroke_rounded_rect(rect, 18.0, 1.1, Color::white(0.38));
+    } else {
+        d2d.stroke_rounded_rect(rect, 18.0, 1.0, Color::white(0.12));
+    }
+
+    // Bold title top-left
+    d2d.draw_text(
+        title,
+        Rect::new(rect.x + 16.0, rect.y + 14.0, rect.w - 64.0, 28.0),
+        &TextStyle::default()
+            .size(21.0)
+            .bold()
+            .color(Color::white(0.98))
+            .vcenter(),
+    );
+    // Optional top-right count badge (e.g. Memory item count)
+    if let Some(b_txt) = badge {
+        let br = Rect::new(rect.right() - 42.0, rect.y + 16.0, 28.0, 18.0);
+        d2d.fill_rounded_rect(br, 9.0, Color::white(0.20));
+        d2d.draw_text(
+            b_txt,
+            br,
+            &TextStyle::default()
+                .size(10.0)
+                .bold()
+                .color(Color::white(0.96))
+                .center()
+                .vcenter(),
+        );
+    }
+    // Subtitle below title ("ACCESS WITH CARE")
+    d2d.draw_text(
+        subtitle,
+        Rect::new(rect.x + 16.0, rect.y + 42.0, rect.w - 32.0, 16.0),
+        &TextStyle::default()
+            .size(10.0)
+            .medium()
+            .color(Color::white(0.76))
+            .vcenter(),
+    );
+
+    // Bottom-left date stamp (MM.DD.YY)
+    d2d.draw_text(
+        date_str,
+        Rect::new(rect.x + 16.0, rect.bottom() - 32.0, 110.0, 18.0),
+        &TextStyle::default()
+            .size(12.5)
+            .mono()
+            .medium()
+            .color(Color::white(0.84))
+            .vcenter(),
+    );
+
+    // Bottom-right tinted Heart emblem
+    let heart_col = if is_soul {
+        Color::rgba(255, 196, 206, 0.85)
+    } else {
+        Color::rgba(196, 224, 255, 0.85)
+    };
+    d2d.draw_icon(
+        IconId::Heart,
+        Rect::new(rect.right() - 34.0, rect.bottom() - 32.0, 18.0, 18.0),
+        heart_col,
+        1.0,
+        1.0,
+    );
 }
 
 fn pick_photo_bg(hwnd: HwndHandle, ui: &UiSender) {

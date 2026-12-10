@@ -44,6 +44,10 @@ impl VoiceInfo {
     pub fn is_edge_neural(&self) -> bool {
         self.id.starts_with("edge:")
     }
+
+    pub fn is_local_neural(&self) -> bool {
+        self.id.starts_with("local:")
+    }
 }
 
 pub fn pick_best_voice_index(
@@ -92,14 +96,18 @@ pub fn pick_best_offline_voice_index(
     // 1. Prefer local Indonesian voice (e.g. Microsoft Andika)
     if let Some(idx) = voices
         .iter()
-        .position(|v| !v.is_edge_neural() && v.is_indonesian())
+        .position(|v| !v.is_edge_neural() && !v.is_local_neural() && v.is_indonesian())
     {
         return Some(idx);
     }
     // 2. Closest phonetic relative (`ms-MY`)
     if let Some(idx) = voices
         .iter()
-        .position(|v| !v.is_edge_neural() && v.language.to_ascii_lowercase().starts_with("ms"))
+        .position(|v| {
+            !v.is_edge_neural()
+                && !v.is_local_neural()
+                && v.language.to_ascii_lowercase().starts_with("ms")
+        })
     {
         return Some(idx);
     }
@@ -107,13 +115,19 @@ pub fn pick_best_offline_voice_index(
     if let Some(def_id) = default_voice_id {
         if let Some(idx) = voices
             .iter()
-            .position(|v| !v.is_edge_neural() && v.id == def_id)
+            .position(|v| !v.is_edge_neural() && !v.is_local_neural() && v.id == def_id)
         {
             return Some(idx);
         }
     }
-    // 4. First installed local WinRT voice
-    voices.iter().position(|v| !v.is_edge_neural())
+    // 4. Installed local neural model (e.g. Supertonic-3 / Kokoro)
+    if let Some(idx) = voices.iter().position(|v| v.is_local_neural()) {
+        return Some(idx);
+    }
+    // 5. First installed local WinRT voice
+    voices
+        .iter()
+        .position(|v| !v.is_edge_neural() && !v.is_local_neural())
 }
 
 fn is_tts_stripped_symbol(c: char) -> bool {
@@ -241,6 +255,7 @@ fn read_speech_stream_bytes(stream: SpeechSynthesisStream) -> Result<Vec<u8>> {
 pub struct WinRtTts {
     synthesizer: Option<SpeechSynthesizer>,
     voices: Vec<(VoiceInfo, Option<VoiceInformation>)>,
+    local_voices: Arc<Mutex<Vec<VoiceInfo>>>,
     active_voice: Arc<Mutex<Option<VoiceInfo>>>,
     default_voice_id: Option<String>,
     preferred_id: Arc<Mutex<String>>,
@@ -306,9 +321,15 @@ impl WinRtTts {
             Err(_) => None,
         };
 
+        let discovered_local: Vec<VoiceInfo> = super::local_tts::discover_local_tts_models()
+            .into_iter()
+            .map(|m| m.to_voice_info())
+            .collect();
+
         let instance = Self {
             synthesizer: synth,
             voices,
+            local_voices: Arc::new(Mutex::new(discovered_local)),
             active_voice: Arc::new(Mutex::new(None)),
             default_voice_id,
             preferred_id: Arc::new(Mutex::new("auto".to_string())),
@@ -324,7 +345,44 @@ impl WinRtTts {
     }
 
     pub fn voice_infos(&self) -> Vec<VoiceInfo> {
-        self.voices.iter().map(|(info, _)| info.clone()).collect()
+        let mut all: Vec<VoiceInfo> = Vec::with_capacity(self.voices.len() + 8);
+        let mut edge_part = Vec::new();
+        let mut winrt_part = Vec::new();
+        for (info, _) in &self.voices {
+            if info.is_edge_neural() {
+                edge_part.push(info.clone());
+            } else {
+                winrt_part.push(info.clone());
+            }
+        }
+        all.extend(edge_part);
+        if let Ok(local) = self.local_voices.lock() {
+            all.extend(local.iter().cloned());
+        }
+        all.extend(winrt_part);
+        all
+    }
+
+    pub fn rescan_local_tts(&self) -> usize {
+        let fresh: Vec<VoiceInfo> = super::local_tts::discover_local_tts_models()
+            .into_iter()
+            .map(|m| m.to_voice_info())
+            .collect();
+        let count = fresh.len();
+        if let Ok(mut g) = self.local_voices.lock() {
+            *g = fresh;
+        }
+        let pref = self
+            .preferred_id
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "auto".to_string());
+        self.apply_voice_preference(&pref);
+        count
+    }
+
+    pub fn local_tts_count(&self) -> usize {
+        self.local_voices.lock().map(|g| g.len()).unwrap_or(0)
     }
 
     /// Checks whether a local offline Indonesian WinRT voice (e.g. Microsoft Andika) is installed.
@@ -337,6 +395,12 @@ impl WinRtTts {
     pub fn active_voice_label(&self) -> String {
         if let Ok(guard) = self.active_voice.lock() {
             if let Some(ref v) = *guard {
+                if v.is_local_neural() {
+                    if self.last_fallback_offline.load(Ordering::Relaxed) {
+                        return format!("{} → Offline Fallback", v.name);
+                    }
+                    return format!("{} • Local Neural", v.name);
+                }
                 if v.is_edge_neural() {
                     if self.last_fallback_offline.load(Ordering::Relaxed) {
                         return format!("{} → Offline Fallback", v.name);
@@ -362,21 +426,26 @@ impl WinRtTts {
             pick_best_voice_index(&infos, preferred, self.default_voice_id.as_deref());
         if let Some(idx) = chosen_idx {
             let chosen = &infos[idx];
-            if chosen.is_edge_neural() {
+            if chosen.is_edge_neural() || chosen.is_local_neural() {
                 // Pre-warm best local WinRT voice so offline fallback speaks immediately
                 if let Some(off_idx) =
                     pick_best_offline_voice_index(&infos, self.default_voice_id.as_deref())
                 {
-                    if let (Some(synth), Some(winrt_voice)) =
-                        (&self.synthesizer, &self.voices[off_idx].1)
+                    let off_id = &infos[off_idx].id;
+                    if let Some((_, Some(winrt_voice))) =
+                        self.voices.iter().find(|(vi, _)| &vi.id == off_id)
                     {
-                        let _ = synth.SetVoice(winrt_voice);
+                        if let Some(ref synth) = self.synthesizer {
+                            let _ = synth.SetVoice(winrt_voice);
+                        }
                     }
                 }
-            } else if let (Some(synth), Some(winrt_voice)) =
-                (&self.synthesizer, &self.voices[idx].1)
+            } else if let Some((_, Some(winrt_voice))) =
+                self.voices.iter().find(|(vi, _)| vi.id == chosen.id)
             {
-                let _ = synth.SetVoice(winrt_voice);
+                if let Some(ref synth) = self.synthesizer {
+                    let _ = synth.SetVoice(winrt_voice);
+                }
             }
             if let Ok(mut guard) = self.active_voice.lock() {
                 *guard = Some(chosen.clone());
@@ -387,9 +456,9 @@ impl WinRtTts {
     }
 
     pub fn list_voices(&self) -> Vec<serde_json::Value> {
-        self.voices
-            .iter()
-            .map(|(v, _)| serde_json::json!({ "id": v.id, "name": v.name, "language": v.language }))
+        self.voice_infos()
+            .into_iter()
+            .map(|v| serde_json::json!({ "id": v.id, "name": v.name, "language": v.language }))
             .collect()
     }
 
@@ -479,11 +548,35 @@ impl WinRtTts {
         mood: dsp::VoiceMood,
         bypass_cooldown: bool,
     ) -> Result<Vec<u8>> {
-        let edge_short_name = self
+        let active_id = self
             .active_voice
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().and_then(|v| edge_tts::edge_short_name_from_id(&v.id)));
+            .and_then(|g| g.as_ref().map(|v| v.id.clone()));
+
+        if let Some(ref local_id) = active_id.as_ref().filter(|id| id.starts_with("local:")) {
+            match super::local_tts::synthesize_local_pcm(local_id, spoken, 0, 1.0) {
+                Ok((samples, sr)) => {
+                    let polished = dsp::polish_mono_to_stereo_wav(&samples, sr, mood);
+                    if !polished.is_empty() {
+                        self.last_fallback_offline.store(false, Ordering::Relaxed);
+                        return Ok(polished);
+                    }
+                }
+                Err(e) => {
+                    crate::backend::logfile::append(&format!(
+                        "[tts] Local neural TTS '{}' failed -> fallback: {}",
+                        local_id, e
+                    ));
+                }
+            }
+            self.last_fallback_offline.store(true, Ordering::Relaxed);
+            return self.synthesize_offline_wav(spoken, mood);
+        }
+
+        let edge_short_name = active_id
+            .as_deref()
+            .and_then(edge_tts::edge_short_name_from_id);
 
         if let Some(short_name) = edge_short_name {
             let now_ms = now_unix_ms() as u64;

@@ -181,6 +181,7 @@ async fn do_term(svc: &BackendServices, cmd: &str) -> String {
             detail: format!("$ {}", c),
             cwd: String::new(),
             ts,
+            ..Default::default()
         };
         if s.dn_extras_ai && !s.dnd {
             crate::backend::approval_gate::play_approval_chime();
@@ -192,7 +193,11 @@ async fn do_term(svc: &BackendServices, cmd: &str) -> String {
             return "Dibatalkan.".to_string();
         }
     }
-    let res = crate::backend::system::run_sandboxed_shell(c).await;
+    let ws_dir = {
+        let t = s.ai_workspace_dir.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    };
+    let res = crate::backend::system::run_sandboxed_shell_in_dir(c, ws_dir, None).await;
     let code = res.get("code").and_then(|v| v.as_i64()).unwrap_or(1);
     let out = res.get("out").and_then(|v| v.as_str()).unwrap_or("");
     let clipped: String = out.chars().take(4000).collect();

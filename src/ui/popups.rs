@@ -1,4 +1,4 @@
-use crate::backend::{approval_gate, clipboard, ocr, screenshot, system, BackendServices};
+use crate::backend::{approval_gate, clipboard, ocr, screenshot, system, translate, BackendServices};
 use crate::events::{
     ApprovalRequest, MeetingLink, NotifPayload, PrivacySnapshot, ScheduleProposal,
     StepProgress, UiEvent, VoiceStepStatus,
@@ -32,6 +32,17 @@ pub enum PopupState {
         harness_running: bool,
         harness_ok: Option<bool>,
         inline_approval: Option<ApprovalRequest>,
+    },
+    Translate {
+        req_id: u64,
+        src_lang: String,
+        tgt_lang: String,
+        detected_lang: Option<String>,
+        output: String,
+        provider: String,
+        loading: bool,
+        ok: bool,
+        pending_since_ms: Option<u64>,
     },
     Voice {
         status: String,
@@ -94,6 +105,10 @@ pub enum PopupState {
     Offline {
         expires_at_ms: u64,
     },
+    Welcome {
+        started_at_ms: u64,
+        expires_at_ms: u64,
+    },
 }
 
 impl Default for PopupState {
@@ -122,8 +137,9 @@ impl PopupState {
             | PopupState::Notif { expires_at_ms, .. }
             | PopupState::Meeting { expires_at_ms, .. }
             | PopupState::Done { expires_at_ms, .. }
-            | PopupState::Offline { expires_at_ms, .. } => *expires_at_ms > 0 && now_ms >= *expires_at_ms,
-            PopupState::None | PopupState::Ask { .. } => false,
+            | PopupState::Offline { expires_at_ms, .. }
+            | PopupState::Welcome { expires_at_ms, .. } => *expires_at_ms > 0 && now_ms >= *expires_at_ms,
+            PopupState::None | PopupState::Ask { .. } | PopupState::Translate { .. } => false,
         }
     }
 }
@@ -133,11 +149,18 @@ pub struct PopupUiState {
     pub ask_input: TextInputState,
     pub ask_attachments: Vec<clipboard::PastedAttachment>,
     pub ask_scroll: ScrollState,
+    pub translate_input: TextInputState,
+    pub translate_out_scroll: ScrollState,
+    pub translate_src: String,
+    pub translate_tgt: String,
+    pub translate_copied_until_ms: u64,
+    pub next_translate_id: u64,
     pub voice_scroll: ScrollState,
     pub rename_input: TextInputState,
     pub notif_reply_input: TextInputState,
     pub next_run_id: u64,
     pub math_copied_until_ms: u64,
+    pub ask_celebrate_until_ms: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -146,6 +169,7 @@ pub struct PopupAction {
     pub restart_focus: bool,
     pub focus_ask_on_open: bool,
     pub switch_to_ask: bool,
+    pub switch_to_translate: bool,
     pub open_chat: bool,
     pub open_voice_settings: bool,
     pub open_update_settings: bool,
@@ -342,7 +366,12 @@ pub fn popup_target_size(
             } else {
                 0.0
             };
-            let input_w = (ask_w - 52.0 - 48.0 - right_pill_w).max(120.0);
+            let show_translate_btn = state.ask_input.text.is_empty()
+                && state.ask_attachments.is_empty()
+                && !*loading
+                && inline_approval.is_none();
+            let right_action_w = if show_translate_btn { 80.0 } else { 48.0 };
+            let input_w = (ask_w - 52.0 - right_action_w - right_pill_w).max(120.0);
             let inp_st = TextStyle::default()
                 .size(14.0)
                 .color(Color::white(0.95))
@@ -388,9 +417,10 @@ pub fn popup_target_size(
                 0.0
             };
             let ans_pad = if answer.is_empty() { 10.0 } else { 24.0 };
-            let total_h = top_bar_h + att_h + harness_h + th.min(140.0) + prop_h + cont_h + ans_pad;
-            (ask_w, total_h.clamp(top_bar_h, 360.0))
+            let total_h = top_bar_h + att_h + harness_h + th.min(184.0) + prop_h + cont_h + ans_pad;
+            (ask_w, total_h.clamp(top_bar_h, 404.0))
         }
+        PopupState::Translate { .. } => (560.0, 264.0),
         PopupState::Voice {
             status,
             text,
@@ -436,14 +466,30 @@ pub fn popup_target_size(
         PopupState::WhisperSetup { .. } => (420.0, 96.0),
         PopupState::UpdateAvailable { .. } => (420.0, 96.0),
         PopupState::Approval { req, .. } => {
-            let det_st = TextStyle::default().size(11.0).line_height(15.0);
-            let dh = if req.detail.trim().is_empty() {
-                0.0
+            if !req.options.is_empty() {
+                let opt_cnt = req.options.len().min(6) as f32;
+                let has_desc = req.options.iter().take(6).any(|o| !o.description.is_empty());
+                let row_h = if has_desc { 42.0 } else { 32.0 };
+                let title_h = d2d
+                    .measure_text(
+                        &req.title,
+                        372.0,
+                        &TextStyle::default().size(12.5).semibold().line_height(16.5),
+                    )
+                    .1
+                    .clamp(18.0, 38.0);
+                let h = (66.0 + title_h + opt_cnt * (row_h + 6.0)).clamp(154.0, 344.0);
+                (468.0, h)
             } else {
-                d2d.measure_text(&req.detail, 256.0, &det_st).1.min(46.0)
-            };
-            let h = (62.0 + dh).clamp(94.0, 142.0);
-            (420.0, h)
+                let det_st = TextStyle::default().size(11.0).line_height(15.0);
+                let dh = if req.detail.trim().is_empty() {
+                    0.0
+                } else {
+                    d2d.measure_text(&req.detail, 256.0, &det_st).1.min(46.0)
+                };
+                let h = (62.0 + dh).clamp(94.0, 142.0);
+                (420.0, h)
+            }
         }
         PopupState::Capture { .. } => (530.0, 150.0),
         PopupState::Reminder { .. } => (402.0, 132.0),
@@ -470,6 +516,7 @@ pub fn popup_target_size(
         PopupState::Meeting { .. } => (396.0, 62.0),
         PopupState::Done { .. } => (340.0, 124.0),
         PopupState::Offline { .. } => (376.0, 66.0),
+        PopupState::Welcome { .. } => (356.0, 68.0),
     }
 }
 
@@ -502,6 +549,8 @@ pub fn draw_popup(
             PopupState::Meeting { .. }
                 | PopupState::AgentCalendarAlert { .. }
                 | PopupState::Ask { .. }
+                | PopupState::Translate { .. }
+                | PopupState::Welcome { .. }
         )
     {
         let priv_rx = if settings.is_island() {
@@ -560,7 +609,11 @@ pub fn draw_popup(
             });
 
             let input_x = notch_rect.x + 52.0;
-            let right_action_w = 48.0;
+            let show_translate_btn = state.ask_input.text.is_empty()
+                && state.ask_attachments.is_empty()
+                && !*loading
+                && inline_approval.is_none();
+            let right_action_w = if show_translate_btn { 80.0 } else { 48.0 };
             let right_pill_w = if live_math.is_some() || copied_badge_active {
                 68.0
             } else if let Some((_, pw)) = &spotlight_pill_info {
@@ -587,11 +640,20 @@ pub fn draw_popup(
 
             // Left: SelaBar Companion Mascot (no divider line between mascot & input) — click to cycle
             let comp_r = Rect::new(notch_rect.x + 14.0, anchor_cy - 15.0, 30.0, 30.0);
+            let is_celebrating =
+                !*loading && !*harness_running && input.now_ms < state.ask_celebrate_until_ms;
             comp_state.mood = if *loading || *harness_running {
                 CompanionMood::Think
+            } else if is_celebrating {
+                CompanionMood::Hop
             } else {
                 CompanionMood::Idle
             };
+            if is_celebrating {
+                comp_state.laugh_until_ms = comp_state
+                    .laugh_until_ms
+                    .max(state.ask_celebrate_until_ms);
+            }
             let ask_comp_clicked = comp_renderer.draw(
                 d2d,
                 hits,
@@ -620,7 +682,7 @@ pub fn draw_popup(
             let placeholder_txt = if *loading && state.ask_input.text.is_empty() && !query.is_empty() {
                 query.as_str()
             } else {
-                "Ask SelaBar anything"
+                crate::state::tr(settings.is_id(), "Ask SelaBar anything", "Tanya SelaBar apa saja")
             };
             let ia = state.ask_input.draw_styled(
                 d2d,
@@ -824,9 +886,38 @@ pub fn draw_popup(
                 }
             }
 
-            // Right single clean action icon (NO Translate button!):
-            // Idle/Ready -> Search icon; Loading -> SelaBar's signature 4-dot spinner loader (hover to stop)
+            // Right action icon(s): optional Translate shortcut (hidden once user types) + Search/Stop
             let act_r = Rect::new(notch_rect.right() - 40.0, anchor_cy - 14.0, 28.0, 28.0);
+            if show_translate_btn {
+                let tr_r = Rect::new(act_r.x - 32.0, anchor_cy - 14.0, 28.0, 28.0);
+                let th = hits.register(
+                    "ask_translate_btn",
+                    tr_r,
+                    CursorKind::Pointer,
+                    Some(
+                        crate::state::tr(settings.is_id(), "Translate", "Terjemahkan")
+                            .to_string(),
+                    ),
+                    input,
+                );
+                d2d.fill_circle(
+                    tr_r.center_x(),
+                    tr_r.center_y(),
+                    14.0,
+                    Color::white(if th.hovered { 0.14 } else { 0.07 }),
+                );
+                d2d.draw_icon(
+                    IconId::Languages,
+                    Rect::new(tr_r.center_x() - 7.5, tr_r.center_y() - 7.5, 15.0, 15.0),
+                    Color::white(if th.hovered { 0.96 } else { 0.78 }),
+                    1.9,
+                    1.0,
+                );
+                if th.clicked {
+                    act.switch_to_translate = true;
+                    return act;
+                }
+            }
             let sh = hits.register(
                 "ask_send_btn",
                 act_r,
@@ -974,7 +1065,7 @@ pub fn draw_popup(
                         1.0,
                     );
                     let title_txt = if req.title.is_empty() {
-                        "Permission required"
+                        crate::state::tr(settings.is_id(), "Permission required", "Perlu izin")
                     } else {
                         req.title.as_str()
                     };
@@ -1015,7 +1106,7 @@ pub fn draw_popup(
 
                     let btn_y = card.bottom() - 30.0;
                     let allow_lbl = if req.tool == "calendar_add" {
-                        "Save  ↵"
+                        crate::state::tr(settings.is_id(), "Save  ↵", "Simpan  ↵")
                     } else {
                         "Run  ↵"
                     };
@@ -1024,7 +1115,7 @@ pub fn draw_popup(
                         hits,
                         "appr_ask_deny",
                         Rect::new(card.right() - 178.0, btn_y, 82.0, 23.0),
-                        "Deny  esc",
+                        crate::state::tr(settings.is_id(), "Deny  esc", "Tolak  esc"),
                         false,
                         None,
                         input,
@@ -1032,6 +1123,7 @@ pub fn draw_popup(
                         if !svc.approval.respond(&req.id, "deny") {
                             svc.pipe.respond(&req.id, "deny");
                         }
+                        svc.ask_ctrl.set_pending_approval(None);
                         *inline_approval = None;
                     }
                     let allow_clicked = draw_pill_btn(
@@ -1052,6 +1144,7 @@ pub fn draw_popup(
                         if !svc.approval.respond(&req.id, "allow") {
                             svc.pipe.respond(&req.id, "allow");
                         }
+                        svc.ask_ctrl.set_pending_approval(None);
                         *inline_approval = None;
                     }
                 } else {
@@ -1160,7 +1253,12 @@ pub fn draw_popup(
                             input,
                         ) && !*proposal_saved
                         {
-                            ask::accept_proposal_to_calendar(&svc.store, &svc.ui, p);
+                            let saved_ev = ask::accept_proposal_to_calendar(&svc.store, &svc.ui, p);
+                            let st_c = svc.store.clone();
+                            let ui_c = svc.ui.clone();
+                            svc.rt.spawn(async move {
+                                crate::backend::gcal::push_create_event(st_c, ui_c, saved_ev).await;
+                            });
                             *proposal_saved = true;
                         }
                     }
@@ -1232,6 +1330,552 @@ pub fn draw_popup(
                     ask::run_ask_query_with_attachments(svc_c, rid, q, atts, Some(cancel)).await;
                 });
                 svc.ask_ctrl.attach_abort(rid, jh.abort_handle());
+            }
+        }
+
+        PopupState::Translate {
+            req_id,
+            src_lang,
+            tgt_lang,
+            detected_lang,
+            output,
+            provider,
+            loading,
+            ok,
+            pending_since_ms,
+        } => {
+            state.translate_input.multiline = true;
+            state.translate_input.top_align = true;
+            state.translate_input.rich_paste = false;
+            state.translate_input.max_chars = Some(800);
+
+            // Header row: Mascot + "Translate" | right active blue 文A toggle + Close
+            let hdr_cy = notch_rect.y + 27.0;
+            let comp_r = Rect::new(notch_rect.x + 16.0, hdr_cy - 14.0, 28.0, 28.0);
+            comp_state.mood = if *loading {
+                CompanionMood::Think
+            } else {
+                CompanionMood::Idle
+            };
+            let tr_comp_clicked = comp_renderer.draw(
+                d2d,
+                hits,
+                "tr_comp",
+                comp_r,
+                25.0,
+                &settings.avatar,
+                settings.accent_hex(),
+                custom_photo,
+                comp_state,
+                input,
+            );
+            CompanionRenderer::cycle_avatar_on_click(
+                tr_comp_clicked,
+                settings,
+                custom_photo,
+                &svc.store,
+                &svc.ui,
+            );
+
+            d2d.draw_text(
+                "Translate",
+                Rect::new(notch_rect.x + 52.0, hdr_cy - 12.0, 180.0, 24.0),
+                &TextStyle::default()
+                    .size(15.0)
+                    .semibold()
+                    .color(Color::white(0.95))
+                    .vcenter(),
+            );
+
+            let close_r = Rect::new(notch_rect.right() - 44.0, hdr_cy - 14.0, 28.0, 28.0);
+            let ch_close = hits.register(
+                "tr_close",
+                close_r,
+                CursorKind::Pointer,
+                Some("Close (Esc)".to_string()),
+                input,
+            );
+            d2d.fill_circle(
+                close_r.center_x(),
+                close_r.center_y(),
+                14.0,
+                Color::white(if ch_close.hovered { 0.16 } else { 0.08 }),
+            );
+            d2d.draw_icon(
+                IconId::Close,
+                Rect::new(
+                    close_r.center_x() - 6.75,
+                    close_r.center_y() - 6.75,
+                    13.5,
+                    13.5,
+                ),
+                Color::white(if ch_close.hovered { 0.96 } else { 0.78 }),
+                2.0,
+                1.0,
+            );
+            if ch_close.clicked {
+                hits.focused_input = None;
+                act.dismiss = true;
+                return act;
+            }
+
+            let tog_r = Rect::new(close_r.x - 36.0, hdr_cy - 14.0, 28.0, 28.0);
+            let ch_tog = hits.register(
+                "tr_back_ask",
+                tog_r,
+                CursorKind::Pointer,
+                Some(
+                    crate::state::tr(settings.is_id(), "Back to Ask", "Kembali ke Ask")
+                        .to_string(),
+                ),
+                input,
+            );
+            d2d.fill_circle(
+                tog_r.center_x(),
+                tog_r.center_y(),
+                14.0,
+                if ch_tog.hovered {
+                    Color::rgb(37, 150, 255)
+                } else {
+                    Color::rgb(14, 132, 255)
+                },
+            );
+            d2d.draw_icon(
+                IconId::Languages,
+                Rect::new(tog_r.center_x() - 7.5, tog_r.center_y() - 7.5, 15.0, 15.0),
+                Color::white(0.98),
+                1.95,
+                1.0,
+            );
+            if ch_tog.clicked {
+                act.switch_to_ask = true;
+                return act;
+            }
+
+            // Language selector row: [ <  Source  > ]  (⇄)  [ <  Target  > ]
+            let lang_y = notch_rect.y + 50.0;
+            let swap_r = Rect::new(notch_rect.center_x() - 14.0, lang_y, 28.0, 28.0);
+            let src_pill = Rect::new(
+                notch_rect.x + 16.0,
+                lang_y,
+                (swap_r.x - 8.0 - (notch_rect.x + 16.0)).max(120.0),
+                28.0,
+            );
+            let tgt_pill = Rect::new(
+                swap_r.right() + 8.0,
+                lang_y,
+                (notch_rect.right() - 16.0 - (swap_r.right() + 8.0)).max(120.0),
+                28.0,
+            );
+
+            let src_display = if src_lang == "auto" {
+                if let Some(det) = detected_lang.as_deref() {
+                    let dn = translate::lang_name(det);
+                    if dn == "Unknown" {
+                        "Auto".to_string()
+                    } else {
+                        format!("Auto · {}", dn)
+                    }
+                } else {
+                    "Auto".to_string()
+                }
+            } else {
+                translate::lang_name(src_lang).to_string()
+            };
+            let tgt_display = translate::lang_name(tgt_lang).to_string();
+
+            let (src_delta, src_interacted) = draw_translate_lang_pill(
+                d2d,
+                hits,
+                "tr_src",
+                src_pill,
+                &src_display,
+                crate::state::tr(
+                    settings.is_id(),
+                    "Change source language (click or scroll)",
+                    "Ubah bahasa sumber (klik atau gulir)",
+                ),
+                input,
+            );
+            let (tgt_delta, tgt_interacted) = draw_translate_lang_pill(
+                d2d,
+                hits,
+                "tr_tgt",
+                tgt_pill,
+                &tgt_display,
+                crate::state::tr(
+                    settings.is_id(),
+                    "Change target language (click or scroll)",
+                    "Ubah bahasa tujuan (klik atau gulir)",
+                ),
+                input,
+            );
+
+            let ch_swap = hits.register(
+                "tr_swap",
+                swap_r,
+                CursorKind::Pointer,
+                Some(
+                    crate::state::tr(settings.is_id(), "Swap languages", "Tukar bahasa")
+                        .to_string(),
+                ),
+                input,
+            );
+            d2d.fill_circle(
+                swap_r.center_x(),
+                swap_r.center_y(),
+                14.0,
+                Color::white(if ch_swap.hovered { 0.16 } else { 0.08 }),
+            );
+            d2d.stroke_rounded_rect(swap_r, 14.0, 1.0, Color::white(0.08));
+            d2d.draw_icon(
+                IconId::ArrowLeftRight,
+                Rect::new(swap_r.center_x() - 6.75, swap_r.center_y() - 6.75, 13.5, 13.5),
+                Color::white(if ch_swap.hovered { 0.96 } else { 0.78 }),
+                1.9,
+                1.0,
+            );
+
+            let mut trigger_now = false;
+            let mut keep_input_focus = src_interacted || tgt_interacted || ch_swap.clicked;
+
+            if src_delta != 0 {
+                let next = translate::cycle_source_lang(src_lang, tgt_lang, src_delta);
+                *src_lang = next.to_string();
+                *detected_lang = None;
+                state.translate_src = src_lang.clone();
+                if !state.translate_input.text.trim().is_empty() {
+                    trigger_now = true;
+                }
+            }
+            if tgt_delta != 0 {
+                let next = translate::cycle_target_lang(tgt_lang, src_lang, tgt_delta);
+                *tgt_lang = next.to_string();
+                state.translate_tgt = tgt_lang.clone();
+                if !state.translate_input.text.trim().is_empty() {
+                    trigger_now = true;
+                }
+            }
+            if ch_swap.clicked {
+                let old_src = src_lang.clone();
+                let old_tgt = tgt_lang.clone();
+                let fallback_src = if old_tgt == "en" { "id" } else { "en" };
+                let resolved_old_src = if old_src == "auto" {
+                    detected_lang
+                        .as_deref()
+                        .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case(&old_tgt))
+                        .unwrap_or(fallback_src)
+                        .to_string()
+                } else {
+                    old_src
+                };
+                *src_lang = old_tgt;
+                *tgt_lang = resolved_old_src;
+                *detected_lang = None;
+                state.translate_src = src_lang.clone();
+                state.translate_tgt = tgt_lang.clone();
+                if *ok && !output.trim().is_empty() {
+                    state.translate_input.set_text(output.clone());
+                    output.clear();
+                    state.translate_out_scroll.offset = 0.0;
+                }
+                if !state.translate_input.text.trim().is_empty() {
+                    trigger_now = true;
+                }
+            }
+
+            // Two side-by-side cards (Left: source input + char counter, Right: translated output + Copy pill)
+            let card_y = notch_rect.y + 88.0;
+            let card_h = 140.0;
+            let gap = 12.0;
+            let card_w = (notch_rect.w - 32.0 - gap) * 0.5;
+            let left_card = Rect::new(notch_rect.x + 16.0, card_y, card_w, card_h);
+            let right_card = Rect::new(left_card.right() + gap, card_y, card_w, card_h);
+
+            let input_focused_before = hits.focused_input.as_deref() == Some("input:popup_translate_inp");
+            d2d.fill_rounded_rect(left_card, 14.0, Color::rgb(18, 18, 22));
+            d2d.stroke_rounded_rect(
+                left_card,
+                14.0,
+                1.0,
+                Color::white(if input_focused_before { 0.14 } else { 0.06 }),
+            );
+            d2d.fill_rounded_rect(right_card, 14.0, Color::rgb(18, 18, 22));
+            d2d.stroke_rounded_rect(right_card, 14.0, 1.0, Color::white(0.06));
+
+            let in_rect = Rect::new(
+                left_card.x + 12.0,
+                left_card.y + 8.0,
+                left_card.w - 24.0,
+                left_card.h - 34.0,
+            );
+            let mut tr_box_style = TextInputStyle::borderless();
+            tr_box_style.pad_left = 0.0;
+            tr_box_style.pad_right = 0.0;
+            let tr_in_st = TextStyle::default()
+                .size(13.5)
+                .color(Color::white(0.94))
+                .line_height(19.5);
+            let ia = state.translate_input.draw_styled(
+                d2d,
+                hits,
+                "popup_translate_inp",
+                in_rect,
+                crate::state::tr(
+                    settings.is_id(),
+                    "Type or paste text...",
+                    "Ketik atau tempel teks...",
+                ),
+                false,
+                Some(tr_in_st),
+                &tr_box_style,
+                input,
+            );
+
+            let char_count = state.translate_input.text.chars().count();
+            d2d.draw_text(
+                &format!("{} / 800", char_count),
+                Rect::new(
+                    left_card.x + 12.0,
+                    left_card.bottom() - 22.0,
+                    left_card.w - 24.0,
+                    16.0,
+                ),
+                &TextStyle::default()
+                    .size(10.5)
+                    .color(if char_count >= 800 {
+                        Color::rgb(248, 113, 113)
+                    } else {
+                        Color::white(0.36)
+                    })
+                    .right()
+                    .vcenter(),
+            );
+
+            // Right card output
+            let out_rect = Rect::new(
+                right_card.x + 12.0,
+                right_card.y + 12.0,
+                right_card.w - 24.0,
+                right_card.h - 48.0,
+            );
+            let out_st = TextStyle::default()
+                .size(13.5)
+                .color(if !*ok {
+                    Color::rgb(248, 113, 113)
+                } else if *loading {
+                    Color::white(0.50)
+                } else {
+                    Color::white(0.94)
+                })
+                .line_height(19.5);
+
+            if *loading && output.is_empty() {
+                d2d.draw_text(
+                    crate::state::tr(settings.is_id(), "Translating...", "Menerjemahkan..."),
+                    out_rect,
+                    &TextStyle::default()
+                        .size(13.5)
+                        .color(Color::white(0.42))
+                        .line_height(19.5),
+                );
+            } else if output.is_empty() {
+                d2d.draw_text(
+                    crate::state::tr(
+                        settings.is_id(),
+                        "Translation appears here...",
+                        "Hasil terjemahan muncul di sini...",
+                    ),
+                    out_rect,
+                    &TextStyle::default()
+                        .size(13.5)
+                        .color(Color::white(0.24))
+                        .line_height(19.5),
+                );
+            } else {
+                let (_, ch) = d2d.measure_text(output, out_rect.w - 6.0, &out_st);
+                state.translate_out_scroll.update_bounds(out_rect.h, ch + 4.0, input);
+                state.translate_out_scroll.handle_wheel(out_rect, false, input);
+                d2d.push_clip_rect(out_rect);
+                d2d.draw_text(
+                    output,
+                    Rect::new(
+                        out_rect.x,
+                        out_rect.y - state.translate_out_scroll.offset,
+                        out_rect.w - 6.0,
+                        ch + 4.0,
+                    ),
+                    &out_st,
+                );
+                d2d.pop_clip_rect();
+                state.translate_out_scroll.draw_v_bar(d2d, out_rect, input);
+            }
+
+            let copy_r = Rect::new(
+                right_card.right() - 74.0,
+                right_card.bottom() - 34.0,
+                64.0,
+                26.0,
+            );
+            let can_copy = *ok && !output.trim().is_empty();
+            let is_copied = input.now_ms < state.translate_copied_until_ms;
+            let ch_copy = hits.register(
+                "tr_copy",
+                copy_r,
+                if can_copy {
+                    CursorKind::Pointer
+                } else {
+                    CursorKind::Arrow
+                },
+                if can_copy {
+                    Some(
+                        crate::state::tr(settings.is_id(), "Copy translation", "Salin terjemahan")
+                            .to_string(),
+                    )
+                } else {
+                    None
+                },
+                input,
+            );
+            d2d.fill_rounded_rect(
+                copy_r,
+                13.0,
+                if is_copied {
+                    Color::rgba(52, 211, 153, 0.18)
+                } else if can_copy {
+                    Color::white(if ch_copy.hovered { 0.18 } else { 0.11 })
+                } else {
+                    Color::white(0.05)
+                },
+            );
+            d2d.draw_text(
+                if is_copied { "✓ Copied" } else { "Copy" },
+                copy_r,
+                &TextStyle::default()
+                    .size(11.5)
+                    .semibold()
+                    .color(if is_copied {
+                        Color::rgb(52, 211, 153)
+                    } else if can_copy {
+                        Color::white(0.92)
+                    } else {
+                        Color::white(0.32)
+                    })
+                    .center()
+                    .vcenter(),
+            );
+            if ch_copy.clicked {
+                if can_copy {
+                    clipboard::copy_text(output);
+                    state.translate_copied_until_ms = input.now_ms + 1500;
+                }
+                keep_input_focus = true;
+            }
+
+            // Footer caption
+            let eng_name = if provider.is_empty() {
+                "Google Translate"
+            } else {
+                provider.as_str()
+            };
+            let footer_txt = if src_lang == "auto" {
+                if let Some(det) = detected_lang.as_deref() {
+                    let dn = translate::lang_name(det);
+                    if dn != "Unknown" {
+                        format!(
+                            "Translated by {} ({}) · Ctrl+Z undo · Ctrl+Shift+Z redo",
+                            eng_name, dn
+                        )
+                    } else {
+                        format!(
+                            "Translated by {} · Ctrl+Z undo · Ctrl+Shift+Z redo",
+                            eng_name
+                        )
+                    }
+                } else {
+                    format!(
+                        "Translated by {} · Ctrl+Z undo · Ctrl+Shift+Z redo",
+                        eng_name
+                    )
+                }
+            } else {
+                format!(
+                    "Translated by {} · Ctrl+Z undo · Ctrl+Shift+Z redo",
+                    eng_name
+                )
+            };
+            d2d.draw_text(
+                &footer_txt,
+                Rect::new(notch_rect.x + 16.0, notch_rect.y + 236.0, notch_rect.w - 32.0, 18.0),
+                &TextStyle::default()
+                    .size(10.5)
+                    .color(Color::white(0.40))
+                    .vcenter()
+                    .ellipsis(),
+            );
+
+            if keep_input_focus {
+                hits.focused_input = Some("input:popup_translate_inp".to_string());
+                state.translate_input.focused = true;
+            }
+
+            if ia.escaped || esc_pressed {
+                hits.focused_input = None;
+                act.dismiss = true;
+                return act;
+            }
+
+            if ia.changed {
+                if state.translate_input.text.trim().is_empty() {
+                    output.clear();
+                    *detected_lang = None;
+                    *loading = false;
+                    *ok = true;
+                    *pending_since_ms = None;
+                    state.translate_out_scroll.offset = 0.0;
+                    state.next_translate_id += 1;
+                    *req_id = state.next_translate_id;
+                } else {
+                    *pending_since_ms = Some(input.now_ms);
+                }
+            }
+
+            let debounce_ready =
+                pending_since_ms.is_some_and(|t| input.now_ms.saturating_sub(t) >= 320);
+            if (ia.submitted || trigger_now || debounce_ready)
+                && !state.translate_input.text.trim().is_empty()
+            {
+                *pending_since_ms = None;
+                state.next_translate_id += 1;
+                let rid = state.next_translate_id;
+                *req_id = rid;
+                *loading = true;
+                let text_q = state.translate_input.text.clone();
+                let src_q = src_lang.clone();
+                let tgt_q = tgt_lang.clone();
+                let ui = svc.ui.clone();
+                svc.rt.spawn(async move {
+                    match translate::translate_text(&text_q, &src_q, &tgt_q).await {
+                        Ok(res) => {
+                            ui.send(UiEvent::TranslateResult {
+                                req_id: rid,
+                                ok: true,
+                                translated: res.translated,
+                                detected_lang: res.detected_lang,
+                                provider: res.provider,
+                            });
+                        }
+                        Err(err) => {
+                            ui.send(UiEvent::TranslateResult {
+                                req_id: rid,
+                                ok: false,
+                                translated: err,
+                                detected_lang: None,
+                                provider: "Google Translate".to_string(),
+                            });
+                        }
+                    }
+                });
             }
         }
 
@@ -1892,160 +2536,387 @@ pub fn draw_popup(
         PopupState::Approval { req, .. } => {
             let pad_x = 14.0;
             let top_y = notch_rect.y + if privacy.mic || privacy.camera { 20.0 } else { 14.0 };
-            let comp_r = Rect::new(notch_rect.x + pad_x, top_y, 44.0, 44.0);
-            comp_state.mood = CompanionMood::Think;
-            let appr_comp_clicked = comp_renderer.draw(
-                d2d,
-                hits,
-                "appr_comp",
-                comp_r,
-                44.0,
-                &settings.avatar,
-                settings.accent_hex(),
-                custom_photo,
-                comp_state,
-                input,
-            );
-            CompanionRenderer::cycle_avatar_on_click(
-                appr_comp_clicked,
-                settings,
-                custom_photo,
-                &svc.store,
-                &svc.ui,
-            );
-
-            let btn_w = 70.0;
-            let btn_h = 26.0;
-            let btn_x = notch_rect.right() - pad_x - btn_w;
-
-            // Deny pill button (top right: transparent w/ subtle white border)
-            let deny_r = Rect::new(btn_x, top_y + 2.0, btn_w, btn_h);
-            let dh = hits.register("appr_deny", deny_r, CursorKind::Pointer, None, input);
-            if dh.hovered {
-                d2d.fill_rounded_rect(deny_r, 13.0, Color::white(0.08));
-            }
-            d2d.stroke_rounded_rect(
-                deny_r,
-                13.0,
-                1.0,
-                Color::white(if dh.hovered { 0.36 } else { 0.20 }),
-            );
-            d2d.draw_text(
-                "Deny",
-                deny_r,
-                &TextStyle::default()
-                    .size(11.0)
-                    .semibold()
-                    .color(Color::white(0.88))
-                    .center()
-                    .vcenter()
-                    .nowrap(),
-            );
-            if dh.clicked {
-                if !svc.approval.respond(&req.id, "deny") {
-                    svc.pipe.respond(&req.id, "deny");
-                }
-                act.dismiss = true;
-            }
-
-            // Allow pill button (bottom right: solid white bg, dark text)
-            let allow_r = Rect::new(btn_x, deny_r.bottom() + 6.0, btn_w, btn_h);
-            let ah = hits.register("appr_allow", allow_r, CursorKind::Pointer, None, input);
-            d2d.fill_rounded_rect(
-                allow_r,
-                13.0,
-                Color::white(if ah.hovered { 0.88 } else { 1.0 }),
-            );
-            d2d.draw_text(
-                "Allow",
-                allow_r,
-                &TextStyle::default()
-                    .size(11.0)
-                    .semibold()
-                    .color(Color::rgb(0, 0, 0))
-                    .center()
-                    .vcenter()
-                    .nowrap(),
-            );
-            let enter_hit = input
-                .keys
-                .iter()
-                .any(|k| k.vk == crate::ui::widgets::VK_RETURN && !k.ctrl && !k.alt);
-            if ah.clicked || enter_hit {
-                if !svc.approval.respond(&req.id, "allow") {
-                    svc.pipe.respond(&req.id, "allow");
-                }
-                act.dismiss = true;
-            } else if esc_pressed {
-                if !svc.approval.respond(&req.id, "deny") {
-                    svc.pipe.respond(&req.id, "dismiss");
-                }
-                act.dismiss = true;
-            }
-
-            // Middle column: eyebrow "PERMINTAAN IZIN" + provider badge, bold title, 2-3 line detail
-            let mid_x = comp_r.right() + 10.0;
-            let mid_w = (btn_x - mid_x - 10.0).max(120.0);
             let is_internal = svc.approval.has_pending(&req.id)
                 || req.id.starts_with("dn-local-")
                 || req.id.starts_with("sb-local-");
             let (badge_lbl, badge_col) = approval_provider_badge(req, is_internal);
-            d2d.draw_text(
-                "APPROVAL REQUEST",
-                Rect::new(mid_x, top_y, 86.0, 14.0),
-                &TextStyle::default()
+
+            if !req.options.is_empty() {
+                // ---- INTERACTIVE MULTI-OPTION QUESTION CARD (Claude / Codex / OpenCode / AGY) ----
+                let comp_r = Rect::new(notch_rect.x + pad_x, top_y, 32.0, 32.0);
+                comp_state.mood = CompanionMood::Think;
+                let appr_comp_clicked = comp_renderer.draw(
+                    d2d,
+                    hits,
+                    "appr_comp",
+                    comp_r,
+                    30.0,
+                    &settings.avatar,
+                    settings.accent_hex(),
+                    custom_photo,
+                    comp_state,
+                    input,
+                );
+                CompanionRenderer::cycle_avatar_on_click(
+                    appr_comp_clicked,
+                    settings,
+                    custom_photo,
+                    &svc.store,
+                    &svc.ui,
+                );
+
+                // Close / dismiss button top-right
+                let close_r = Rect::new(notch_rect.right() - pad_x - 24.0, top_y + 2.0, 24.0, 24.0);
+                let ch = hits.register(
+                    "appr_q_dismiss",
+                    close_r,
+                    CursorKind::Pointer,
+                    Some("Dismiss (Esc)".to_string()),
+                    input,
+                );
+                d2d.fill_circle(
+                    close_r.center_x(),
+                    close_r.center_y(),
+                    11.0,
+                    Color::white(if ch.hovered { 0.16 } else { 0.08 }),
+                );
+                d2d.draw_text(
+                    "×",
+                    close_r,
+                    &TextStyle::default()
+                        .size(13.0)
+                        .color(Color::white(if ch.hovered { 0.96 } else { 0.68 }))
+                        .center()
+                        .vcenter(),
+                );
+                if ch.clicked || esc_pressed {
+                    if !svc.approval.respond(&req.id, "deny") {
+                        svc.pipe.respond(&req.id, "dismiss");
+                    }
+                    act.dismiss = true;
+                }
+
+                let hdr_x = comp_r.right() + 10.0;
+                let hdr_w = (close_r.x - hdr_x - 8.0).max(120.0);
+                let q_lbl_st = TextStyle::default()
+                    .size(8.8)
+                    .bold()
+                    .color(Color::white(0.50))
+                    .vcenter()
+                    .nowrap();
+                let (qlw, _) = d2d.measure_text("AGENT QUESTION", hdr_w, &q_lbl_st);
+                let qlw = qlw.ceil().min(hdr_w - 44.0).max(60.0);
+                d2d.draw_text(
+                    "AGENT QUESTION",
+                    Rect::new(hdr_x, top_y, qlw + 2.0, 14.0),
+                    &q_lbl_st,
+                );
+                let badge_x = hdr_x + qlw + 8.0;
+                let avail_bw = (hdr_x + hdr_w - badge_x).max(36.0);
+                let badge_st = TextStyle::default().size(8.5).bold();
+                let (btw, _) = d2d.measure_text(&badge_lbl, avail_bw, &badge_st);
+                let bw = (btw + 10.0).min(avail_bw).max(36.0);
+                let badge_r = Rect::new(badge_x, top_y, bw, 14.0);
+                d2d.fill_rounded_rect(badge_r, 4.0, badge_col.with_alpha(0.18));
+                d2d.stroke_rounded_rect(badge_r, 4.0, 1.0, badge_col.with_alpha(0.48));
+                d2d.draw_text(
+                    &badge_lbl,
+                    badge_r,
+                    &TextStyle::default()
+                        .size(8.5)
+                        .bold()
+                        .color(badge_col)
+                        .center()
+                        .vcenter()
+                        .ellipsis(),
+                );
+
+                let title_txt = if req.title.is_empty() {
+                    "Pilih salah satu opsi:"
+                } else {
+                    req.title.as_str()
+                };
+                let title_st = TextStyle::default()
+                    .size(12.5)
+                    .semibold()
+                    .color(Color::white(0.96))
+                    .line_height(16.5);
+                let (_, title_h) = d2d.measure_text(title_txt, hdr_w, &title_st);
+                let th_clamped = title_h.clamp(18.0, 38.0);
+                d2d.draw_text(
+                    title_txt,
+                    Rect::new(hdr_x, top_y + 16.0, hdr_w, th_clamped),
+                    &title_st.ellipsis(),
+                );
+
+                let mut opt_y = top_y + 16.0 + th_clamped + 10.0;
+                let opt_x = notch_rect.x + pad_x;
+                let opt_w = notch_rect.w - pad_x * 2.0;
+                let has_desc = req.options.iter().take(6).any(|o| !o.description.is_empty());
+                let row_h = if has_desc { 42.0 } else { 32.0 };
+
+                let mut chosen: Option<(String, String)> = None;
+                for (idx, opt) in req.options.iter().take(6).enumerate() {
+                    let row_r = Rect::new(opt_x, opt_y, opt_w, row_h);
+                    let oh = hits.register(
+                        &format!("appr_opt_{}", idx),
+                        row_r,
+                        CursorKind::Pointer,
+                        Some(format!("Tekan {} atau klik untuk memilih", idx + 1)),
+                        input,
+                    );
+                    d2d.fill_rounded_rect(
+                        row_r,
+                        10.0,
+                        if oh.hovered {
+                            badge_col.with_alpha(0.22)
+                        } else {
+                            Color::white(0.065)
+                        },
+                    );
+                    d2d.stroke_rounded_rect(
+                        row_r,
+                        10.0,
+                        1.0,
+                        if oh.hovered {
+                            badge_col.with_alpha(0.75)
+                        } else {
+                            Color::white(0.12)
+                        },
+                    );
+                    // Numbered pill [1]..[6]
+                    let num_r = Rect::new(row_r.x + 8.0, row_r.center_y() - 9.0, 18.0, 18.0);
+                    d2d.fill_rounded_rect(
+                        num_r,
+                        5.0,
+                        if oh.hovered {
+                            badge_col
+                        } else {
+                            Color::white(0.12)
+                        },
+                    );
+                    d2d.draw_text(
+                        &format!("{}", idx + 1),
+                        num_r,
+                        &TextStyle::default()
+                            .size(9.5)
+                            .bold()
+                            .color(if oh.hovered {
+                                Color::rgb(12, 12, 16)
+                            } else {
+                                Color::white(0.86)
+                            })
+                            .center()
+                            .vcenter(),
+                    );
+
+                    let tx = num_r.right() + 9.0;
+                    let tw = (row_r.right() - tx - 10.0).max(40.0);
+                    if has_desc && !opt.description.is_empty() {
+                        d2d.draw_text(
+                            &opt.label,
+                            Rect::new(tx, row_r.y + 5.0, tw, 17.0),
+                            &TextStyle::default()
+                                .size(11.5)
+                                .semibold()
+                                .color(Color::white(0.95))
+                                .vcenter()
+                                .ellipsis(),
+                        );
+                        d2d.draw_text(
+                            &opt.description,
+                            Rect::new(tx, row_r.y + 22.0, tw, 15.0),
+                            &TextStyle::default()
+                                .size(9.8)
+                                .color(Color::white(0.55))
+                                .vcenter()
+                                .ellipsis(),
+                        );
+                    } else {
+                        d2d.draw_text(
+                            &opt.label,
+                            Rect::new(tx, row_r.y, tw, row_r.h),
+                            &TextStyle::default()
+                                .size(11.5)
+                                .semibold()
+                                .color(Color::white(0.95))
+                                .vcenter()
+                                .ellipsis(),
+                        );
+                    }
+
+                    // Keyboard shortcut 1..6 (VK '1' = 0x31)
+                    let vk_num = 0x31u32 + idx as u32;
+                    let key_picked = input
+                        .keys
+                        .iter()
+                        .any(|k| k.vk == vk_num && !k.ctrl && !k.alt);
+                    if oh.clicked || key_picked {
+                        chosen = Some((opt.id.clone(), opt.label.clone()));
+                    }
+                    opt_y += row_h + 6.0;
+                }
+
+                if let Some((oid, olbl)) = chosen {
+                    if !svc.approval.respond(&req.id, "allow") {
+                        svc.pipe.respond_option(&req.id, &oid, &olbl);
+                    }
+                    act.dismiss = true;
+                }
+            } else {
+                // ---- CLASSIC BINARY ALLOW / DENY APPROVAL CARD ----
+                let comp_r = Rect::new(notch_rect.x + pad_x, top_y, 44.0, 44.0);
+                comp_state.mood = CompanionMood::Think;
+                let appr_comp_clicked = comp_renderer.draw(
+                    d2d,
+                    hits,
+                    "appr_comp",
+                    comp_r,
+                    44.0,
+                    &settings.avatar,
+                    settings.accent_hex(),
+                    custom_photo,
+                    comp_state,
+                    input,
+                );
+                CompanionRenderer::cycle_avatar_on_click(
+                    appr_comp_clicked,
+                    settings,
+                    custom_photo,
+                    &svc.store,
+                    &svc.ui,
+                );
+
+                let btn_w = 70.0;
+                let btn_h = 26.0;
+                let btn_x = notch_rect.right() - pad_x - btn_w;
+
+                let deny_r = Rect::new(btn_x, top_y + 2.0, btn_w, btn_h);
+                let dh = hits.register("appr_deny", deny_r, CursorKind::Pointer, None, input);
+                if dh.hovered {
+                    d2d.fill_rounded_rect(deny_r, 13.0, Color::white(0.08));
+                }
+                d2d.stroke_rounded_rect(
+                    deny_r,
+                    13.0,
+                    1.0,
+                    Color::white(if dh.hovered { 0.36 } else { 0.20 }),
+                );
+                d2d.draw_text(
+                    "Deny",
+                    deny_r,
+                    &TextStyle::default()
+                        .size(11.0)
+                        .semibold()
+                        .color(Color::white(0.88))
+                        .center()
+                        .vcenter()
+                        .nowrap(),
+                );
+                if dh.clicked {
+                    if !svc.approval.respond(&req.id, "deny") {
+                        svc.pipe.respond(&req.id, "deny");
+                    }
+                    act.dismiss = true;
+                }
+
+                let allow_r = Rect::new(btn_x, deny_r.bottom() + 6.0, btn_w, btn_h);
+                let ah = hits.register("appr_allow", allow_r, CursorKind::Pointer, None, input);
+                d2d.fill_rounded_rect(
+                    allow_r,
+                    13.0,
+                    Color::white(if ah.hovered { 0.88 } else { 1.0 }),
+                );
+                d2d.draw_text(
+                    "Allow",
+                    allow_r,
+                    &TextStyle::default()
+                        .size(11.0)
+                        .semibold()
+                        .color(Color::rgb(0, 0, 0))
+                        .center()
+                        .vcenter()
+                        .nowrap(),
+                );
+                let enter_hit = input
+                    .keys
+                    .iter()
+                    .any(|k| k.vk == crate::ui::widgets::VK_RETURN && !k.ctrl && !k.alt);
+                if ah.clicked || enter_hit {
+                    if !svc.approval.respond(&req.id, "allow") {
+                        svc.pipe.respond(&req.id, "allow");
+                    }
+                    act.dismiss = true;
+                } else if esc_pressed {
+                    if !svc.approval.respond(&req.id, "deny") {
+                        svc.pipe.respond(&req.id, "dismiss");
+                    }
+                    act.dismiss = true;
+                }
+
+                let mid_x = comp_r.right() + 10.0;
+                let mid_w = (btn_x - mid_x - 10.0).max(120.0);
+                let req_lbl_st = TextStyle::default()
                     .size(8.8)
                     .bold()
                     .color(Color::white(0.48))
                     .vcenter()
-                    .nowrap(),
-            );
-            let avail_bw = (mid_w - 88.0).max(36.0);
-            let badge_st = TextStyle::default().size(8.5).bold();
-            let (btw, _) = d2d.measure_text(&badge_lbl, avail_bw, &badge_st);
-            let bw = (btw + 10.0).min(avail_bw).max(36.0);
-            let badge_r = Rect::new(mid_x + 88.0, top_y, bw, 14.0);
-            d2d.fill_rounded_rect(badge_r, 4.0, badge_col.with_alpha(0.18));
-            d2d.stroke_rounded_rect(badge_r, 4.0, 1.0, badge_col.with_alpha(0.48));
-            d2d.draw_text(
-                &badge_lbl,
-                badge_r,
-                &TextStyle::default()
-                    .size(8.5)
-                    .bold()
-                    .color(badge_col)
-                    .center()
-                    .vcenter()
-                    .ellipsis(),
-            );
-            let title_txt = if req.title.is_empty() {
-                "Approval request"
-            } else {
-                req.title.as_str()
-            };
-            d2d.draw_text(
-                title_txt,
-                Rect::new(mid_x, top_y + 15.0, mid_w, 18.0),
-                &TextStyle::default()
-                    .size(13.0)
-                    .semibold()
-                    .color(Color::white(1.0))
-                    .vcenter()
-                    .ellipsis(),
-            );
-            if !req.detail.trim().is_empty() {
-                let det_y = top_y + 35.0;
-                let det_h = (notch_rect.bottom() - 12.0 - det_y).max(18.0);
-                let det_r = Rect::new(mid_x, det_y, mid_w, det_h);
+                    .nowrap();
+                let (rlw, _) = d2d.measure_text("APPROVAL REQUEST", mid_w, &req_lbl_st);
+                let rlw = rlw.ceil().min(mid_w - 44.0).max(60.0);
                 d2d.draw_text(
-                    &req.detail,
-                    det_r,
+                    "APPROVAL REQUEST",
+                    Rect::new(mid_x, top_y, rlw + 2.0, 14.0),
+                    &req_lbl_st,
+                );
+                let badge_x = mid_x + rlw + 8.0;
+                let avail_bw = (mid_x + mid_w - badge_x).max(36.0);
+                let badge_st = TextStyle::default().size(8.5).bold();
+                let (btw, _) = d2d.measure_text(&badge_lbl, avail_bw, &badge_st);
+                let bw = (btw + 10.0).min(avail_bw).max(36.0);
+                let badge_r = Rect::new(badge_x, top_y, bw, 14.0);
+                d2d.fill_rounded_rect(badge_r, 4.0, badge_col.with_alpha(0.18));
+                d2d.stroke_rounded_rect(badge_r, 4.0, 1.0, badge_col.with_alpha(0.48));
+                d2d.draw_text(
+                    &badge_lbl,
+                    badge_r,
                     &TextStyle::default()
-                        .size(11.0)
-                        .line_height(15.0)
-                        .color(Color::white(0.55))
+                        .size(8.5)
+                        .bold()
+                        .color(badge_col)
+                        .center()
+                        .vcenter()
                         .ellipsis(),
                 );
+                let title_txt = if req.title.is_empty() {
+                    "Approval request"
+                } else {
+                    req.title.as_str()
+                };
+                d2d.draw_text(
+                    title_txt,
+                    Rect::new(mid_x, top_y + 15.0, mid_w, 18.0),
+                    &TextStyle::default()
+                        .size(13.0)
+                        .semibold()
+                        .color(Color::white(1.0))
+                        .vcenter()
+                        .ellipsis(),
+                );
+                if !req.detail.trim().is_empty() {
+                    let det_y = top_y + 35.0;
+                    let det_h = (notch_rect.bottom() - 12.0 - det_y).max(18.0);
+                    let det_r = Rect::new(mid_x, det_y, mid_w, det_h);
+                    d2d.draw_text(
+                        &req.detail,
+                        det_r,
+                        &TextStyle::default()
+                            .size(11.0)
+                            .line_height(15.0)
+                            .color(Color::white(0.55))
+                            .ellipsis(),
+                    );
+                }
             }
         }
 
@@ -3059,6 +3930,124 @@ pub fn draw_popup(
             );
         }
 
+        PopupState::Welcome {
+            started_at_ms,
+            expires_at_ms,
+        } => {
+            use chrono::Timelike;
+            let total_ms = expires_at_ms.saturating_sub(*started_at_ms).max(1200) as f32;
+            let elapsed = input.now_ms.saturating_sub(*started_at_ms) as f32;
+            let p = (elapsed / total_ms).clamp(0.0, 1.0);
+            let fade_in = (elapsed / 320.0).clamp(0.0, 1.0);
+            let fade_out = ((total_ms - elapsed) / 420.0).clamp(0.0, 1.0);
+            let content_alpha = (fade_in * fade_out).clamp(0.0, 1.0);
+
+            // Animated ambient background wash inside the Notch / Island shell (outer clip is
+            // already applied by push_notch_clip, so never apply an inner rounded clip here!)
+            let mascot_col = Color::from_hex(settings.accent_hex());
+            d2d.fill_linear_rounded_rect(
+                notch_rect,
+                0.0,
+                (notch_rect.x, notch_rect.center_y()),
+                (notch_rect.right(), notch_rect.center_y()),
+                &[
+                    (0.0, mascot_col.with_alpha(0.14 * content_alpha)),
+                    (0.45, mascot_col.with_alpha(0.06 * content_alpha)),
+                    (1.0, mascot_col.with_alpha(0.01 * content_alpha)),
+                ],
+            );
+            let sweep_x = notch_rect.x + 36.0 + (notch_rect.w - 72.0) * p;
+            d2d.fill_radial_glow(
+                sweep_x,
+                notch_rect.center_y(),
+                notch_rect.w * 0.44,
+                notch_rect.h * 0.95,
+                mascot_col.with_alpha(0.24 * content_alpha),
+                mascot_col.with_alpha(0.0),
+            );
+            d2d.fill_radial_glow(
+                notch_rect.x + 48.0,
+                notch_rect.center_y(),
+                74.0,
+                52.0,
+                mascot_col.with_alpha(0.18 * content_alpha),
+                mascot_col.with_alpha(0.0),
+            );
+
+            // Click anywhere on the welcome banner or press Esc to dismiss early
+            let wh = hits.register(
+                "welcome_banner",
+                notch_rect,
+                CursorKind::Pointer,
+                None,
+                input,
+            );
+            if wh.clicked || esc_pressed {
+                act.dismiss = true;
+            }
+
+            let w_area = notch_rect.inset(16.0, 10.0);
+            let comp_r = Rect::new(w_area.x + 6.0, w_area.center_y() - 21.0, 42.0, 42.0);
+            comp_state.mood = CompanionMood::Wave;
+            let _ = comp_renderer.draw(
+                d2d,
+                hits,
+                "welcome_comp",
+                comp_r,
+                40.0,
+                &settings.avatar,
+                settings.accent_hex(),
+                custom_photo,
+                comp_state,
+                input,
+            );
+
+            let hour = chrono::Local::now().hour();
+            let greeting = if settings.is_id() {
+                match hour {
+                    4..=10 => "Selamat pagi!",
+                    11..=14 => "Selamat siang!",
+                    15..=17 => "Selamat sore!",
+                    _ => "Selamat malam!",
+                }
+            } else {
+                match hour {
+                    4..=11 => "Good morning!",
+                    12..=17 => "Good afternoon!",
+                    _ => "Good evening!",
+                }
+            };
+            let subtitle = crate::state::tr(
+                settings.is_id(),
+                "SelaBar is ready to help",
+                "SelaBar siap membantu hari ini",
+            );
+
+            // Leave clean breathing room on right of mascot so waving hand never collides with text
+            let tx = comp_r.right() + 20.0;
+            let tw = (w_area.right() - tx - 4.0).max(120.0);
+            let slide_y = (1.0 - fade_in) * 5.0;
+            d2d.draw_text(
+                greeting,
+                Rect::new(tx, w_area.center_y() - 17.0 + slide_y, tw, 19.0),
+                &TextStyle::default()
+                    .size(13.5)
+                    .semibold()
+                    .color(Color::white(0.96 * content_alpha))
+                    .vcenter()
+                    .ellipsis(),
+            );
+            d2d.draw_text(
+                subtitle,
+                Rect::new(tx, w_area.center_y() + 2.0 + slide_y, tw, 15.0),
+                &TextStyle::default()
+                    .size(10.8)
+                    .color(Color::white(0.58 * content_alpha))
+                    .vcenter()
+                    .ellipsis(),
+            );
+        }
+
         PopupState::Done { duration_sec, .. } => {
             // Foto 3/4: centered mascot + seamless solid white speech bubble tail + pill
             let bub_w = 144.0;
@@ -3192,6 +4181,88 @@ pub fn draw_popup(
     act
 }
 
+fn draw_translate_lang_pill(
+    d2d: &mut D2dEngine,
+    hits: &mut HitRegistry,
+    id_prefix: &str,
+    rect: Rect,
+    label: &str,
+    tooltip: &str,
+    input: &UiInput,
+) -> (isize, bool) {
+    d2d.fill_rounded_rect(rect, rect.h * 0.5, Color::rgb(20, 20, 24));
+    d2d.stroke_rounded_rect(rect, rect.h * 0.5, 1.0, Color::white(0.08));
+
+    let prev_r = Rect::new(rect.x + 2.0, rect.y, 26.0, rect.h);
+    let next_r = Rect::new(rect.right() - 28.0, rect.y, 26.0, rect.h);
+    let mid_r = Rect::new(
+        prev_r.right(),
+        rect.y,
+        (next_r.x - prev_r.right()).max(20.0),
+        rect.h,
+    );
+
+    let hp = hits.register(
+        format!("{}_prev", id_prefix),
+        prev_r,
+        CursorKind::Pointer,
+        Some(tooltip.to_string()),
+        input,
+    );
+    let hm = hits.register(
+        format!("{}_mid", id_prefix),
+        mid_r,
+        CursorKind::Pointer,
+        Some(tooltip.to_string()),
+        input,
+    );
+    let hn = hits.register(
+        format!("{}_next", id_prefix),
+        next_r,
+        CursorKind::Pointer,
+        Some(tooltip.to_string()),
+        input,
+    );
+
+    d2d.draw_icon(
+        IconId::ChevronLeft,
+        Rect::new(prev_r.center_x() - 6.0, prev_r.center_y() - 6.0, 12.0, 12.0),
+        Color::white(if hp.hovered { 0.92 } else { 0.45 }),
+        2.0,
+        1.0,
+    );
+    d2d.draw_text(
+        label,
+        mid_r,
+        &TextStyle::default()
+            .size(12.0)
+            .semibold()
+            .color(Color::white(if hm.hovered { 0.98 } else { 0.90 }))
+            .center()
+            .vcenter()
+            .nowrap()
+            .ellipsis(),
+    );
+    d2d.draw_icon(
+        IconId::ChevronRight,
+        Rect::new(next_r.center_x() - 6.0, next_r.center_y() - 6.0, 12.0, 12.0),
+        Color::white(if hn.hovered { 0.92 } else { 0.45 }),
+        2.0,
+        1.0,
+    );
+
+    let mut delta = 0isize;
+    if hp.clicked || hm.right_clicked {
+        delta = -1;
+    } else if hn.clicked || hm.clicked {
+        delta = 1;
+    } else if rect.contains(input.mouse_x, input.mouse_y) && input.wheel_y.abs() > 0.01 {
+        delta = if input.wheel_y > 0.0 { -1 } else { 1 };
+    }
+    let interacted = hp.clicked || hm.clicked || hm.right_clicked || hn.clicked;
+    (delta, interacted)
+}
+
 pub fn approval_provider_badge(req: &ApprovalRequest, is_internal: bool) -> (String, Color) {
     let src_low = req.source.trim().to_lowercase();
     let tool_low = req.tool.trim().to_lowercase();
@@ -3200,6 +4271,9 @@ pub fn approval_provider_badge(req: &ApprovalRequest, is_internal: bool) -> (Str
     } else {
         tool_low
     };
+    if haystack.contains("antigravity") || haystack.contains("agy") {
+        return ("ANTIGRAVITY".to_string(), Color::rgb(56, 189, 248));
+    }
     if haystack.contains("opencode") {
         return ("OPENCODE".to_string(), Color::rgb(96, 165, 250));
     }

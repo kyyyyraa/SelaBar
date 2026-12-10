@@ -125,6 +125,9 @@ impl StoreManager {
             ("dnRouterKeySealed", "dnRouterKey"),
             ("dnGeminiKeySealed", "dnGeminiKey"),
             ("dnOpenaiKeySealed", "dnOpenaiKey"),
+            ("gcalClientSecretSealed", "gcalClientSecret"),
+            ("gcalAccessTokenSealed", "gcalAccessToken"),
+            ("gcalRefreshTokenSealed", "gcalRefreshToken"),
         ] {
             let has_sealed = obj
                 .get(sealed_k)
@@ -257,6 +260,76 @@ impl StoreManager {
 
     pub fn write_openai_api_key(&self, ui: Option<&UiSender>, api_key: &str) -> bool {
         self.write_sealed_api_key(ui, "dnOpenaiKeySealed", "dnOpenaiKey", api_key)
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.file_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub fn soul_md_path(&self) -> PathBuf {
+        self.data_dir().join("SOUL.md")
+    }
+
+    pub fn read_soul_md(&self) -> String {
+        let p = self.soul_md_path();
+        std::fs::read_to_string(&p).unwrap_or_default()
+    }
+
+    pub fn write_soul_md(&self, content: &str) -> Result<PathBuf, String> {
+        let p = self.soul_md_path();
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&p, content).map_err(|e| format!("Gagal menyimpan SOUL.md: {e}"))?;
+        Ok(p)
+    }
+
+    /// Reads the stored OpenBot automation Bearer token (DPAPI-sealed).
+    pub fn read_openbot_token(&self, ui: Option<&UiSender>) -> String {
+        self.read_sealed_api_key(ui, "openbotTokenSealed", "openbotToken")
+    }
+
+    pub fn write_openbot_token(&self, ui: Option<&UiSender>, token: &str) -> bool {
+        self.write_sealed_api_key(ui, "openbotTokenSealed", "openbotToken", token)
+    }
+
+    /// Reads the stored incoming SelaBar Local Bridge secret (DPAPI-sealed).
+    pub fn read_bridge_secret(&self, ui: Option<&UiSender>) -> String {
+        self.read_sealed_api_key(ui, "bridgeSecretSealed", "bridgeSecret")
+    }
+
+    pub fn write_bridge_secret(&self, ui: Option<&UiSender>, secret: &str) -> bool {
+        self.write_sealed_api_key(ui, "bridgeSecretSealed", "bridgeSecret", secret)
+    }
+
+    /// Reads the stored Google Calendar OAuth client secret (DPAPI-sealed).
+    pub fn read_gcal_client_secret(&self, ui: Option<&UiSender>) -> String {
+        self.read_sealed_api_key(ui, "gcalClientSecretSealed", "gcalClientSecret")
+    }
+
+    pub fn write_gcal_client_secret(&self, ui: Option<&UiSender>, secret: &str) -> bool {
+        self.write_sealed_api_key(ui, "gcalClientSecretSealed", "gcalClientSecret", secret)
+    }
+
+    /// Reads the stored Google Calendar OAuth access token (DPAPI-sealed).
+    pub fn read_gcal_access_token(&self, ui: Option<&UiSender>) -> String {
+        self.read_sealed_api_key(ui, "gcalAccessTokenSealed", "gcalAccessToken")
+    }
+
+    pub fn write_gcal_access_token(&self, ui: Option<&UiSender>, token: &str) -> bool {
+        self.write_sealed_api_key(ui, "gcalAccessTokenSealed", "gcalAccessToken", token)
+    }
+
+    /// Reads the stored Google Calendar OAuth refresh token (DPAPI-sealed).
+    pub fn read_gcal_refresh_token(&self, ui: Option<&UiSender>) -> String {
+        self.read_sealed_api_key(ui, "gcalRefreshTokenSealed", "gcalRefreshToken")
+    }
+
+    pub fn write_gcal_refresh_token(&self, ui: Option<&UiSender>, token: &str) -> bool {
+        self.write_sealed_api_key(ui, "gcalRefreshTokenSealed", "gcalRefreshToken", token)
     }
 }
 

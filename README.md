@@ -2,7 +2,7 @@
   <img src="assets/logo.png" alt="SelaBar Logo" width="96" />
 </p>
 
-<h1 align="center">SelaBar v0.3.1</h1>
+<h1 align="center">SelaBar v0.3.2</h1>
 
 <p align="center">
   <strong>Dynamic Island, Dynamic Notch &amp; Desktop AI Companion for Windows (Pure Rust + Direct2D)</strong>
@@ -37,7 +37,7 @@
 https://github.com/user-attachments/assets/525fea7c-55de-41cc-aa0b-54871dbd77cb
 
 <p align="center">
-  <a href="https://github.com/kyyyyraa/SelaBar/releases/latest"><strong>⬇ Download SelaBar v0.3.1</strong></a> &nbsp;•&nbsp;
+  <a href="https://github.com/kyyyyraa/SelaBar/releases/latest"><strong>⬇ Download SelaBar v0.3.2</strong></a> &nbsp;•&nbsp;
   <a href="https://github.com/kyyyyraa/SelaBar/stargazers"><strong>⭐ Drop a Star on GitHub</strong></a>
 </p>
 
@@ -74,13 +74,13 @@ https://github.com/user-attachments/assets/525fea7c-55de-41cc-aa0b-54871dbd77cb
   - **Home (Glance)**: `24h / 12h` live clock, date, media/meeting overview, 3D Cloud mascot, and quick tasks.
   - **Clipboard & Files (Shelf)**: Drag-and-drop temporary file tray alongside quick text & image clipboard history.
   - **Music & Lyrics + Sound Output Switcher**: Windows SMTC media controls, real-time synced lyrics (**LRCLIB**) with adaptive Island width, **Ambient Album Art Glow**, and an instant **Sound Output & Volume** switcher (headphone icon).
-  - **Calendar**: Monthly calendar with Sunday highlights and offline **Indonesian National Holidays (2025–2027)** plus AI-created event sync.
+  - **Calendar & Google Calendar 2-Way Sync (OAuth 2.0)**: Frameless monthly calendar grid with multi-color event dots, Indonesian National Holidays (`2025–2027`), and click-to-open **Event Detail View** (attendee avatars, location, **Google Maps**, *Open in Google Calendar*, and 1-click **Join Meeting**). Connects directly via Desktop PKCE OAuth (including **Generate & Copy Login Link** for multi-browser setups) with 5-minute background sync and 2-way create/update/delete.
   - **Notifications (+ Right-Click DND)**: Windows notification hub with 1-click **OTP copy**, inline quick replies, and *Do Not Disturb* toggle.
   - **Chat AI (`Alt+C`) — Multi-Session & Context Recovery (`↻ Lanjut`)**: Create and switch independent chat sessions (`+ Baru`, `/new`), abort active runs cleanly (**Stop**), and resume interrupted or rate-limited agent tasks without losing context.
 
-### 2. New Mode Ask (`Ctrl+Alt+C`): Instant Calculator & Spotlight Launcher
-- **Clean Minimalist Layout**: Features the glossy **Cloud** mascot on the left without distracting dividers or translate icons, crisp multiline wrapping, and a live Aurora bottom rim.
-- **Instant Calculator (`=`)**: Type any math expression ending with `=` (e.g. `21 x 70 =`) to evaluate instantly (`1.470`) with a 1-click **↵ Salin / Copy** action — zero AI latency.
+### 2. New Mode Ask (`Ctrl+Alt+C`): Instant Calculator, Translate & Spotlight Launcher
+- **Clean Minimalist Layout**: Features the glossy **Cloud** mascot with crisp multiline wrapping, a live Aurora bottom rim, and a dedicated instant **Translate (`文A`)** toggle that appears cleanly before typing.
+- **Instant Calculator (`=`) & Non-AI Translate**: Evaluate math expressions ending with `=` (`21 x 70 =` → `1.470`) or translate text directly inside the notch with **↵ Salin / Copy** — zero AI token cost.
 - **Spotlight App Launcher**: Type an installed app name (e.g. `chrome`) and launch immediately like macOS Spotlight without invoking the AI pipeline.
 
 ### 3. Smart Meeting Join (Google Meet, Microsoft Teams & Zoom)
@@ -93,23 +93,26 @@ https://github.com/user-attachments/assets/525fea7c-55de-41cc-aa0b-54871dbd77cb
 - **Global Voice & AI Shortcuts**: `Ctrl+Alt+V` (**Live Voice AI**), `Ctrl+Alt+D` (**Direct Dictation to Cursor**), `Ctrl+Alt+C` (**Mode Ask**), and `Esc` (cleanly halts voice & AI overlays).
 - **Built-in Whisper Model Downloader & Edge Neural TTS**: Download offline speech recognition runtime & models (**CPU ~190 MB** or **NVIDIA CUDA ~882 MB**) directly into `%APPDATA%\SelaBar\`, paired with natural **Edge Neural TTS** voices and automatic offline Windows TTS fallback.
 
-### 5. Interactive 3D Companion, Pomodoro Focus & v0.3.1 Bug Fixes
-- Interactive 3D companion with **Pomodoro Focus Timer**, audio-reactive voice particles, and **Auto Sleep** mode.
-- **v0.3.1 Fixes**: Full English UI localization across the notch, OLE drag-out (`DoDragDrop`) from the File Shelf directly into browser upload forms/Explorer, native local **Claude Code / Codex CLI / Antigravity (`agy`)** usage monitor (5-hour & weekly quotas), stricter lyrics artist matching, read-only `read_file` in Assistant Auto mode, adaptive Focus & Tasks width, and notification `ToastDeduper` preventing old/read toasts from reappearing.
-- **Official Installer & Auto-Updater**: Install cleanly via `SelaBar-v0.3.1-Setup.exe` (registered in *Windows Settings → Apps*, Start Menu & Desktop shortcuts) with automatic GitHub Releases update checking.
+### 5. Interactive 3D Companion, Integrations & v0.3.2 Highlights
+- **OpenBot Desktop 2-Way Integration**: Connect directly to **OpenBot** with automatic bot & multi-bot channel detection (authentic Bloub avatars), route SelaBar Chat/Ask to your chosen OpenBot agent, and expose a local **DPAPI-secured MCP Bridge** so OpenBot agents can read and manage SelaBar schedule, todos, shelf files, and notifications.
+- **Google Calendar (Gmail OAuth 2.0 · 2-Way Sync)**: Connect from **Settings → Integrations** by clicking the **Gmail / Google Calendar** tile (or **OpenBot** tile) — clean logo-first UI that expands only when clicked, plus a **Generate & Copy Login Link** flow and built-in **AI Onboarding Helper** (just ask SelaBar AI to help connect Google Calendar or OpenBot!).
+- **Notch Agent Hooks & Interactive Option Cards**: Individually toggle approval & interactive option-picker hooks for **Claude Code, Codex CLI, OpenCode, Antigravity (`agy`), and ZCode** right inside the notch, plus a dedicated **Assistant** tab for `SOUL.md`, long-term **Memory**, and AI API keys.
+- **v0.3.2 Fixes & Polish**: Frameless Calendar + Event Detail View, Always-on-Top & 3-finger Show Desktop (`Win+D`) recovery, smarter Image Q&A tool discipline (built-in knowledge first, no unrequested browser/folder actions), OLE Shelf drag-out, and native AI CLI quota rings (**Claude / Codex / Antigravity**).
+- **Official Installer & Auto-Updater**: Install cleanly via `SelaBar-v0.3.2-Setup.exe` (registered in *Windows Settings → Apps*, Start Menu & Desktop shortcuts) with automatic GitHub Releases update checking.
 
 ### 6. Multi-Provider AI (Auto-Fallback), Approval Card & Security
 - Supports **Google Gemini (AI Studio API Key)**, **OpenAI-Compatible** endpoints, and **Local / Custom Routers** (e.g. Ollama) with automatic provider fallback on errors/rate limits and configurable **Auto / Manual** tool access control.
-- API keys are encrypted per-user with **Windows DPAPI**, alongside anti-SSRF filtering on `web_fetch`, strict read-only shell validation, and local-only named pipes (`reject_remote_clients`) for external **OpenCode / ZCode / SelaBar AI Approval Cards**.
+- API keys, OAuth tokens, and MCP secrets are encrypted per-user with **Windows DPAPI**, alongside anti-SSRF filtering on `web_fetch`, strict read-only shell validation, and local-only named pipes (`reject_remote_clients`) for external **Claude Code / Codex / OpenCode / Antigravity / ZCode Approval Cards**.
 
 ---
 
 ## Download & Quick Start
 
-1. **Recommended (Installer)**: Download **`SelaBar-v0.3.1-Setup.exe`** from [GitHub Releases](https://github.com/kyyyyraa/SelaBar/releases/latest) and run it — installs to `%LOCALAPPDATA%\Programs\SelaBar`, adds Start Menu & Desktop shortcuts, and registers cleanly under *Windows Settings → Apps*.
-2. **Portable Option**: Download **`SelaBar-v0.3.1-win64-portable.zip`** or **`SelaBar.exe`** directly.
-3. *(Optional)* To enable offline local voice input (Whisper), press `Ctrl+Alt+V`, click **Download**, and choose **CPU (~190 MB)** or **CUDA (~882 MB)**.
-4. Open **Settings → General** to configure your Google Gemini API key, OpenAI-compatible endpoint, or local router URL and tool access mode (**Auto / Manual**).
+1. **Recommended (Installer)**: Download **`SelaBar-v0.3.2-Setup.exe`** from [GitHub Releases](https://github.com/kyyyyraa/SelaBar/releases/latest) and run it — installs to `%LOCALAPPDATA%\Programs\SelaBar`, adds Start Menu & Desktop shortcuts, and registers cleanly under *Windows Settings → Apps*.
+2. **Portable Option**: Download **`SelaBar-v0.3.2-win64-portable.zip`** or **`SelaBar.exe`** directly.
+3. *(Optional)* Open **Settings → Integrations** and click the **OpenBot** or **Google Calendar** logo to connect 2-way integrations (or ask SelaBar AI *"bantu konek Google Calendar / OpenBot"*).
+4. *(Optional)* To enable offline local voice input (Whisper), press `Ctrl+Alt+V`, click **Download**, and choose **CPU (~190 MB)** or **CUDA (~882 MB)**.
+5. Open **Settings → Assistant** to configure your Google Gemini API key, OpenAI-compatible endpoint, or local router URL, `SOUL.md`, Memory, and tool access mode (**Auto / Manual**).
 
 ## Default Hotkeys
 
@@ -132,7 +135,7 @@ Prerequisites: Stable Rust toolchain + Windows 10/11 SDK (`rc.exe`).
 # Run unit tests
 cargo test -- --skip resolves_whisper_cuda_and_model_locally
 
-# Build release binary (embeds icon.ico & v0.3.1 metadata)
+# Build release binary (embeds icon.ico & v0.3.2 metadata)
 cargo build --release --bin SelaBar
 
 # Package release artifacts into dist\

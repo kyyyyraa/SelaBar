@@ -125,6 +125,7 @@ pub fn run() {
     let convo_ctrl = Arc::new(AskRunController::new());
     let ocr = WinRtOcr::new().ok().map(Arc::new);
     let voice = Arc::new(VoiceManager::new());
+    let bridge = Arc::new(crate::backend::bridge_server::BridgeServerController::new());
 
     let svc = BackendServices {
         store: store.clone(),
@@ -138,12 +139,14 @@ pub fn run() {
         voice: Arc::clone(&voice),
         rt: rt.handle().clone(),
         ui: ui.clone(),
+        bridge: Arc::clone(&bridge),
     };
 
     // Start background OS watchers and hotkey daemon
     let initial_hotkeys = HotkeyBindings::from_settings(&svc.store.get_settings());
     svc.voice.hotkeys.start_listener(svc.ui.clone(), initial_hotkeys);
     svc.pipe.start(&svc.rt, svc.ui.clone());
+    svc.bridge.sync(&svc);
     NotificationWatcher::new().start(svc.ui.clone());
     ScreenshotWatcher::new().start(svc.ui.clone());
     ClipboardWatcher::new().start(svc.ui.clone());
@@ -243,15 +246,37 @@ pub fn run() {
         });
     }
 
-    // Startup + 15-second native AI CLI usage poller (Claude Code, Codex CLI, Gemini / Antigravity CLI)
+    // Startup + 20-second native AI CLI usage poller (Claude Code, Codex CLI, Gemini / Antigravity CLI)
     {
         let u = svc.ui.clone();
+        let st = svc.store.clone();
         svc.rt.spawn(async move {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
             loop {
-                let items = crate::backend::ai_usage::collect_ai_usage().await;
+                let s = st.get_settings();
+                let items = crate::backend::ai_usage::collect_ai_usage_for_settings(
+                    s.show_ai_usage,
+                    &s.hidden_limits,
+                )
+                .await;
                 u.send(UiEvent::AiLimitsUpdated(items));
-                tokio::time::sleep(Duration::from_secs(15)).await;
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+        });
+    }
+
+    // Startup + 5-minute background Google Calendar 2-way sync poller
+    {
+        let u = svc.ui.clone();
+        let st = svc.store.clone();
+        svc.rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            loop {
+                let s = st.get_settings();
+                if s.gcal_enabled && !st.read_gcal_refresh_token(None).is_empty() {
+                    let _ = crate::backend::gcal::sync_events(&st, &u).await;
+                }
+                tokio::time::sleep(Duration::from_secs(300)).await;
             }
         });
     }

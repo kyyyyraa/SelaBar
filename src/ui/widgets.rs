@@ -274,8 +274,12 @@ pub struct TextInputState {
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub multiline: bool,
+    pub top_align: bool,
+    pub max_chars: Option<usize>,
     pub rich_paste: bool,
     pub focused: bool,
+    undo_stack: Vec<(String, usize)>,
+    redo_stack: Vec<(String, usize)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -344,8 +348,15 @@ impl TextInputStyle {
 impl TextInputState {
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
+        if let Some(limit) = self.max_chars {
+            if self.text.chars().count() > limit {
+                self.text = self.text.chars().take(limit).collect();
+            }
+        }
         self.cursor = self.text.len();
         self.sel_anchor = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
     }
 
     pub fn clear(&mut self) {
@@ -354,6 +365,82 @@ impl TextInputState {
         self.sel_anchor = None;
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    fn push_undo_snapshot(&mut self) {
+        let cur = self.cursor.min(self.text.len());
+        if self
+            .undo_stack
+            .last()
+            .is_some_and(|(t, _)| t == &self.text)
+        {
+            return;
+        }
+        self.undo_stack.push((self.text.clone(), cur));
+        if self.undo_stack.len() > 64 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some((prev_text, prev_cursor)) = self.undo_stack.pop() else {
+            return false;
+        };
+        let cur_cursor = self.cursor.min(self.text.len());
+        self.redo_stack.push((self.text.clone(), cur_cursor));
+        self.text = prev_text;
+        self.cursor = prev_cursor.min(self.text.len());
+        self.sel_anchor = None;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some((next_text, next_cursor)) = self.redo_stack.pop() else {
+            return false;
+        };
+        let cur_cursor = self.cursor.min(self.text.len());
+        self.undo_stack.push((self.text.clone(), cur_cursor));
+        self.text = next_text;
+        self.cursor = next_cursor.min(self.text.len());
+        self.sel_anchor = None;
+        true
+    }
+
+    pub fn insert_text_respecting_limit(&mut self, incoming: &str) -> bool {
+        let has_sel = self.selected_range().is_some();
+        let allowed = match self.max_chars {
+            Some(limit) => {
+                let after_del_count = if let Some((a, b)) = self.selected_range() {
+                    self.text.chars().count().saturating_sub(self.text[a..b].chars().count())
+                } else {
+                    self.text.chars().count()
+                };
+                limit.saturating_sub(after_del_count)
+            }
+            None => usize::MAX,
+        };
+        if allowed == 0 && !has_sel {
+            return false;
+        }
+        let clipped: String = if allowed == usize::MAX {
+            incoming.to_string()
+        } else {
+            incoming.chars().take(allowed).collect()
+        };
+        if clipped.is_empty() && !has_sel {
+            return false;
+        }
+        self.push_undo_snapshot();
+        self.delete_selection();
+        if !clipped.is_empty() {
+            let c = self.cursor.min(self.text.len());
+            self.text.insert_str(c, &clipped);
+            self.cursor = c + clipped.len();
+        }
+        true
     }
 
     pub fn measure_composer_height(
@@ -516,7 +603,7 @@ impl TextInputState {
             self.text.clone()
         };
 
-        let pre_top_pad = if is_multiline {
+        let pre_top_pad = if is_multiline && !self.top_align {
             let probe = if display_str.ends_with('\n') {
                 format!("{} ", display_str)
             } else {
@@ -565,11 +652,9 @@ impl TextInputState {
                 match k.vk {
                     VK_RETURN => {
                         if is_multiline && (k.shift || k.alt) {
-                            self.delete_selection();
-                            let c = self.cursor.min(self.text.len());
-                            self.text.insert(c, '\n');
-                            self.cursor = c + 1;
-                            act.changed = true;
+                            if self.insert_text_respecting_limit("\n") {
+                                act.changed = true;
+                            }
                         } else {
                             act.submitted = true;
                         }
@@ -580,19 +665,25 @@ impl TextInputState {
                         self.focused = false;
                     }
                     VK_BACK => {
-                        if !self.delete_selection() && self.cursor > 0 {
-                            let prev = self.prev_char_boundary(self.cursor);
-                            self.text.replace_range(prev..self.cursor, "");
-                            self.cursor = prev;
+                        if self.selected_range().is_some() || self.cursor > 0 {
+                            self.push_undo_snapshot();
+                            if !self.delete_selection() && self.cursor > 0 {
+                                let prev = self.prev_char_boundary(self.cursor);
+                                self.text.replace_range(prev..self.cursor, "");
+                                self.cursor = prev;
+                            }
+                            act.changed = true;
                         }
-                        act.changed = true;
                     }
                     VK_DELETE => {
-                        if !self.delete_selection() && self.cursor < self.text.len() {
-                            let next = self.next_char_boundary(self.cursor);
-                            self.text.replace_range(self.cursor..next, "");
+                        if self.selected_range().is_some() || self.cursor < self.text.len() {
+                            self.push_undo_snapshot();
+                            if !self.delete_selection() && self.cursor < self.text.len() {
+                                let next = self.next_char_boundary(self.cursor);
+                                self.text.replace_range(self.cursor..next, "");
+                            }
+                            act.changed = true;
                         }
-                        act.changed = true;
                     }
                     VK_LEFT => {
                         let next_c = if k.ctrl {
@@ -723,6 +814,7 @@ impl TextInputState {
                     0x58 if k.ctrl => {
                         // Ctrl+X
                         if let Some((a, b)) = self.selected_range() {
+                            self.push_undo_snapshot();
                             if !masked {
                                 let _ = clipboard::copy_text(&self.text[a..b]);
                             }
@@ -746,13 +838,27 @@ impl TextInputState {
                             } else {
                                 clip.replace(['\r', '\n'], " ")
                             };
-                            if !inserted.is_empty() {
-                                self.delete_selection();
-                                let c = self.cursor.min(self.text.len());
-                                self.text.insert_str(c, &inserted);
-                                self.cursor = c + inserted.len();
+                            if !inserted.is_empty() && self.insert_text_respecting_limit(&inserted) {
                                 act.changed = true;
                             }
+                        }
+                    }
+                    0x5A if k.ctrl && k.shift => {
+                        // Ctrl+Shift+Z -> Redo
+                        if self.redo() {
+                            act.changed = true;
+                        }
+                    }
+                    0x59 if k.ctrl => {
+                        // Ctrl+Y -> Redo
+                        if self.redo() {
+                            act.changed = true;
+                        }
+                    }
+                    0x5A if k.ctrl && !k.shift => {
+                        // Ctrl+Z -> Undo
+                        if self.undo() {
+                            act.changed = true;
                         }
                     }
                     _ => {}
@@ -761,13 +867,11 @@ impl TextInputState {
 
             for &ch in &input.chars {
                 if !ch.is_control() {
-                    self.delete_selection();
                     let mut buf = [0u8; 4];
                     let s = ch.encode_utf8(&mut buf);
-                    let c = self.cursor.min(self.text.len());
-                    self.text.insert_str(c, s);
-                    self.cursor = c + s.len();
-                    act.changed = true;
+                    if self.insert_text_respecting_limit(s) {
+                        act.changed = true;
+                    }
                 }
             }
         }
@@ -810,7 +914,7 @@ impl TextInputState {
             } else {
                 d2d.measure_text(&probe, inner.w, &wrap_style)
             };
-            let top_pad = if !updated_display.contains('\n') && content_h > 0.0 && content_h <= inner.h - 2.0 {
+            let top_pad = if !self.top_align && !updated_display.contains('\n') && content_h > 0.0 && content_h <= inner.h - 2.0 {
                 ((inner.h - content_h) * 0.5).max(0.0)
             } else {
                 0.0
@@ -834,9 +938,15 @@ impl TextInputState {
             d2d.push_clip_rect(inner);
             if updated_display.is_empty() {
                 let mut ph_style = wrap_style.clone().color(Color::white(0.32));
-                ph_style.valign = crate::ui::d2d::TextVAlign::Center;
-                ph_style.nowrap = true;
-                ph_style.ellipsis = true;
+                if self.top_align {
+                    ph_style.valign = crate::ui::d2d::TextVAlign::Top;
+                    ph_style.nowrap = false;
+                    ph_style.ellipsis = false;
+                } else {
+                    ph_style.valign = crate::ui::d2d::TextVAlign::Center;
+                    ph_style.nowrap = true;
+                    ph_style.ellipsis = true;
+                }
                 d2d.draw_text(placeholder, inner, &ph_style);
             } else {
                 if let Some((sa, sb)) = self.selected_range() {
@@ -904,7 +1014,11 @@ impl TextInputState {
                 let caret_x = (inner.x + cx_rel).min(inner.right() - 1.5);
                 let (caret_y, caret_h) = if updated_display.is_empty() {
                     let h = (base_style.size * 1.3).min(inner.h - 2.0).max(12.0);
-                    (inner.center_y() - h * 0.5, h)
+                    if self.top_align {
+                        (inner.y + 1.0, h)
+                    } else {
+                        (inner.center_y() - h * 0.5, h)
+                    }
                 } else {
                     let h = lh.min(inner.h).max(12.0);
                     (inner.y + top_pad + cy_rel - self.scroll_y + 1.0, (h - 2.0).max(10.0))
@@ -1510,5 +1624,32 @@ pub struct MultiInputMap {
 impl MultiInputMap {
     pub fn get_mut(&mut self, key: &str) -> &mut TextInputState {
         self.map.entry(key.to_string()).or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TextInputState;
+
+    #[test]
+    fn text_input_undo_redo_and_max_chars() {
+        let mut st = TextInputState::default();
+        st.max_chars = Some(5);
+        assert!(st.insert_text_respecting_limit("abc"));
+        assert!(st.insert_text_respecting_limit("defg"));
+        assert_eq!(st.text, "abcde");
+        assert!(!st.insert_text_respecting_limit("z"));
+
+        assert!(st.undo());
+        assert_eq!(st.text, "abc");
+        assert!(st.undo());
+        assert_eq!(st.text, "");
+        assert!(!st.undo());
+
+        assert!(st.redo());
+        assert_eq!(st.text, "abc");
+        assert!(st.redo());
+        assert_eq!(st.text, "abcde");
+        assert!(!st.redo());
     }
 }

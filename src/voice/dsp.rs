@@ -273,6 +273,156 @@ impl Biquad {
     }
 }
 
+fn fft_256_in_place(buf: &mut [(f64, f64); 256], inverse: bool) {
+    for i in 0..256usize {
+        let j = (i as u8).reverse_bits() as usize;
+        if i < j {
+            buf.swap(i, j);
+        }
+    }
+    let dir = if inverse { 1.0 } else { -1.0 };
+    let mut len = 2usize;
+    while len <= 256 {
+        let half = len / 2;
+        let ang = dir * 2.0 * PI / len as f64;
+        let (wlen_re, wlen_im) = (ang.cos(), ang.sin());
+        let mut start = 0usize;
+        while start < 256 {
+            let (mut w_re, mut w_im) = (1.0, 0.0);
+            for k in 0..half {
+                let (u_re, u_im) = buf[start + k];
+                let (t_re, t_im) = buf[start + k + half];
+                let v_re = t_re * w_re - t_im * w_im;
+                let v_im = t_re * w_im + t_im * w_re;
+                buf[start + k] = (u_re + v_re, u_im + v_im);
+                buf[start + k + half] = (u_re - v_re, u_im - v_im);
+                let nw_re = w_re * wlen_re - w_im * wlen_im;
+                let nw_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = nw_re;
+                w_im = nw_im;
+            }
+            start += len;
+        }
+        len *= 2;
+    }
+    if inverse {
+        let inv_n = 1.0 / 256.0;
+        for c in buf.iter_mut() {
+            c.0 *= inv_n;
+            c.1 *= inv_n;
+        }
+    }
+}
+
+/// Suppresses stationary low-frequency cooling-pad / fan noise on 16 kHz mono mic audio
+/// using a Butterworth high-pass filter followed by 256-pt STFT Wiener spectral gating.
+pub fn denoise_speech_16k(
+    samples: &[f32],
+    mode: crate::voice::vad::NoiseSuppressionMode,
+) -> Vec<f32> {
+    use crate::voice::vad::NoiseSuppressionMode;
+
+    if mode == NoiseSuppressionMode::Off || samples.len() < 256 {
+        return samples.to_vec();
+    }
+
+    let (hp_freq, alpha, gain_floor) = match mode {
+        NoiseSuppressionMode::Strong => (180.0, 2.4_f64, 0.08_f64),
+        NoiseSuppressionMode::Auto => (130.0, 1.6_f64, 0.14_f64),
+        NoiseSuppressionMode::Off => unreachable!(),
+    };
+
+    let mut work: Vec<f64> = samples.iter().map(|&s| s as f64).collect();
+    Biquad::highpass(16000.0, hp_freq, Q_BUTTER).process_in_place(&mut work);
+
+    const N: usize = 256;
+    const HOP: usize = 128;
+    const BINS: usize = N / 2 + 1;
+
+    let mut win = [0.0_f64; N];
+    for (i, w) in win.iter_mut().enumerate() {
+        let hann = 0.5 * (1.0 - (2.0 * PI * i as f64 / N as f64).cos());
+        *w = hann.sqrt();
+    }
+
+    let n_frames = (work.len() / HOP) + 1;
+    let mut specs: Vec<[(f64, f64); N]> = Vec::with_capacity(n_frames);
+    let mut powers: Vec<(usize, f64, [f64; BINS])> = Vec::with_capacity(n_frames);
+
+    for f_idx in 0..n_frames {
+        let start = f_idx * HOP;
+        let mut buf = [(0.0_f64, 0.0_f64); N];
+        for i in 0..N {
+            let s = work.get(start + i).copied().unwrap_or(0.0);
+            buf[i] = (s * win[i], 0.0);
+        }
+        fft_256_in_place(&mut buf, false);
+        let mut psd = [0.0_f64; BINS];
+        let mut total_e = 0.0_f64;
+        for (k, c) in buf.iter().take(BINS).enumerate() {
+            let p = c.0 * c.0 + c.1 * c.1;
+            psd[k] = p;
+            total_e += p;
+        }
+        powers.push((f_idx, total_e, psd));
+        specs.push(buf);
+    }
+
+    // Estimate stationary fan noise PSD from the quietest 25% of frames
+    let mut by_energy: Vec<(usize, f64)> = powers.iter().map(|(i, e, _)| (*i, *e)).collect();
+    by_energy.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let noise_count = (by_energy.len() / 4).max(1);
+    let mut noise_psd = [0.0_f64; BINS];
+    for &(idx, _) in by_energy.iter().take(noise_count) {
+        let (_, _, ref psd) = powers[idx];
+        for k in 0..BINS {
+            noise_psd[k] += psd[k];
+        }
+    }
+    let inv_nc = 1.0 / noise_count as f64;
+    for np in &mut noise_psd {
+        *np *= inv_nc;
+    }
+
+    let mut out = vec![0.0_f64; work.len() + N];
+    let mut norm_acc = vec![0.0_f64; work.len() + N];
+    let mut prev_gain = [1.0_f64; BINS];
+
+    for (f_idx, mut spec) in specs.into_iter().enumerate() {
+        let (_, _, ref psd) = powers[f_idx];
+        for k in 0..BINS {
+            let p = psd[k].max(1e-12);
+            let raw_g = ((p - alpha * noise_psd[k]) / p).clamp(gain_floor, 1.0);
+            let g = 0.65 * prev_gain[k] + 0.35 * raw_g;
+            prev_gain[k] = g;
+            spec[k].0 *= g;
+            spec[k].1 *= g;
+            if k > 0 && k < N / 2 {
+                spec[N - k] = (spec[k].0, -spec[k].1);
+            }
+        }
+        spec[0].1 = 0.0;
+        spec[N / 2].1 = 0.0;
+
+        fft_256_in_place(&mut spec, true);
+        let start = f_idx * HOP;
+        for i in 0..N {
+            let w = win[i];
+            out[start + i] += spec[i].0 * w;
+            norm_acc[start + i] += w * w;
+        }
+    }
+
+    work.iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let d = norm_acc[i];
+            let v = if d > 1e-4 { out[i] / d } else { out[i] };
+            (v as f32).clamp(-1.0, 1.0)
+        })
+        .collect()
+}
+
 /// Applies silence trimming, mood-matched smooth EQ, gentle soft-clipping, and subtle Haas stereo
 /// width to a mono `f64` stream, encoding the result into a 16-bit stereo RIFF PCM WAV buffer.
 pub fn polish_mono_to_stereo_wav(samples: &[f64], sample_rate: u32, mood: VoiceMood) -> Vec<u8> {
@@ -527,5 +677,51 @@ mod tests {
             assert!(!decoded.is_empty());
             assert!(decoded.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
         }
+    }
+
+    #[test]
+    fn denoise_speech_16k_attenuates_fan_hum_while_preserving_voice() {
+        use crate::voice::vad::NoiseSuppressionMode;
+
+        let sr = 16000.0_f32;
+        let total = 24000usize; // 1.5s
+        let mut audio = Vec::with_capacity(total);
+        for i in 0..total {
+            let t = i as f32 / sr;
+            let fan = 0.09 * (2.0 * std::f32::consts::PI * 90.0 * t).sin()
+                + 0.06 * (2.0 * std::f32::consts::PI * 160.0 * t).sin();
+            let voice = if (9600..19200).contains(&i) {
+                0.22 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                    + 0.12 * (2.0 * std::f32::consts::PI * 880.0 * t).sin()
+            } else {
+                0.0
+            };
+            audio.push(fan + voice);
+        }
+
+        let rms = |slice: &[f32]| -> f32 {
+            (slice.iter().map(|s| s * s).sum::<f32>() / slice.len().max(1) as f32).sqrt()
+        };
+
+        let raw_fan_rms = rms(&audio[800..8800]);
+        let cleaned = super::denoise_speech_16k(&audio, NoiseSuppressionMode::Auto);
+        assert_eq!(cleaned.len(), audio.len());
+
+        let clean_fan_rms = rms(&cleaned[800..8800]);
+        let clean_voice_rms = rms(&cleaned[10400..18400]);
+        let fan_att_db = 20.0 * (raw_fan_rms / clean_fan_rms.max(1e-6)).log10();
+
+        assert!(
+            fan_att_db > 10.0,
+            "expected >10 dB fan hum attenuation, got {:.2} dB (raw={:.4}, clean={:.4})",
+            fan_att_db,
+            raw_fan_rms,
+            clean_fan_rms
+        );
+        assert!(
+            clean_voice_rms > 0.10,
+            "expected voice RMS preserved >0.10, got {:.4}",
+            clean_voice_rms
+        );
     }
 }

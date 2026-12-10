@@ -6,7 +6,7 @@ const PRIMARY_URL: &str = "https://open.er-api.com/v6/latest/USD";
 const FALLBACK_URL: &str = "https://api.frankfurter.app/latest?from=USD&to=IDR";
 const PRIMARY_NAME: &str = "open.er-api.com";
 const FALLBACK_NAME: &str = "frankfurter.app";
-const UA: &str = "SelaBar/0.3.1 (rates)";
+const UA: &str = "SelaBar/0.3.2 (rates)";
 const CACHE_TTL_MS: u64 = 10 * 60 * 1000;
 const MIN_RATE: f64 = 1_000.0;
 const MAX_RATE: f64 = 100_000.0;

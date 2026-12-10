@@ -67,6 +67,7 @@ pub struct ParticleBuffers {
     co_buf: Vec<u8>,
     ha_buf: Vec<u8>,
     focus_buf: Vec<u8>,
+    concentric_buf: Vec<u8>,
 }
 
 impl ParticleBuffers {
@@ -75,7 +76,171 @@ impl ParticleBuffers {
             co_buf: vec![0u8; 64 * 64 * 4],
             ha_buf: vec![0u8; 64 * 64 * 4],
             focus_buf: vec![0u8; 96 * 96 * 4],
+            concentric_buf: vec![0u8; 128 * 128 * 4],
         }
+    }
+
+    /// High-resolution 128x128 segmented radial-tick concentric dual-ring AI quota gauge.
+    /// `outer`: weekly/30d/primary window `(fill 0..1, rgb, highlighted, dimmed)`.
+    /// `inner`: optional 5h burst window `(fill 0..1, rgb, highlighted, dimmed)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_concentric_quota_ring(
+        &mut self,
+        d2d: &mut D2dEngine,
+        slot_id: &str,
+        rect: Rect,
+        outer_fill: f32,
+        outer_rgb: [u8; 3],
+        outer_hl: bool,
+        outer_dim: bool,
+        inner: Option<(f32, [u8; 3], bool, bool)>,
+        frame_tick: u64,
+    ) {
+        const DIM: usize = 128;
+        const HALF: f32 = 64.0;
+        self.concentric_buf.fill(0);
+
+        let draw_segmented_ring = |buf: &mut [u8],
+                                   radius: f32,
+                                   half_thick: f32,
+                                   segs: usize,
+                                   fill: f32,
+                                   rgb: [u8; 3],
+                                   hl: bool,
+                                   dim: bool| {
+            let fill = fill.clamp(0.0, 1.0);
+            let active_segs = if fill <= 0.005 {
+                0.0
+            } else {
+                (fill * segs as f32).clamp(1.0, segs as f32)
+            };
+            let boost = if hl { 1.24f32 } else { 1.0 };
+            let r_base = (rgb[0] as f32 * boost + if hl { 26.0 } else { 0.0 }).min(255.0);
+            let g_base = (rgb[1] as f32 * boost + if hl { 26.0 } else { 0.0 }).min(255.0);
+            let b_base = (rgb[2] as f32 * boost + if hl { 26.0 } else { 0.0 }).min(255.0);
+            let active_alpha = if hl {
+                1.0
+            } else if dim {
+                0.34
+            } else {
+                0.94
+            };
+            let track_alpha = if hl {
+                0.24
+            } else if dim {
+                0.09
+            } else {
+                0.15
+            };
+            let glow_alpha = if hl { 0.24 } else { 0.0 };
+            let seg_step = (2.0 * PI) / segs as f32;
+            let duty = 0.62f32;
+            let half_duty = duty * 0.5;
+            let ang_aa = 0.035f32;
+
+            for yy in 0..DIM {
+                let dy = yy as f32 + 0.5 - HALF;
+                for xx in 0..DIM {
+                    let dx = xx as f32 + 0.5 - HALF;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let radial_err = (dist - radius).abs();
+                    if radial_err > half_thick + if hl { 4.2 } else { 1.2 } {
+                        continue;
+                    }
+
+                    // Clockwise angle from 12-o'clock in [0, 2*PI)
+                    let mut ang = dy.atan2(dx) + PI * 0.5;
+                    if ang < 0.0 {
+                        ang += 2.0 * PI;
+                    }
+
+                    let seg_pos = ang / seg_step;
+                    let seg_idx = seg_pos.floor() as usize;
+                    let seg_phase = (seg_pos - seg_idx as f32 - 0.5).abs(); // 0 center .. 0.5 boundary
+                    let seg_cov = ((half_duty + ang_aa - seg_phase) / (ang_aa * 1.4)).clamp(0.0, 1.0);
+                    let rad_cov = (half_thick + 0.6 - radial_err).clamp(0.0, 1.0);
+                    let tick_cov = rad_cov * seg_cov;
+
+                    let is_active_seg = (seg_idx as f32) < active_segs;
+
+                    // Subtle radial 3D ridge shading on each tick (toroidal feel)
+                    let norm_r = (radial_err / half_thick.max(1.0)).clamp(0.0, 1.0);
+                    let shade = 1.08 - 0.24 * norm_r * norm_r;
+
+                    let mut src_a = 0.0f32;
+                    let mut use_r = rgb[0];
+                    let mut use_g = rgb[1];
+                    let mut use_b = rgb[2];
+
+                    if tick_cov > 0.002 {
+                        if is_active_seg {
+                            src_a = tick_cov * active_alpha;
+                            use_r = (r_base * shade).clamp(0.0, 255.0) as u8;
+                            use_g = (g_base * shade).clamp(0.0, 255.0) as u8;
+                            use_b = (b_base * shade).clamp(0.0, 255.0) as u8;
+                        } else {
+                            src_a = tick_cov * track_alpha;
+                            use_r = rgb[0];
+                            use_g = rgb[1];
+                            use_b = rgb[2];
+                        }
+                    } else if glow_alpha > 0.0 && is_active_seg && seg_cov > 0.1 {
+                        let halo = (1.0 - (radial_err - half_thick).max(0.0) / 3.8).clamp(0.0, 1.0);
+                        src_a = halo * halo * glow_alpha * seg_cov;
+                        use_r = r_base.min(255.0) as u8;
+                        use_g = g_base.min(255.0) as u8;
+                        use_b = b_base.min(255.0) as u8;
+                    }
+
+                    if src_a <= 0.003 {
+                        continue;
+                    }
+                    let idx = (yy * DIM + xx) * 4;
+                    let dst_b = buf[idx] as f32 / 255.0;
+                    let dst_g = buf[idx + 1] as f32 / 255.0;
+                    let dst_r = buf[idx + 2] as f32 / 255.0;
+                    let dst_a = buf[idx + 3] as f32 / 255.0;
+                    let sb = (use_b as f32 / 255.0) * src_a;
+                    let sg = (use_g as f32 / 255.0) * src_a;
+                    let sr = (use_r as f32 / 255.0) * src_a;
+                    let inv = 1.0 - src_a;
+                    buf[idx] = ((sb + dst_b * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    buf[idx + 1] = ((sg + dst_g * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    buf[idx + 2] = ((sr + dst_r * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    buf[idx + 3] = ((src_a + dst_a * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+        };
+
+        // Outer ring (Weekly / 30d / single window)
+        let outer_thick = if inner.is_some() { 5.4 } else { 6.6 };
+        draw_segmented_ring(
+            &mut self.concentric_buf,
+            52.0,
+            outer_thick,
+            44,
+            outer_fill,
+            outer_rgb,
+            outer_hl,
+            outer_dim,
+        );
+
+        // Inner ring (5h burst window, only when the plan actually has a 5h window)
+        if let Some((in_fill, in_rgb, in_hl, in_dim)) = inner {
+            draw_segmented_ring(
+                &mut self.concentric_buf,
+                37.5,
+                4.6,
+                32,
+                in_fill,
+                in_rgb,
+                in_hl,
+                in_dim,
+            );
+        }
+
+        d2d.update_dynamic_bgra(slot_id, DIM as u32, DIM as u32, frame_tick, &self.concentric_buf);
+        d2d.draw_dynamic_slot(slot_id, rect, 1.0);
     }
 
     /// `cO`: 64x64 3D toroidal dot-ring (11 bands x 44 segs = 484 dots), `project_3d(0, 0.3, 32, 32, 1)`.

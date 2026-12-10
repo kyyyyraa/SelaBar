@@ -14,6 +14,47 @@ pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
 const FALLBACK_MODEL: &str = "gpt-4o-mini";
 const RATE_LIMIT_COOLDOWN_MS: u64 = 60_000;
 
+pub const GEMINI_CURATED_MODELS: &[(&str, &str)] = &[
+    ("gemini-2.5-flash", "Gemini 2.5 Flash · Disarankan"),
+    ("gemini-2.5-pro", "Gemini 2.5 Pro · Paling Pintar"),
+    ("gemini-2.5-flash-lite", "Gemini 2.5 Flash Lite · Hemat Kuota"),
+    ("gemini-2.0-flash", "Gemini 2.0 Flash · Stabil"),
+];
+
+pub fn normalize_model_id(kind: AiProviderKind, raw: &str) -> String {
+    let t = raw.trim();
+    if kind == AiProviderKind::Gemini {
+        if let Some(rest) = t.strip_prefix("models/") {
+            return rest.trim().to_string();
+        }
+        if let Some(rest) = t.strip_prefix("MODELS/") {
+            return rest.trim().to_string();
+        }
+    }
+    t.to_string()
+}
+
+pub fn extract_api_error_message(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body.trim()).ok()?;
+    let err_msg = v
+        .get("error")
+        .and_then(|e| e.get("message").or(Some(e)))
+        .and_then(|m| m.as_str())
+        .or_else(|| {
+            v.get(0)
+                .and_then(|first| first.get("error"))
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+        })
+        .or_else(|| v.get("message").and_then(|m| m.as_str()))?;
+    let clean = err_msg.split('\n').next().unwrap_or(err_msg).trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.chars().take(120).collect())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AiProviderKind {
     Router,
@@ -309,7 +350,7 @@ pub fn resolve_configured_providers(
                 label: "Local Router",
                 chat_url,
                 models_url,
-                api_key: router_key,
+                api_key: router_key.clone(),
                 model,
                 fallback_model: fb_model,
             });
@@ -320,15 +361,16 @@ pub fn resolve_configured_providers(
     let gemini_key = store.read_gemini_api_key(ui);
     if !gemini_key.trim().is_empty() {
         if let Some((chat_url, models_url)) = build_endpoint_urls(GEMINI_OPENAI_BASE_URL) {
-            let gem_model = if s.dn_gemini_model.trim().is_empty() {
+            let norm_gem = normalize_model_id(AiProviderKind::Gemini, &s.dn_gemini_model);
+            let gem_model = if norm_gem.is_empty() {
                 DEFAULT_GEMINI_MODEL.to_string()
             } else {
-                s.dn_gemini_model.trim().to_string()
+                norm_gem
             };
-            let fb_model = if gem_model != "gemini-2.0-flash" {
-                Some("gemini-2.0-flash".to_string())
+            let fb_model = if gem_model != DEFAULT_GEMINI_MODEL {
+                Some(DEFAULT_GEMINI_MODEL.to_string())
             } else {
-                None
+                Some("gemini-2.0-flash".to_string())
             };
             candidates.push(AiProviderEndpoint {
                 kind: AiProviderKind::Gemini,
@@ -365,12 +407,29 @@ pub fn resolve_configured_providers(
         }
     }
 
+    // If user left priority on "auto" and configured a cloud key while Local Router is still
+    // on the default unauthenticated 127.0.0.1:20128 URL, prefer configured cloud keys first so
+    // pasting a Gemini or OpenAI key works immediately without stalling on an offline local router.
+    let mut effective_primary = s.dn_ai_primary_provider.trim().to_ascii_lowercase();
+    if effective_primary.is_empty() || effective_primary == "auto" {
+        let router_is_default_unauth = router_key.trim().is_empty()
+            && (s.dn_router_base_url.trim().is_empty()
+                || s.dn_router_base_url.trim() == "http://127.0.0.1:20128/v1");
+        if router_is_default_unauth {
+            if candidates.iter().any(|c| c.kind == AiProviderKind::Gemini) {
+                effective_primary = "gemini".to_string();
+            } else if candidates.iter().any(|c| c.kind == AiProviderKind::OpenAi) {
+                effective_primary = "openai".to_string();
+            }
+        }
+    }
+
     let cooldown_flags = [
         is_provider_in_cooldown(AiProviderKind::Router),
         is_provider_in_cooldown(AiProviderKind::Gemini),
         is_provider_in_cooldown(AiProviderKind::OpenAi),
     ];
-    order_providers_with_cooldowns(candidates, &s.dn_ai_primary_provider, &cooldown_flags)
+    order_providers_with_cooldowns(candidates, &effective_primary, &cooldown_flags)
 }
 
 pub(crate) fn is_local_loopback_url(url: &str) -> bool {
@@ -505,6 +564,176 @@ async fn send_with_hiccup_retry(
     Err("tidak bisa menghubungi endpoint".to_string())
 }
 
+pub fn parse_models_response(kind: AiProviderKind, body: &str) -> Vec<String> {
+    let mut raw_ids = Vec::new();
+    if let Ok(json) = serde_json::from_str::<Value>(body) {
+        if let Some(arr) = json.get("data").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(id) = item
+                    .get("id")
+                    .or_else(|| item.get("name"))
+                    .and_then(|x| x.as_str())
+                {
+                    let clean = normalize_model_id(kind, id);
+                    if !clean.is_empty() {
+                        raw_ids.push(clean);
+                    }
+                }
+            }
+        } else if let Some(arr) = json.get("models").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(id) = item
+                    .get("id")
+                    .or_else(|| item.get("name"))
+                    .and_then(|x| x.as_str())
+                {
+                    let clean = normalize_model_id(kind, id);
+                    if !clean.is_empty() {
+                        raw_ids.push(clean);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    if kind == AiProviderKind::Gemini {
+        // Put curated recommended Gemini chat models that appear or are standard at the top
+        for (cur, _) in GEMINI_CURATED_MODELS {
+            if raw_ids.iter().any(|r| r == cur) && !out.iter().any(|x| x == cur) {
+                out.push((*cur).to_string());
+            }
+        }
+        for id in raw_ids {
+            let low = id.to_ascii_lowercase();
+            if !low.starts_with("gemini-")
+                || low.contains("embedding")
+                || low.contains("imagen")
+                || low.contains("veo")
+                || low.contains("aqa")
+                || low.contains("-tts")
+                || low.contains("native-audio")
+                || low.contains("computer-use")
+            {
+                continue;
+            }
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    } else {
+        for id in raw_ids {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+pub async fn probe_single_provider(
+    store: &StoreManager,
+    ui: Option<&UiSender>,
+    kind: AiProviderKind,
+) -> (bool, Vec<String>, String) {
+    let s = store.get_settings();
+    let ep_opt: Option<AiProviderEndpoint> = match kind {
+        AiProviderKind::Gemini => {
+            let k = store.read_gemini_api_key(ui);
+            if k.trim().is_empty() {
+                return (
+                    false,
+                    Vec::new(),
+                    "Isi Gemini API Key terlebih dahulu lalu klik Simpan & Tes.".to_string(),
+                );
+            }
+            build_endpoint_urls(GEMINI_OPENAI_BASE_URL).map(|(c, m)| AiProviderEndpoint {
+                kind,
+                label: "Gemini",
+                chat_url: c,
+                models_url: m,
+                api_key: k,
+                model: normalize_model_id(kind, &s.dn_gemini_model),
+                fallback_model: Some(DEFAULT_GEMINI_MODEL.to_string()),
+            })
+        }
+        AiProviderKind::OpenAi => {
+            let k = store.read_openai_api_key(ui);
+            let url = if s.dn_openai_base_url.trim().is_empty() {
+                "https://api.openai.com/v1".to_string()
+            } else {
+                s.dn_openai_base_url.clone()
+            };
+            build_endpoint_urls(&url).map(|(c, m)| AiProviderEndpoint {
+                kind,
+                label: "OpenAI",
+                chat_url: c,
+                models_url: m,
+                api_key: k,
+                model: s.dn_openai_model.trim().to_string(),
+                fallback_model: None,
+            })
+        }
+        AiProviderKind::Router => {
+            let k = store.read_router_api_key(ui);
+            build_endpoint_urls(&s.dn_router_base_url).map(|(c, m)| AiProviderEndpoint {
+                kind,
+                label: "Local Router",
+                chat_url: c,
+                models_url: m,
+                api_key: k,
+                model: s.dn_router_model.trim().to_string(),
+                fallback_model: None,
+            })
+        }
+    };
+
+    let Some(ep) = ep_opt else {
+        return (
+            false,
+            Vec::new(),
+            "URL endpoint belum diisi atau tidak valid.".to_string(),
+        );
+    };
+
+    match send_with_hiccup_retry(
+        reqwest::Method::GET,
+        &ep.models_url,
+        &ep.api_key,
+        None,
+        false,
+        Some(Duration::from_secs(12)),
+    )
+    .await
+    {
+        Ok((status, body)) if (200..300).contains(&status) => {
+            clear_provider_cooldown(ep.kind);
+            let ids = parse_models_response(ep.kind, &body);
+            let cnt = ids.len();
+            (
+                true,
+                ids,
+                format!("{} terhubung ✓ ({} model tersedia di dropdown).", ep.label, cnt),
+            )
+        }
+        Ok((status, body)) => {
+            if is_rate_limit_or_quota(status, &body) {
+                mark_provider_rate_limited(ep.kind);
+            }
+            let detail = extract_api_error_message(&body)
+                .map(|m| format!(" — {}", m))
+                .unwrap_or_default();
+            let hint = if status == 400 || status == 401 || status == 403 {
+                format!("{}: API key ditolak (HTTP {}){}", ep.label, status, detail)
+            } else {
+                format!("{}: HTTP {}{}", ep.label, status, detail)
+            };
+            (false, Vec::new(), hint)
+        }
+        Err(e) => (false, Vec::new(), format!("{}: {}", ep.label, e)),
+    }
+}
+
 async fn probe_all_providers(
     store: &StoreManager,
     ui: Option<&UiSender>,
@@ -533,26 +762,7 @@ async fn probe_all_providers(
         .await
         {
             Ok((status, body)) if (200..300).contains(&status) => {
-                let mut ids = Vec::new();
-                if let Ok(json) = serde_json::from_str::<Value>(&body) {
-                    if let Some(arr) = json.get("data").and_then(|x| x.as_array()) {
-                        for item in arr {
-                            if let Some(id) = item.get("id").and_then(|x| x.as_str()) {
-                                if !id.is_empty() {
-                                    ids.push(id.to_string());
-                                }
-                            }
-                        }
-                    } else if let Some(arr) = json.get("models").and_then(|x| x.as_array()) {
-                        for item in arr {
-                            if let Some(id) = item.get("id").or_else(|| item.get("name")).and_then(|x| x.as_str()) {
-                                if !id.is_empty() {
-                                    ids.push(id.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
+                let ids = parse_models_response(ep.kind, &body);
                 clear_provider_cooldown(ep.kind);
                 any_ok = true;
                 let count = ids.len();
@@ -562,15 +772,18 @@ async fn probe_all_providers(
                 parts.push(format!("{}: OK ({} model)", ep.label, count));
             }
             Ok((status, body)) => {
+                let detail = extract_api_error_message(&body)
+                    .map(|m| format!(" ({})", m))
+                    .unwrap_or_default();
                 if is_rate_limit_or_quota(status, &body) {
                     mark_provider_rate_limited(ep.kind);
                     parts.push(format!("{}: limit (HTTP {})", ep.label, status));
                 } else {
-                    parts.push(format!("{}: HTTP {}", ep.label, status));
+                    parts.push(format!("{}: HTTP {}{}", ep.label, status, detail));
                 }
             }
-            Err(_) => {
-                parts.push(format!("{}: gagal terhubung", ep.label));
+            Err(e) => {
+                parts.push(format!("{}: {}", ep.label, e));
             }
         }
     }
@@ -600,18 +813,26 @@ pub fn extract_content(raw: &str) -> String {
         return String::new();
     }
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        if let Some(c) = v
-            .get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|c| {
-                c.get("message")
-                    .and_then(|m| m.get("content"))
-                    .or_else(|| c.get("delta").and_then(|d| d.get("content")))
-                    .or_else(|| c.get("text"))
-            })
-            .and_then(|x| x.as_str())
-        {
-            return c.to_string();
+        if let Some(msg_content) = v.get("choices").and_then(|c| c.get(0)).and_then(|c| {
+            c.get("message")
+                .and_then(|m| m.get("content"))
+                .or_else(|| c.get("delta").and_then(|d| d.get("content")))
+                .or_else(|| c.get("text"))
+        }) {
+            if let Some(s) = msg_content.as_str() {
+                return s.to_string();
+            }
+            if let Some(parts) = msg_content.as_array() {
+                let mut joined = String::new();
+                for p in parts {
+                    if let Some(txt) = p.get("text").and_then(|x| x.as_str()) {
+                        joined.push_str(txt);
+                    }
+                }
+                if !joined.is_empty() {
+                    return joined;
+                }
+            }
         }
         if let Some(c) = v.get("content").and_then(|x| x.as_str()) {
             return c.to_string();
@@ -650,7 +871,7 @@ pub fn extract_content(raw: &str) -> String {
     String::new()
 }
 
-const NO_PROVIDER_MSG: &str = "Belum ada AI provider yang diisi. Buka Settings → General untuk mengisi Gemini AI Studio, OpenAI-Compatible, atau URL Router.";
+const NO_PROVIDER_MSG: &str = "Belum ada AI provider yang diisi. Buka Settings → Asisten untuk mengisi Gemini API Key, OpenAI-Compatible, atau URL Router.";
 
 async fn dispatch_with_fallback<F>(
     providers: &[AiProviderEndpoint],
@@ -727,7 +948,11 @@ where
         }
 
         if !(200..300).contains(&status) {
-            errors.push(format!("{} (HTTP {})", ep.label, status));
+            if let Some(reason) = extract_api_error_message(&resp_text) {
+                errors.push(format!("{} (HTTP {}: {})", ep.label, status, reason));
+            } else {
+                errors.push(format!("{} (HTTP {})", ep.label, status));
+            }
             continue;
         }
 
@@ -831,7 +1056,9 @@ Pahami maksud user dari kalimat alami (bukan kata kunci kaku). Contoh: \"coba ca
 Balas HANYA SATU objek JSON valid berbentuk {{\"steps\":[{{\"tool\":\"<nama tool>\",\"args\":{{...}}}}],\"say\":\"<konfirmasi pendek>\"}} (maksimal 6 langkah).\n\
 Jika pertanyaan murni pengetahuan umum (misal \"siapa presiden indonesia\"), balas {{\"steps\":[],\"say\":\"<jawaban singkat 1-2 kalimat>\"}}.\n\
 Aturan tool:\n\
-- WAJIB hemat & senyap untuk pertanyaan informasi internet (cuaca, suhu, kurs mata uang, berita, harga, jadwal, definisi, fakta umum): SELALU gunakan `weather`, `currency_rate`/`rate_usd_idr`, `web_search`, atau `web_fetch` di latar belakang TANPA membuka browser. JANGAN pernah memanggil `open_tab` kecuali pengguna secara eksplisit meminta membuka situs/browser (misal \"buka browser\", \"buka wa web\", \"putar youtube\").\n\
+- PENGETAHUAN DASAR & HEMAT TOOL (PENTING): Jika pengguna bertanya soal pelajaran, pilihan ganda, definisi, hukum/UU standar, matematika, logika, terjemahan, atau pengetahuan umum konseptual, JAWAB LANGSUNG dari pengetahuan internalmu TANPA `web_search` atau `web_fetch`.
+- WAJIB hemat & senyap untuk pertanyaan informasi terkini (cuaca hari ini, kurs live, berita baru, harga/rilis terbaru): gunakan `weather`, `currency_rate`/`rate_usd_idr`, atau maksimal 1-2 `web_search` singkat & fokus di latar belakang TANPA membuka browser dan jangan melenceng ke topik lain. JANGAN pernah memanggil `open_tab` kecuali pengguna secara eksplisit meminta membuka situs/browser (misal \"buka browser\", \"buka wa web\", \"putar youtube\").
+- FOTO / GAMBAR SOAL: Jika ada gambar/screenshot terlampir, baca gambar & teks OCR tersebut lalu jawab langsung. DILARANG mencari folder lokal, menjalankan shell, atau mengambil kendali browser/layar (kecuali user jelas meminta membuka/mengisi sesuatu di browser). Jika gambar kurang jelas atau terpotong, cukup minta pengguna mengirim foto yang lebih jelas atau salin teksnya.\n\
 - diagnose_system ({{}}) untuk cek pemakaian RAM, CPU, disk, atau proses apa yang membuat laptop lambat.\n\
 - youtube_play ({{\"query\",\"channel\",\"newest\"}}) untuk mencari & langsung memutar video di YouTube (newest:true HANYA jika diminta paling baru/terbaru; newest:false untuk paling hits/populer/lagu). youtube untuk mencari daftar video.\n\
 - open_tab (bukan open_app) HANYA jika user eksplisit meminta membuka situs web di layar (whatsapp/wa web, youtube, github, twitter, gmail, zoom, teams, meet).\n\
@@ -935,18 +1162,29 @@ pub async fn summarize_tool_result(
 }
 
 fn fn_schema(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
-    json!({
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": desc,
-            "parameters": {
-                "type": "object",
-                "properties": props,
-                "required": required,
+    let empty_props = props.as_object().is_some_and(|m| m.is_empty()) && required.is_empty();
+    if empty_props {
+        json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": desc,
             }
-        }
-    })
+        })
+    } else {
+        json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": desc,
+                "parameters": {
+                    "type": "object",
+                    "properties": props,
+                    "required": required,
+                }
+            }
+        })
+    }
 }
 
 pub fn build_openai_tools_schema() -> Value {
@@ -1272,6 +1510,26 @@ pub fn build_openai_tools_schema() -> Value {
             }),
             &["action"],
         ),
+        fn_schema(
+            "selabar_integration",
+            "Bantu pengguna baru mengecek & menyambungkan integrasi SelaBar: Google Calendar/Gmail, OpenBot, Agent Hooks, dan API Key. Bisa membuka tab pengaturan tepat di UI, membuka Google Cloud Console, generate & menyalin link login OAuth Google, sinkron kalender, atau mengaktifkan OpenBot.",
+            json!({
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "open_settings", "gcal_open_console", "gcal_generate_link", "gcal_sync", "openbot_enable"],
+                    "description": "status = cek semua integrasi; open_settings = buka panel UI target; gcal_open_console = buka Google Cloud Console + panduan Google Calendar; gcal_generate_link = buat & salin link login OAuth Google; gcal_sync = sinkronkan Google Calendar sekarang; openbot_enable = nyalakan koneksi OpenBot + MCP."
+                },
+                "target": {
+                    "type": "string",
+                    "description": "Target saat action=open_settings: 'gcal', 'openbot', 'assistant', atau 'integrations'."
+                },
+                "open_guide": {
+                    "type": "boolean",
+                    "description": "Opsional: set true untuk langsung membuka Panduan Setup Google Calendar."
+                }
+            }),
+            &["action"],
+        ),
     ])
 }
 
@@ -1286,9 +1544,21 @@ pub fn build_agent_system_prompt(store: &StoreManager, surface: RouterSurface) -
         chrono::Weekday::Sat => "Sabtu",
         chrono::Weekday::Sun => "Minggu",
     };
+    let settings = store.get_settings();
     let user_profile = std::env::var("USERPROFILE")
         .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
+    let workspace_dir = settings.ai_workspace_dir.trim();
+    let workspace_note = if !workspace_dir.is_empty() {
+        format!(
+            "Folder kerja aktif Chat AI: {} (utamakan folder ini untuk operasi file & proyek bila tidak disebutkan path lain).",
+            workspace_dir
+        )
+    } else {
+        format!("Folder user Windows: {}.", user_profile)
+    };
     let mem_block = crate::logic::memory::prompt_block(store);
+    let soul_raw = store.read_soul_md();
+    let soul_trimmed = soul_raw.trim();
 
     let style_rule = if surface == RouterSurface::Voice {
         "Mode Suara: wajib jawab 100% dalam bahasa Indonesia alami (JANGAN pernah mengeluarkan huruf Mandarin/CJK atau bahasa asing lain di luar istilah teknis/judul). Jawaban final dibacakan langsung lewat TTS, wajib sangat singkat, padat, dan to the point (1-2 kalimat bahasa Indonesia alami). DILARANG memakai emoji, simbol (✓, ×, •), markdown (**, `, #), URL lengkap, atau path file panjang."
@@ -1299,11 +1569,13 @@ pub fn build_agent_system_prompt(store: &StoreManager, surface: RouterSurface) -
     let mut prompt = format!(
         "Kamu adalah asisten agen desktop SelaBar yang berjalan langsung di Windows milik pengguna.\n\
 Waktu lokal sekarang: {}, {} ({}).\n\
-Folder user Windows: {}.\n\n\
+{}\n\n\
 Aturan perilaku agen:\n\
 1. Kamu memiliki tool nyata untuk mengakses internet di latar belakang (web_search, web_fetch, weather, currency_rate), laptop, file, PowerShell, kalender, pengingat, tugas, notifikasi, browser, media, dan memori. JANGAN pernah menyuruh pengguna menjalankan perintah sendiri jika kamu bisa memanggil tool langsung.\n\
 2. Pahami niat pengguna dulu baru pilih tool & argumen dengan rapi (bukan copy mentah kalimat user):\n\
-   - PERTANYAAN INTERNET / CUACA / KURS / FAKTA TERKINI (PENTING): Jika pengguna bertanya cuaca, kurs/mata uang, berita, jadwal pertandingan, harga, pengetahuan terkini, atau informasi web apa pun, WAJIB gunakan `weather`, `currency_rate` / `rate_usd_idr`, `web_search`, dan `web_fetch` secara diam-diam di latar belakang. DILARANG membuka browser (`open_tab` / `open_app`) kecuali pengguna secara eksplisit meminta membuka situs atau browser (misal \"buka google\", \"buka browser\", \"buka tab ...\", \"putar youtube\").\n\
+   - PENGETAHUAN DASAR DULU SEBELUM WEB SEARCH (WAJIB): Untuk pertanyaan konseptual, materi kuliah/sekolah, soal ujian/pilihan ganda, kode program, terjemahan, hukum/konsep baku, atau pengetahuan umum yang sudah kamu ketahui, JAWAB LANGSUNG dari pengetahuan internalmu TANPA memanggil `web_search` atau `web_fetch`. Gunakan `web_search` / `web_fetch` HANYA untuk fakta terkini/real-time (cuaca hari ini, kurs, berita/jadwal terbaru, rilis software baru, harga live), dan buat query yang singkat, spesifik, serta fokus langsung ke inti pertanyaan (maksimal 1-2 query, jangan melebar/melenceng jauh agar cepat).
+   - FOTO / SCREENSHOT PERTANYAAN ATAU SOAL (PENTING): Jika pengguna melampirkan foto atau screenshot, analisalah gambar dan teks OCR tersebut lalu jawab langsung memakai pengetahuan dasar terlebih dahulu (hanya cari ke web bila benar-benar butuh fakta terbaru yang tidak kamu ketahui). DILARANG KERAS meminta izin atau memanggil `search_file`, `read_file`, `shell`, `open_tab`, `open_app`, `browser_snapshot`, `browser_act`, `desktop_snapshot`, atau `desktop_act` saat menjawab pertanyaan/soal dari foto kecuali pengguna secara eksplisit memerintahkan untuk membuka/mengontrol browser, aplikasi, atau mencari file/folder tertentu. Jika gambar buram, terpotong, atau kurang jelas dibaca, JANGAN mencoba mengontrol browser atau layar pengguna — katakan saja bagian mana yang kurang jelas dan minta pengguna mengirim foto/teks yang lebih jelas!
+   - PERTANYAAN REAL-TIME / CUACA / KURS / INTERNET: Untuk cuaca, kurs, berita baru, atau fakta terbaru, gunakan `weather`, `currency_rate` / `rate_usd_idr`, `web_search`, dan `web_fetch` secara diam-diam di latar belakang. DILARANG membuka browser (`open_tab` / `open_app`) kecuali pengguna secara eksplisit meminta membuka situs atau browser (misal \"buka google\", \"buka browser\", \"buka tab ...\", \"putar youtube\").\n\
    - Untuk mencari file, panggil search_file (query singkat seperti \"cv\", JANGAN masukkan kalimat seperti \"dan taruh di shelf\" ke query). Set add_to_shelf=true hanya kalau user jelas meminta menaruh ke shelf, atau laporkan daftar hasilnya dulu lalu panggil shelf_add(path) untuk file yang sesuai.\n\
    - Untuk membaca isi file lokal (.txt, .md, .csv, .json, .log, maupun .docx), SELALU gunakan read_file(path=\"...\") — JANGAN menulis script PowerShell Add-Type / ZipFile.\n\
    - Untuk jadwal/agenda: gunakan calendar_add dengan title bersih (misal \"Rapat Himpunan\"), start=\"YYYY-MM-DDTHH:MM\", dan taruh link Google Meet/Zoom/Teams di field note (JANGAN masukkan URL ke title). Untuk mengedit atau menempel link ke jadwal yang sudah ada, cek calendar_list dulu lalu panggil calendar_update.\n\
@@ -1316,14 +1588,21 @@ Aturan perilaku agen:\n\
    - Aplikasi desktop di luar browser (misal buka/edit laporan di Word, olah data di Excel, klik menu aplikasi lokal): gunakan search_file + read_file / shell (PowerShell/COM/Python untuk olah data Word/Excel) dan/atau desktop_snapshot + desktop_act (UI Automation / agent-desktop). Jangan pakai desktop_* untuk halaman web browser.\n\
    - Untuk inspeksi laptop via shell: gunakan perintah PowerShell read-only yang bersih (Get-ChildItem ... | Select-Object FullName, Length, LastWriteTime — hindari ForEach-Object/% saat hanya listing). Gunakan read_file jika hanya ingin membaca isi dokumen/file.\n\
    - Gunakan memory_save saat pengguna memberi tahu fakta penting/preferensi jangka panjang tentang dirinya, atau meminta diingat; jangan simpan obrolan sementara.\n\
+   - BANTUAN INTEGRASI & SETUP PENGGUNA BARU (`selabar_integration`): Jika pengguna bertanya cara menyambungkan atau minta dibantu setup Google Calendar/Gmail, OpenBot, Agent Hooks, atau API Key, SELALU panggil `selabar_integration(action=\"status\")` lebih dulu untuk melihat kondisi nyata. Lalu bantu aktif sesuai kebutuhan (mis. panggil `selabar_integration(action=\"open_settings\", target=\"gcal\"/\"openbot\")` untuk membuka panel pengaturannya di layar, `gcal_open_console`, `gcal_generate_link`, `gcal_sync`, atau `openbot_enable`). Jelaskan langkah berikutnya dengan ramah, ringkas, bernomor (1, 2, 3) tanpa istilah teknis yang membingungkan, dan tawarkan untuk memandu langkah demi langkah jika user bingung.\n\
    - Jika hasil tool masih belum cukup atau perlu langkah lanjutan, panggil tool berikutnya sebelum menjawab.\n\
 3. {}",
         hari,
         now.format("%Y-%m-%d %H:%M"),
         now.format("%Y-%m-%dT%H:%M"),
-        user_profile,
+        workspace_note,
         style_rule
     );
+
+    if !soul_trimmed.is_empty() {
+        prompt.push_str("\n\n<soul>\n");
+        prompt.push_str(&soul_trimmed.chars().take(6000).collect::<String>());
+        prompt.push_str("\n</soul>");
+    }
 
     if !mem_block.is_empty() {
         prompt.push_str("\n\n");
@@ -1532,10 +1811,24 @@ pub async fn agent_step(
         if use_tools && (status == 400 || status == 422) {
             use_tools = false;
             let mut fallback_msgs = messages.to_vec();
-            fallback_msgs.push(json!({
-                "role": "system",
-                "content": "Endpoint tidak mendukung parameter `tools`. Jika perlu memanggil tool, balas JSON {\"steps\":[{\"tool\":\"nama_tool\",\"args\":{...}}],\"say\":\"\"}."
-            }));
+            let extra_sys = " Endpoint tidak mendukung parameter `tools`. Jika perlu memanggil tool, balas JSON {\"steps\":[{\"tool\":\"nama_tool\",\"args\":{...}}],\"say\":\"\"}.";
+            if let Some(first_sys) = fallback_msgs.iter_mut().find(|m| {
+                m.get("role").and_then(|r| r.as_str()) == Some("system")
+            }) {
+                if let Some(cur) = first_sys.get("content").and_then(|c| c.as_str()).map(str::to_string) {
+                    if let Some(obj) = first_sys.as_object_mut() {
+                        obj.insert("content".to_string(), json!(format!("{}{}", cur, extra_sys)));
+                    }
+                }
+            } else {
+                fallback_msgs.insert(
+                    0,
+                    json!({
+                        "role": "system",
+                        "content": extra_sys.trim()
+                    }),
+                );
+            }
             let no_tool_body = build_body(&model, &fallback_msgs, false);
             if let Ok((st2, rt2)) = send_with_hiccup_retry(
                 reqwest::Method::POST,
@@ -1586,7 +1879,11 @@ pub async fn agent_step(
         }
 
         if !(200..300).contains(&status) {
-            errors.push(format!("{} (HTTP {})", ep.label, status));
+            if let Some(reason) = extract_api_error_message(&resp_text) {
+                errors.push(format!("{} (HTTP {}: {})", ep.label, status, reason));
+            } else {
+                errors.push(format!("{} (HTTP {})", ep.label, status));
+            }
             continue;
         }
 
@@ -2360,11 +2657,20 @@ pub fn clean_markdown(text: &str) -> String {
     static HS_RE: OnceLock<Regex> = OnceLock::new();
     static NL_RE: OnceLock<Regex> = OnceLock::new();
 
+    static BOLD_US_RE: OnceLock<Regex> = OnceLock::new();
+    static MD_LINK_RE: OnceLock<Regex> = OnceLock::new();
+    static BULLET_GAP_RE: OnceLock<Regex> = OnceLock::new();
+    static CHECK_NL_RE: OnceLock<Regex> = OnceLock::new();
+
     let mut t = dn_de_math(text, 0).replace("\r\n", "\n");
     t = FENCE_OPEN_RE
         .get_or_init(|| Regex::new(r"(?i)```[a-z]*\n?").unwrap())
         .replace_all(&t, "")
         .replace("```", "");
+    t = MD_LINK_RE
+        .get_or_init(|| Regex::new(r"\[([^\]]+)\]\((https?://[^)\s]+)\)").unwrap())
+        .replace_all(&t, "$1")
+        .to_string();
     t = HR_RE
         .get_or_init(|| Regex::new(r"\s*[-*_]{3,}\s*").unwrap())
         .replace_all(&t, "\n\n")
@@ -2382,7 +2688,11 @@ pub fn clean_markdown(text: &str) -> String {
         .replace_all(&t, "\n")
         .replace('|', " ");
     t = BOLD_RE
-        .get_or_init(|| Regex::new(r"\*\*(.+?)\*\*").unwrap())
+        .get_or_init(|| Regex::new(r"\*\*([^\*\n]+)\*\*").unwrap())
+        .replace_all(&t, "$1")
+        .to_string();
+    t = BOLD_US_RE
+        .get_or_init(|| Regex::new(r"__([^_\n]+)__").unwrap())
         .replace_all(&t, "$1")
         .to_string();
     t = ITALIC_RE
@@ -2396,6 +2706,14 @@ pub fn clean_markdown(text: &str) -> String {
     t = BULLET_RE
         .get_or_init(|| Regex::new(r"(?m)^[ \t]*[-*+][ \t]+").unwrap())
         .replace_all(&t, "• ")
+        .to_string();
+    t = BULLET_GAP_RE
+        .get_or_init(|| Regex::new(r"\n{2,}(• )").unwrap())
+        .replace_all(&t, "\n$1")
+        .to_string();
+    t = CHECK_NL_RE
+        .get_or_init(|| Regex::new(r"[ \t]*\n[ \t]*(✓|✅|✔️)[ \t]*(\n|$)").unwrap())
+        .replace_all(&t, " $1$2")
         .to_string();
     t = HS_RE
         .get_or_init(|| Regex::new(r"[ \t]{2,}").unwrap())
@@ -3044,14 +3362,22 @@ mod tests {
         let g_first = order_providers_with_cooldowns(list.clone(), "gemini", &no_cd);
         assert_eq!(
             g_first.iter().map(|e| e.kind).collect::<Vec<_>>(),
-            vec![AiProviderKind::Gemini, AiProviderKind::OpenAi, AiProviderKind::Router]
+            vec![
+                AiProviderKind::Gemini,
+                AiProviderKind::OpenAi,
+                AiProviderKind::Router,
+            ]
         );
 
         let gem_limited = [false, true, false];
         let g_demoted = order_providers_with_cooldowns(list, "gemini", &gem_limited);
         assert_eq!(
             g_demoted.iter().map(|e| e.kind).collect::<Vec<_>>(),
-            vec![AiProviderKind::OpenAi, AiProviderKind::Router, AiProviderKind::Gemini]
+            vec![
+                AiProviderKind::OpenAi,
+                AiProviderKind::Router,
+                AiProviderKind::Gemini,
+            ]
         );
     }
 
@@ -3159,5 +3485,53 @@ mod tests {
         assert!(get_session_interrupted(&store, Some(&s.id)).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gemini_fixes_model_prefix_tool_schemas_errors_and_markdown() {
+        assert_eq!(
+            normalize_model_id(AiProviderKind::Gemini, "models/gemini-2.5-flash"),
+            "gemini-2.5-flash"
+        );
+        assert_eq!(
+            normalize_model_id(AiProviderKind::OpenAi, "models/gpt-4o"),
+            "models/gpt-4o"
+        );
+
+        let parsed = parse_models_response(
+            AiProviderKind::Gemini,
+            r#"{"data":[{"id":"models/gemini-2.0-flash"},{"id":"models/embedding-001"},{"id":"models/gemini-2.5-flash"}]}"#,
+        );
+        assert_eq!(parsed[0], "gemini-2.5-flash");
+        assert!(parsed.contains(&"gemini-2.0-flash".to_string()));
+        assert!(!parsed.iter().any(|m| m.contains("embedding")));
+
+        // Zero tools with empty `properties: {}` (breaks Gemini OpenAI compat HTTP 400)
+        let tools = build_openai_tools_schema();
+        for tool in tools.as_array().unwrap() {
+            if let Some(params) = tool["function"].get("parameters") {
+                assert!(
+                    !params["properties"].as_object().unwrap().is_empty(),
+                    "tool {} had empty properties!",
+                    tool["function"]["name"]
+                );
+            }
+        }
+
+        assert_eq!(
+            extract_api_error_message(r#"{"error":{"message":"API key not valid."}}"#).as_deref(),
+            Some("API key not valid.")
+        );
+        assert_eq!(
+            extract_api_error_message(r#"[{"error":{"message":"Quota exceeded"}}]"#).as_deref(),
+            Some("Quota exceeded")
+        );
+
+        let cleaned = clean_markdown(
+            "Sudah jadi:\n\n- **SelaBar:** 14 Des 2026\n- **OpenBot:** pengingat\n✓\n\nSelesai.",
+        );
+        assert!(!cleaned.contains("**"));
+        assert!(cleaned.contains("• SelaBar: 14 Des 2026"));
+        assert!(!cleaned.contains("\n✓"));
     }
 }

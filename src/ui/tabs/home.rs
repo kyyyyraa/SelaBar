@@ -174,8 +174,9 @@ fn build_glance_cards(
             .iter()
             .filter(|l| l.installed && !settings.hidden_limits.iter().any(|h| h == &l.id))
             .count()
-            .clamp(1, 4);
-        others.push(HomeCardKind::AiUsage(24.0 + visible_cnt as f32 * 72.0));
+            .clamp(1, 3);
+        let w = (24.0 + visible_cnt as f32 * 80.0).max(116.0);
+        others.push(HomeCardKind::AiUsage(w));
     }
 
     let mut cards: Vec<HomeCardKind> = Vec::new();
@@ -416,8 +417,8 @@ fn draw_companion_card(
     rect: Rect,
     settings: &Settings,
     custom_photo: &str,
-    accent: Color,
-    accent_rgb: [u8; 3],
+    _album_accent: Color,
+    _album_accent_rgb: [u8; 3],
     focus_running: bool,
     focus_remaining_sec: u32,
     focus_total_sec: u32,
@@ -433,6 +434,11 @@ fn draw_companion_card(
     input: &UiInput,
     act: &mut HomeAction,
 ) {
+    // Always follow the Companion mascot's own palette (never dark album-art tint)
+    // so FOCUS pill, Start button, focus ring, and mode switcher dots stay crisp and legible.
+    let accent = Color::from_hex(settings.accent_hex());
+    let (mr, mg, mb) = crate::state::hex_to_rgb(settings.accent_hex());
+    let accent_rgb = [mr, mg, mb];
     let card_hit = hits.register("card_comp", rect, CursorKind::Arrow, None, input);
     draw_frost_card(d2d, rect, card_hit.hovered, None);
 
@@ -528,9 +534,9 @@ fn draw_companion_card(
             if is_cur {
                 accent
             } else if mh.hovered {
-                Color::white(0.65)
+                Color::white(0.75)
             } else {
-                Color::white(0.22)
+                Color::white(0.32)
             },
         );
         if mh.clicked {
@@ -691,7 +697,7 @@ fn draw_companion_card(
                 &TextStyle::default()
                     .size(t_sz)
                     .bold()
-                    .color(Color::rgb(251, 191, 36))
+                    .color(accent)
                     .vcenter()
                     .nowrap(),
             );
@@ -908,7 +914,7 @@ fn draw_companion_card(
                 Some("Open Calendar".to_string()),
                 input,
             );
-            d2d.fill_circle(up_r.x + 3.0, up_r.center_y(), 2.5, Color::rgb(251, 191, 36));
+            d2d.fill_circle(up_r.x + 3.0, up_r.center_y(), 2.5, accent);
             let ev_time = crate::state::format_hhmm_str(&ev.time, is_24h);
             d2d.draw_text(
                 &format!("{} {} · {}", format_event_compact_day(ev, settings.is_id()), ev_time, ev.title),
@@ -1294,18 +1300,21 @@ fn draw_ai_usage_card(
     let visible: Vec<&AiLimitItem> = ai_limits
         .iter()
         .filter(|l| l.installed && !settings.hidden_limits.iter().any(|h| h == &l.id))
-        .take(4)
+        .take(3)
         .collect();
 
     let tooltip = if visible.is_empty() {
-        "No local AI CLI detected (Claude / Codex / AGY)\nClick to open Settings".to_string()
+        "No local AI CLI detected (AGY / Codex / Claude)\nClick to open Settings".to_string()
     } else {
         let summary = visible
             .iter()
             .map(|item| format!("{}: {}", item.label, item.detail))
             .collect::<Vec<_>>()
             .join("\n");
-        format!("{}\nClick: refresh • Right-click: settings", summary)
+        format!(
+            "{}\nHover ring luar/dalam: lihat persentase • Klik: refresh • Klik kanan: Settings",
+            summary
+        )
     };
 
     let ch = hits.register("card_ai", rect, CursorKind::Pointer, Some(tooltip), input);
@@ -1321,18 +1330,27 @@ fn draw_ai_usage_card(
     }
 
     if visible.is_empty() {
-        let ring_r = Rect::new(rect.center_x() - 25.0, rect.y + 22.0, 50.0, 50.0);
-        particles.draw_quota_ring(
+        let ring_r = Rect::new(rect.center_x() - 28.0, rect.y + 18.0, 56.0, 56.0);
+        particles.draw_concentric_quota_ring(
             d2d,
             "ai_ring_default",
             ring_r,
             0.0,
-            false,
             accent_rgb,
+            false,
+            false,
+            None,
             1,
         );
+        d2d.draw_icon(
+            IconId::Sparkles,
+            Rect::new(ring_r.center_x() - 8.0, ring_r.center_y() - 8.0, 16.0, 16.0),
+            Color::white(0.45),
+            1.8,
+            1.0,
+        );
         d2d.draw_text(
-            "AI CLI",
+            "AI Usage",
             Rect::new(rect.x + 8.0, ring_r.bottom() + 8.0, rect.w - 16.0, 16.0),
             &TextStyle::default()
                 .size(10.5)
@@ -1353,71 +1371,198 @@ fn draw_ai_usage_card(
         return;
     }
 
-    let mut x = rect.x + 12.0;
+    let cell_w = ((rect.w - 20.0) / visible.len() as f32).clamp(68.0, 96.0);
+    let total_cells_w = cell_w * visible.len() as f32;
+    let mut x = rect.x + ((rect.w - total_cells_w) * 0.5).max(8.0);
+
     for item in visible {
-        let cell = Rect::new(x, rect.y + 12.0, 68.0, rect.h - 24.0);
-        let ring_r = Rect::new(cell.center_x() - 24.0, cell.y + 6.0, 48.0, 48.0);
-        let fill = item.ring_fill.clamp(0.0, 1.0);
-        let warn = item.used_pct >= 80.0;
-        let prov_rgb = match item.provider.as_str() {
-            "claude" => [245, 158, 11],
-            "codex" => [16, 185, 129],
-            "gemini" | "agy_5h" => [56, 189, 248],
-            "agy_weekly" => [129, 140, 248],
-            _ => accent_rgb,
+        let cell = Rect::new(x, rect.y + 10.0, cell_w, rect.h - 20.0);
+        let ring_size = 62.0f32;
+        let ring_r = Rect::new(
+            cell.center_x() - ring_size * 0.5,
+            cell.y + 4.0,
+            ring_size,
+            ring_size,
+        );
+
+        let (logo_icon, base_outer_rgb, base_inner_rgb, short_name) = match item.provider.as_str() {
+            "claude" => (
+                IconId::LogoClaude,
+                [234, 138, 60],  // warm terracotta/amber outer (weekly)
+                [251, 191, 36],  // golden inner (5h)
+                "Claude",
+            ),
+            "codex" => (
+                IconId::LogoOpenAi,
+                [16, 185, 129],  // emerald outer (weekly/30d)
+                [56, 224, 172],  // mint inner (5h)
+                "GPT",
+            ),
+            _ => (
+                IconId::LogoAntigravity,
+                [129, 140, 248], // indigo outer (weekly)
+                [56, 189, 248],  // sky blue inner (5h)
+                "AGY",
+            ),
         };
-        let gen = (fill * 100.0).round() as u64
-            + (item.used_pct * 10.0) as u64
-            + if warn { 10000 } else { 0 }
-            + (prov_rgb[0] as u64 * 7);
-        particles.draw_quota_ring(
+
+        let outer_w = item.outer_window.as_ref();
+        let inner_w = item.inner_window.as_ref();
+
+        let outer_fill = outer_w
+            .map(|w| w.ring_fill)
+            .unwrap_or(item.ring_fill)
+            .clamp(0.0, 1.0);
+        let outer_warn = outer_w.map(|w| w.used_pct).unwrap_or(item.used_pct) >= 80.0;
+        let outer_rgb = if outer_warn {
+            [255, 95, 46]
+        } else {
+            base_outer_rgb
+        };
+
+        let inner_warn = inner_w.is_some_and(|w| w.used_pct >= 80.0);
+        let inner_rgb = if inner_warn {
+            [255, 95, 46]
+        } else {
+            base_inner_rgb
+        };
+
+        // Radial hover detection: distinguish hovering outer ring vs inner ring!
+        let dx = input.mouse_x - ring_r.center_x();
+        let dy = input.mouse_y - ring_r.center_y();
+        let dist = (dx * dx + dy * dy).sqrt();
+        let ring_hovered = dist <= ring_size * 0.52;
+        let hover_inner = ring_hovered && inner_w.is_some() && dist < ring_size * 0.35;
+        let hover_outer = ring_hovered && !hover_inner;
+
+        let inner_param = inner_w.map(|w| (w.ring_fill.clamp(0.0, 1.0), inner_rgb, hover_inner, hover_outer));
+        let hover_bits = if hover_inner {
+            2u64
+        } else if hover_outer {
+            1u64
+        } else {
+            0u64
+        };
+        let inner_gen = inner_w.map(|w| (w.ring_fill * 100.0).round() as u64).unwrap_or(999);
+        let gen = (outer_fill * 100.0).round() as u64
+            + inner_gen * 1000
+            + hover_bits * 1_000_000
+            + if outer_warn { 10_000_000 } else { 0 }
+            + if inner_warn { 20_000_000 } else { 0 };
+
+        particles.draw_concentric_quota_ring(
             d2d,
-            &format!("ai_ring_{}", item.id),
+            &format!("ai_cring_{}", item.id),
             ring_r,
-            fill,
-            warn,
-            prov_rgb,
+            outer_fill,
+            outer_rgb,
+            hover_outer,
+            hover_inner,
+            inner_param,
             gen,
         );
-        let center_lbl = if item.center_text.is_empty() {
-            format!("{:.0}%", item.used_pct)
+
+        // Center content: provider logo at rest; swaps to hovered ring's percentage on hover!
+        if hover_inner {
+            if let Some(iw) = inner_w {
+                let pct_txt = format!("{:.0}%", iw.remaining_pct);
+                d2d.draw_text(
+                    &pct_txt,
+                    ring_r,
+                    &TextStyle::default()
+                        .size(11.0)
+                        .bold()
+                        .color(Color::rgb(inner_rgb[0], inner_rgb[1], inner_rgb[2]))
+                        .center()
+                        .vcenter(),
+                );
+            }
+        } else if hover_outer {
+            let pct_val = outer_w
+                .map(|w| w.remaining_pct)
+                .unwrap_or((100.0 - item.used_pct).clamp(0.0, 100.0));
+            let pct_txt = format!("{:.0}%", pct_val);
+            d2d.draw_text(
+                &pct_txt,
+                ring_r,
+                &TextStyle::default()
+                    .size(11.0)
+                    .bold()
+                    .color(Color::rgb(outer_rgb[0], outer_rgb[1], outer_rgb[2]))
+                    .center()
+                    .vcenter(),
+            );
         } else {
-            item.center_text.clone()
+            let icon_sz = if inner_w.is_some() { 15.0 } else { 18.0 };
+            let logo_col = Color::rgb(base_inner_rgb[0], base_inner_rgb[1], base_inner_rgb[2]);
+            d2d.draw_icon(
+                logo_icon,
+                Rect::new(
+                    ring_r.center_x() - icon_sz * 0.5,
+                    ring_r.center_y() - icon_sz * 0.5,
+                    icon_sz,
+                    icon_sz,
+                ),
+                logo_col,
+                1.8,
+                0.96,
+            );
+        }
+
+        // Line 1 below ring: Provider name or hovered window title
+        let top_lbl = if hover_inner {
+            inner_w
+                .map(|w| format!("{} {}", short_name, w.label))
+                .unwrap_or_else(|| short_name.to_string())
+        } else if hover_outer {
+            outer_w
+                .map(|w| format!("{} {}", short_name, w.label))
+                .unwrap_or_else(|| short_name.to_string())
+        } else {
+            short_name.to_string()
         };
         d2d.draw_text(
-            &center_lbl,
-            ring_r,
-            &TextStyle::default()
-                .size(if center_lbl.len() >= 4 { 9.5 } else { 10.5 })
-                .bold()
-                .color(Color::white(0.92))
-                .center()
-                .vcenter(),
-        );
-        d2d.draw_text(
-            &item.label,
+            &top_lbl,
             Rect::new(cell.x, ring_r.bottom() + 6.0, cell.w, 16.0),
             &TextStyle::default()
                 .size(10.0)
                 .semibold()
-                .color(Color::white(0.84))
+                .color(Color::white(if ring_hovered { 0.96 } else { 0.86 }))
                 .center()
                 .ellipsis(),
         );
+
+        // Line 2 below ring: plan windows at rest, or hovered window's exact reset countdown!
+        let sub_lbl = if hover_inner {
+            inner_w
+                .map(|w| w.reset_label.replace("Resets in ", ""))
+                .unwrap_or_default()
+        } else if hover_outer {
+            outer_w
+                .map(|w| w.reset_label.replace("Resets in ", ""))
+                .unwrap_or_else(|| item.reset_label.replace("Resets in ", ""))
+        } else if !item.plan_label.is_empty() {
+            item.plan_label.clone()
+        } else {
+            item.window.clone()
+        };
+        let sub_col = if hover_inner {
+            Color::rgb(inner_rgb[0], inner_rgb[1], inner_rgb[2])
+        } else if hover_outer {
+            Color::rgb(outer_rgb[0], outer_rgb[1], outer_rgb[2])
+        } else {
+            Color::white(0.48)
+        };
         d2d.draw_text(
-            if item.reset_label.is_empty() {
-                &item.window
-            } else {
-                &item.reset_label
-            },
+            &sub_lbl,
             Rect::new(cell.x, ring_r.bottom() + 22.0, cell.w, 14.0),
             &TextStyle::default()
                 .size(9.0)
-                .color(Color::white(0.45))
+                .color(sub_col)
                 .center()
                 .ellipsis(),
         );
-        x += 72.0;
+        x += cell_w;
     }
 }
 

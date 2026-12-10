@@ -74,6 +74,18 @@ fn default_hotkey_screen_ai() -> String {
 fn default_ai_access_mode() -> String {
     "auto".to_string()
 }
+fn default_mic_noise_suppression() -> String {
+    "auto".to_string()
+}
+fn default_openbot_url() -> String {
+    "http://127.0.0.1:4800".to_string()
+}
+fn default_bridge_port() -> u16 {
+    19480
+}
+fn default_gcal_calendar_id() -> String {
+    "primary".to_string()
+}
 
 fn de_i32_from_num<'de, D>(deserializer: D) -> Result<i32, D::Error>
 where
@@ -206,6 +218,52 @@ pub struct Settings {
     pub dn_ai_primary_provider: String,
     #[serde(default = "default_ai_access_mode")]
     pub dn_ai_access_mode: String,
+    #[serde(default = "default_mic_noise_suppression")]
+    pub mic_noise_suppression: String,
+    #[serde(default)]
+    pub local_tts_dir: String,
+    #[serde(default = "default_false")]
+    pub openbot_enabled: bool,
+    #[serde(default = "default_openbot_url")]
+    pub openbot_url: String,
+    #[serde(default)]
+    pub openbot_agent_id: String,
+    #[serde(default = "default_false")]
+    pub openbot_route_chat: bool,
+    #[serde(default)]
+    pub openbot_token_sealed: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub openbot_token: String,
+    #[serde(default)]
+    pub ai_workspace_dir: String,
+    #[serde(default = "default_false")]
+    pub bridge_server_enabled: bool,
+    #[serde(default = "default_bridge_port")]
+    pub bridge_server_port: u16,
+    #[serde(default)]
+    pub bridge_secret_sealed: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bridge_secret: String,
+    #[serde(default = "default_false")]
+    pub gcal_enabled: bool,
+    #[serde(default)]
+    pub gcal_client_id: String,
+    #[serde(default)]
+    pub gcal_client_secret_sealed: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gcal_client_secret: String,
+    #[serde(default)]
+    pub gcal_access_token_sealed: String,
+    #[serde(default)]
+    pub gcal_refresh_token_sealed: String,
+    #[serde(default)]
+    pub gcal_token_expires_at: i64,
+    #[serde(default)]
+    pub gcal_account_email: String,
+    #[serde(default = "default_gcal_calendar_id")]
+    pub gcal_calendar_id: String,
+    #[serde(default)]
+    pub gcal_last_sync_ms: i64,
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
 }
@@ -267,6 +325,29 @@ impl Default for Settings {
             dn_openai_model: String::new(),
             dn_ai_primary_provider: default_ai_primary_provider(),
             dn_ai_access_mode: default_ai_access_mode(),
+            mic_noise_suppression: default_mic_noise_suppression(),
+            local_tts_dir: String::new(),
+            openbot_enabled: false,
+            openbot_url: default_openbot_url(),
+            openbot_agent_id: String::new(),
+            openbot_route_chat: false,
+            openbot_token_sealed: String::new(),
+            openbot_token: String::new(),
+            ai_workspace_dir: String::new(),
+            bridge_server_enabled: false,
+            bridge_server_port: default_bridge_port(),
+            bridge_secret_sealed: String::new(),
+            bridge_secret: String::new(),
+            gcal_enabled: false,
+            gcal_client_id: String::new(),
+            gcal_client_secret_sealed: String::new(),
+            gcal_client_secret: String::new(),
+            gcal_access_token_sealed: String::new(),
+            gcal_refresh_token_sealed: String::new(),
+            gcal_token_expires_at: 0,
+            gcal_account_email: String::new(),
+            gcal_calendar_id: default_gcal_calendar_id(),
+            gcal_last_sync_ms: 0,
             extra: HashMap::new(),
         }
     }
@@ -330,6 +411,34 @@ impl Settings {
             "openai" => self.dn_ai_primary_provider = "openai".to_string(),
             _ => self.dn_ai_primary_provider = "auto".to_string(),
         }
+        match self.mic_noise_suppression.trim().to_ascii_lowercase().as_str() {
+            "off" => self.mic_noise_suppression = "off".to_string(),
+            "strong" => self.mic_noise_suppression = "strong".to_string(),
+            _ => self.mic_noise_suppression = "auto".to_string(),
+        }
+        if self.openbot_url.trim().is_empty() {
+            self.openbot_url = default_openbot_url();
+        }
+        // Migrate legacy split AGY/Gemini hidden_limits into unified provider ID "agy"
+        let had_agy_5h = self.hidden_limits.iter().any(|h| h == "agy_5h");
+        let had_agy_wk = self.hidden_limits.iter().any(|h| h == "agy_weekly");
+        let had_gem = self.hidden_limits.iter().any(|h| h == "gemini");
+        if had_agy_5h || had_agy_wk || had_gem {
+            self.hidden_limits
+                .retain(|h| h != "agy_5h" && h != "agy_weekly" && h != "gemini");
+            if ((had_agy_5h && had_agy_wk) || had_gem)
+                && !self.hidden_limits.iter().any(|h| h == "agy")
+            {
+                self.hidden_limits.push("agy".to_string());
+            }
+        }
+        // Enforce maximum 4 active Home cards so Settings switches always match what renders
+        self.enforce_max_home_cards();
+        if self.bridge_server_port == 0 {
+            self.bridge_server_port = default_bridge_port();
+        } else if self.bridge_server_port < 1024 {
+            self.bridge_server_port = 1024;
+        }
         if self.avatar.is_empty() {
             self.avatar = "ghost".to_string();
         }
@@ -385,6 +494,39 @@ impl Settings {
         }
         if self.tts_voice.trim().is_empty() {
             self.tts_voice = default_tts_voice();
+        }
+    }
+
+    pub fn active_home_card_count(&self) -> usize {
+        [
+            self.show_avatar,
+            self.show_music,
+            self.show_tasks,
+            self.show_status,
+            self.show_ai_usage,
+        ]
+        .into_iter()
+        .filter(|&on| on)
+        .count()
+    }
+
+    pub fn enforce_max_home_cards(&mut self) {
+        // Matches build_glance_cards priority order: max 4 active cards at once.
+        let mut active = 0usize;
+        for flag in [
+            &mut self.show_avatar,
+            &mut self.show_music,
+            &mut self.show_tasks,
+            &mut self.show_status,
+            &mut self.show_ai_usage,
+        ] {
+            if *flag {
+                if active >= 4 {
+                    *flag = false;
+                } else {
+                    active += 1;
+                }
+            }
         }
     }
 
@@ -477,7 +619,7 @@ pub struct ReminderItem {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarEvent {
     #[serde(default)]
@@ -496,6 +638,22 @@ pub struct CalendarEvent {
     pub end_at: i64,
     #[serde(default)]
     pub note: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gcal_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gcal_calendar_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub calendar_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub calendar_color: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub location: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub organizer: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attendees: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub html_link: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -791,5 +949,25 @@ mod tests {
         assert_eq!(Settings::from_value(&json!({})).shell_mode, "notch");
         assert!(Settings::from_value(&json!({ "shellMode": "island" })).is_island());
         assert!(!Settings::from_value(&json!({ "shellMode": "invalid" })).is_island());
+    }
+
+    #[test]
+    fn enforces_max_four_home_cards_and_migrates_legacy_limits() {
+        let s = Settings::from_value(&json!({
+            "showAvatar": true,
+            "showMusic": true,
+            "showTasks": true,
+            "showStatus": true,
+            "showAiUsage": true,
+            "hiddenLimits": ["agy_5h", "agy_weekly"]
+        }));
+        assert_eq!(s.active_home_card_count(), 4);
+        assert!(!s.show_ai_usage);
+        assert_eq!(s.hidden_limits, vec!["agy".to_string()]);
+
+        let s_partial = Settings::from_value(&json!({
+            "hiddenLimits": ["agy_5h"]
+        }));
+        assert!(s_partial.hidden_limits.is_empty());
     }
 }

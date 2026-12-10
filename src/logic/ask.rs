@@ -787,7 +787,11 @@ pub async fn run_ask_query_with_attachments(
     executor::run_ask_harness_with_attachments(&svc, run_id, &q, &attachments, cancel).await;
 }
 
-pub fn accept_proposal_to_calendar(store: &StoreManager, ui: &UiSender, p: &ScheduleProposal) {
+pub fn accept_proposal_to_calendar(
+    store: &StoreManager,
+    ui: &UiSender,
+    p: &ScheduleProposal,
+) -> CalendarEvent {
     let mut cal: Vec<CalendarEvent> = serde_json::from_value(store.get("calendarEvents")).unwrap_or_default();
     let (date, time) = p.at_iso.split_once('T').unwrap_or((&p.at_iso, "09:00"));
     let ms = NaiveDate::parse_from_str(date, "%Y-%m-%d")
@@ -822,15 +826,15 @@ pub fn accept_proposal_to_calendar(store: &StoreManager, ui: &UiSender, p: &Sche
         .filter(|(_, ev)| ev.title.trim().to_lowercase() == title_low && (ev.at - ms).abs() <= 120_000)
         .max_by_key(|(_, ev)| ev.at)
         .map(|(i, _)| i);
-    let id = if let Some(idx) = existing {
+    let (id, saved_event) = if let Some(idx) = existing {
         let ev = &mut cal[idx];
         if !note.trim().is_empty() {
             ev.note = note.clone();
         }
-        ev.id.clone()
+        (ev.id.clone(), ev.clone())
     } else {
         let id = format!("cal{}", crate::state::now_unix_ms());
-        cal.push(CalendarEvent {
+        let ev = CalendarEvent {
             id: id.clone(),
             title: p.title.clone(),
             at: ms,
@@ -839,8 +843,10 @@ pub fn accept_proposal_to_calendar(store: &StoreManager, ui: &UiSender, p: &Sche
             end_time: String::new(),
             end_at: 0,
             note,
-        });
-        id
+            ..Default::default()
+        };
+        cal.push(ev.clone());
+        (id, ev)
     };
     if cal.len() > 200 {
         let drop = cal.len() - 200;
@@ -864,6 +870,7 @@ pub fn accept_proposal_to_calendar(store: &StoreManager, ui: &UiSender, p: &Sche
     if let Ok(v) = serde_json::to_value(&rems) {
         store.set(Some(ui), "reminders", v);
     }
+    saved_event
 }
 
 #[cfg(test)]
@@ -883,6 +890,7 @@ mod tests {
             end_time: String::new(),
             end_at: 0,
             note: String::new(),
+            ..Default::default()
         }];
         let p = ScheduleProposal {
             title: "Kelas Sosio".into(),

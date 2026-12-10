@@ -4405,6 +4405,46 @@ pub fn photo_pick(owner: HwndHandle) -> Option<String> {
     None
 }
 
+/// Opens the modern Windows Explorer folder picker dialog (`IFileOpenDialog` + `FOS_PICKFOLDERS`).
+pub fn pick_folder_dialog(owner: HwndHandle, title: &str) -> Option<String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    };
+
+    unsafe {
+        let init_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let result = (|| -> Option<String> {
+            let dlg: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            if let Ok(opts) = dlg.GetOptions() {
+                let _ = dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+            }
+            let t_w = to_wide(title);
+            let _ = dlg.SetTitle(windows::core::PCWSTR(t_w.as_ptr()));
+            let hwnd = if owner.is_valid() {
+                Some(HWND(owner.0 as *mut _))
+            } else {
+                None
+            };
+            dlg.Show(hwnd).ok()?;
+            let item = dlg.GetResult().ok()?;
+            let raw_pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = raw_pwstr.to_string().ok();
+            CoTaskMemFree(Some(raw_pwstr.0 as *const _));
+            path.filter(|s| !s.trim().is_empty())
+        })();
+        if init_ok {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
 struct KillChildOnDrop(Option<std::process::Child>);
 
 impl Drop for KillChildOnDrop {
@@ -4417,11 +4457,19 @@ impl Drop for KillChildOnDrop {
 }
 
 pub async fn run_sandboxed_shell(cmd: &str) -> Value {
-    run_sandboxed_shell_cancellable(cmd, None).await
+    run_sandboxed_shell_in_dir(cmd, None, None).await
 }
 
 pub async fn run_sandboxed_shell_cancellable(
     cmd: &str,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Value {
+    run_sandboxed_shell_in_dir(cmd, None, cancel).await
+}
+
+pub async fn run_sandboxed_shell_in_dir(
+    cmd: &str,
+    cwd: Option<String>,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Value {
     use std::sync::atomic::Ordering;
@@ -4458,12 +4506,18 @@ pub async fn run_sandboxed_shell_cancellable(
 
     let cmd_str = trimmed.to_string();
     let res = tokio::task::spawn_blocking(move || {
-        let child = match silent(&mut Command::new("powershell.exe"))
+        let mut ps_cmd = Command::new("powershell.exe");
+        silent(&mut ps_cmd)
             .args(["-NoProfile", "-NonInteractive", "-Command", &cmd_str])
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-        {
+            .stderr(std::process::Stdio::piped());
+        if let Some(ref dir) = cwd {
+            let p = Path::new(dir.trim());
+            if p.is_dir() {
+                ps_cmd.current_dir(p);
+            }
+        }
+        let child = match ps_cmd.spawn() {
             Ok(c) => c,
             Err(e) => return (false, -1, format!("gagal menjalankan powershell: {}", e)),
         };

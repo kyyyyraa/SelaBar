@@ -15,18 +15,34 @@ impl HwndHandle {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ApprovalOption {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ApprovalRequest {
     pub id: String,
     pub tool: String,
     #[serde(default, alias = "provider", alias = "client", alias = "app")]
     pub source: String,
+    #[serde(default)]
+    pub kind: String, // "approval" | "question"
     pub title: String,
     pub detail: String,
     #[serde(default)]
     pub cwd: String,
     #[serde(default)]
     pub ts: u64,
+    #[serde(default)]
+    pub options: Vec<ApprovalOption>,
+    #[serde(default)]
+    pub multi_select: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -215,17 +231,60 @@ pub struct LiveUsage {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
+pub struct AiUsageWindow {
+    pub label: String,         // e.g. "5h", "7d", "30d", "Daily"
+    pub used_pct: f32,         // 0..100
+    pub remaining_pct: f32,    // 0..100
+    pub ring_fill: f32,        // 0..1 (remaining fraction for arc)
+    pub reset_label: String,   // e.g. "Resets in 25m"
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AiLimitItem {
     pub id: String,
     pub provider: String,
     pub label: String,
     pub window: String,
+    pub plan_label: String,
     pub used_pct: f32,
     pub ring_fill: f32,
     pub center_text: String,
     pub reset_label: String,
     pub detail: String,
     pub installed: bool,
+    pub outer_window: Option<AiUsageWindow>,
+    pub inner_window: Option<AiUsageWindow>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenBotAgentInfo {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub description: String,
+    pub thread_id: String,
+    pub avatar_seed: String,
+    pub avatar_hue: Option<i32>,
+    pub avatar_color: String,
+    pub avatar_url: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenBotChannelInfo {
+    pub id: String,
+    pub name: String,
+    pub member_ids: Vec<String>,
+    pub lead_agent_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenBotChatMessage {
+    pub id: String,
+    pub is_user: bool,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub text: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -354,6 +413,13 @@ pub enum UiEvent {
         text: String,
         proposal: Option<ScheduleProposal>,
     },
+    TranslateResult {
+        req_id: u64,
+        ok: bool,
+        translated: String,
+        detected_lang: Option<String>,
+        provider: String,
+    },
     ConvoThinking(bool),
     ConvoHarnessStep {
         cmd: String,
@@ -361,7 +427,60 @@ pub enum UiEvent {
         ok: Option<bool>,
     },
     ConvoAiDoneNotification { title: String, body: String },
-    RouterModelsResult { ok: bool, models: Vec<String>, msg: String },
+    RouterModelsResult {
+        provider: String,
+        ok: bool,
+        models: Vec<String>,
+        msg: String,
+    },
+    OpenBotProbeResult {
+        ok: bool,
+        agents: Vec<(String, String)>,
+        message: String,
+    },
+    OpenBotWorkspaceLoaded {
+        agents: Vec<OpenBotAgentInfo>,
+        channels: Vec<OpenBotChannelInfo>,
+    },
+    OpenBotHistoryLoaded {
+        target_key: String,
+        messages: Vec<OpenBotChatMessage>,
+    },
+    OpenBotReplyArrived {
+        target_key: String,
+        message: OpenBotChatMessage,
+    },
+    OpenBotTurnFinished {
+        target_key: String,
+        error: Option<String>,
+    },
+    AiWorkspaceDirPicked(String),
+    AgentHooksSynced {
+        ok: bool,
+        message: String,
+    },
+    LocalTtsRescanned {
+        count: usize,
+        message: String,
+    },
+    GcalAuthLinkReady {
+        url: String,
+        auto_opened: bool,
+    },
+    GcalAuthDone {
+        ok: bool,
+        email: String,
+        message: String,
+    },
+    GcalSyncDone {
+        ok: bool,
+        count: usize,
+        message: String,
+    },
+    OpenIntegrationSettings {
+        target: String,
+        open_guide: bool,
+    },
     UpdateCheckDone {
         manual: bool,
         outcome: crate::backend::updater::UpdateCheckOutcome,

@@ -7,25 +7,28 @@ use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;
 use tiny_skia::Pixmap;
 use windows::core::{Interface, HRESULT, PCWSTR};
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
-    D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F,
+    D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory1, ID2D1Geometry,
-    ID2D1Layer, ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
+    ID2D1HwndRenderTarget, ID2D1Layer, ID2D1PathGeometry, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory5, IDWriteFontCollection, IDWriteInMemoryFontFileLoader,
@@ -362,7 +365,10 @@ pub struct D2dEngine {
     _unpacked_font_bytes: Option<Vec<u8>>,
     font_collection: Option<IDWriteFontCollection>,
     primary_family: String,
-    target: Option<ID2D1DCRenderTarget>,
+    dc_target: Option<ID2D1DCRenderTarget>,
+    hwnd_target: Option<ID2D1HwndRenderTarget>,
+    hwnd_target_size: (u32, u32),
+    target: Option<ID2D1RenderTarget>,
     current_scale: f32,
     brushes: HashMap<u32, ID2D1SolidColorBrush>,
     formats: HashMap<FormatKey, IDWriteTextFormat>,
@@ -405,6 +411,9 @@ impl D2dEngine {
                 _unpacked_font_bytes: unpacked_bytes,
                 font_collection,
                 primary_family,
+                dc_target: None,
+                hwnd_target: None,
+                hwnd_target_size: (0, 0),
                 target: None,
                 current_scale: 1.0,
                 brushes: HashMap::new(),
@@ -424,8 +433,8 @@ impl D2dEngine {
         &self.primary_family
     }
 
-    fn ensure_target(&mut self) -> Option<&ID2D1DCRenderTarget> {
-        if self.target.is_none() {
+    fn ensure_dc_target(&mut self) -> Option<&ID2D1DCRenderTarget> {
+        if self.dc_target.is_none() {
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
                 pixelFormat: D2D1_PIXEL_FORMAT {
@@ -441,14 +450,67 @@ impl D2dEngine {
                 if let Ok(rt) = self.d2d_factory.CreateDCRenderTarget(&props) {
                     rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                    self.target = Some(rt);
+                    let base: ID2D1RenderTarget = rt.clone().into();
+                    self.dc_target = Some(rt);
+                    self.target = Some(base);
                 }
             }
         }
-        self.target.as_ref()
+        self.dc_target.as_ref()
+    }
+
+    fn ensure_hwnd_target(&mut self, hwnd: HWND, phys_w: u32, phys_h: u32) -> Option<&ID2D1HwndRenderTarget> {
+        let w = phys_w.max(1);
+        let h = phys_h.max(1);
+        if self.hwnd_target.is_none() {
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0 * self.current_scale,
+                dpiY: 96.0 * self.current_scale,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+            };
+            unsafe {
+                if let Ok(rt) = self.d2d_factory.CreateHwndRenderTarget(&props, &hwnd_props) {
+                    rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                    let base: ID2D1RenderTarget = rt.clone().into();
+                    self.hwnd_target = Some(rt);
+                    self.hwnd_target_size = (w, h);
+                    self.target = Some(base);
+                }
+            }
+        } else if self.hwnd_target_size != (w, h) {
+            if let Some(ht) = self.hwnd_target.as_ref() {
+                unsafe {
+                    if ht.Resize(&D2D_SIZE_U { width: w, height: h }).is_ok() {
+                        self.hwnd_target_size = (w, h);
+                    } else {
+                        self.invalidate_device_resources();
+                        return None;
+                    }
+                }
+            }
+        }
+        self.hwnd_target.as_ref()
     }
 
     fn invalidate_device_resources(&mut self) {
+        self.dc_target = None;
+        self.hwnd_target = None;
+        self.hwnd_target_size = (0, 0);
         self.target = None;
         self.brushes.clear();
         self.svgs.clear();
@@ -464,15 +526,50 @@ impl D2dEngine {
         self.begin_frame_region(hdc, phys_w, phys_h, scale)
     }
 
+    /// GPU hardware-accelerated frame for regular opaque Win32 windows (e.g. SettingsWindowHost).
+    /// Eliminates CPU DCRenderTarget rasterization and full-window GDI BitBlt overhead.
+    pub fn begin_hwnd_frame(
+        &mut self,
+        hwnd: HWND,
+        phys_w: u32,
+        phys_h: u32,
+        scale: f32,
+        clear_color: Color,
+    ) -> bool {
+        let scale = scale.max(0.5);
+        self.current_scale = scale;
+        if self.ensure_hwnd_target(hwnd, phys_w, phys_h).is_none() {
+            return false;
+        }
+        let Some(rt) = self.target.as_ref().cloned() else {
+            return false;
+        };
+        unsafe {
+            rt.SetDpi(96.0 * scale, 96.0 * scale);
+            rt.BeginDraw();
+            let ident = Matrix3x2 {
+                M11: 1.0,
+                M12: 0.0,
+                M21: 0.0,
+                M22: 1.0,
+                M31: 0.0,
+                M32: 0.0,
+            };
+            rt.SetTransform(&ident);
+            rt.Clear(Some(&clear_color.to_d2d()));
+        }
+        true
+    }
+
     /// Binds Direct2D to the top `[0..phys_w, 0..bind_h)` strip of `hdc` so closed-notch
     /// frames only clear and rasterize the active notch height instead of the full 410px canvas.
     pub fn begin_frame_region(&mut self, hdc: HDC, phys_w: u32, bind_h: u32, scale: f32) -> bool {
         let scale = scale.max(0.5);
         self.current_scale = scale;
-        if self.ensure_target().is_none() {
+        if self.ensure_dc_target().is_none() {
             return false;
         }
-        let rt = self.target.as_ref().unwrap().clone();
+        let rt = self.dc_target.as_ref().unwrap().clone();
         unsafe {
             rt.SetDpi(96.0 * scale, 96.0 * scale);
             let sub = RECT {
