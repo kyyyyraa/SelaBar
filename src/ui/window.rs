@@ -1,9 +1,10 @@
 use crate::backend::click_through::{self, ClickThroughManager};
-use crate::backend::display::{monitor_top_for_hwnd, sync_notch_window, sync_zorder_with_myfinder, window_scale_factor};
+use crate::backend::display::{monitor_top_for_rect, sync_notch_window, sync_zorder_with_myfinder, window_scale_factor};
 use crate::backend::store::StoreManager;
 use crate::backend::win::capture_paste_target;
 use crate::events::{
-    HwndHandle, UiEvent, UiSender, WM_APP_START_FILE_DRAG, WM_APP_SYNC_ZORDER, WM_APP_WAKE,
+    HwndHandle, UiEvent, UiSender, WM_APP_REVEAL, WM_APP_START_FILE_DRAG, WM_APP_SYNC_ZORDER,
+    WM_APP_WAKE,
 };
 use crate::ui::d2d::{D2dEngine, Rect};
 use crate::ui::widgets::{CursorKind, KeyEvent, UiInput};
@@ -13,7 +14,8 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -40,10 +42,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    WS_VISIBLE,
+    WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
+
+static LAST_Z_NUDGE_MS: AtomicU64 = AtomicU64::new(0);
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WA_INACTIVE: usize = 0;
@@ -271,6 +275,16 @@ impl<A: UiApp> WindowHost<A> {
                         self.ignore_cursor = ignore;
                         self.sync_ex_style();
                     }
+                }
+                UiEvent::FollowDisplayChanged(mon_id) => {
+                    crate::backend::display::sync_notch_window_to_monitor(
+                        HwndHandle(self.hwnd.0 as isize),
+                        &self.store,
+                        Some(&mon_id),
+                    );
+                    self.full_upload_needed = true;
+                    self.dirty = true;
+                    visual_change = true;
                 }
                 other => {
                     if self.app.on_event(other) {
@@ -509,12 +523,18 @@ impl<A: UiApp> WindowHost<A> {
             }
         }
 
-        // 5. Monitor move if target display changed
+        // 5. Monitor move if target display changed + follow-cursor tracker state
+        let follow = matches!(
+            dir.target_display_id.as_str(),
+            "cursor" | "follow" | "all"
+        );
+        self.click_through.set_follow_cursor(follow);
         if !dir.target_display_id.is_empty() && dir.target_display_id != self.last_display_id {
             self.last_display_id = dir.target_display_id.clone();
             let handle = HwndHandle(self.hwnd.0 as isize);
             let st = self.store.clone();
             sync_notch_window(handle, &st);
+            self.full_upload_needed = true;
         }
 
         // 6. Adaptive timer cadence (16ms fast springs/voice, 55ms passive equalizer/glow, 250-1000ms idle)
@@ -922,25 +942,60 @@ unsafe extern "system" fn wnd_proc<A: UiApp + 'static>(
                 if (wp.flags & SWP_NOZORDER).0 == 0 && wp.hwndInsertAfter != HWND_NOTOPMOST {
                     wp.hwndInsertAfter = HWND_TOPMOST;
                 }
-                if (wp.flags & SWP_NOMOVE).0 == 0 {
+                if !crate::backend::display::is_in_display_sync() && (wp.flags & SWP_NOMOVE).0 == 0 {
                     // Never allow Windows iconic coordinates (-32000, -32000) to move the notch off-screen.
-                    if wp.x <= -10000 || wp.y <= -10000 {
+                    if wp.x <= -25000 || wp.y <= -25000 {
                         wp.flags |= SWP_NOMOVE;
-                    } else if let Some(mon_top) = monitor_top_for_hwnd(HwndHandle(hwnd.0 as isize)) {
-                        if wp.y > mon_top {
-                            wp.y = mon_top;
+                    } else {
+                        let target_rc = RECT {
+                            left: wp.x,
+                            top: wp.y,
+                            right: wp.x + wp.cx.max(1),
+                            bottom: wp.y + wp.cy.max(1),
+                        };
+                        if let Some(mon_top) = monitor_top_for_rect(target_rc) {
+                            if wp.y > mon_top {
+                                wp.y = mon_top;
+                            }
                         }
                     }
                 }
             }
             return LRESULT(0);
         }
+        WM_WINDOWPOSCHANGED => {
+            if lparam.0 != 0 && !crate::backend::display::is_in_z_sync() {
+                let wp = &*(lparam.0 as *const WINDOWPOS);
+                if (wp.flags & SWP_NOZORDER).0 == 0 && wp.hwndInsertAfter != HWND_NOTOPMOST {
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let prev_ms = LAST_Z_NUDGE_MS.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(prev_ms) >= 120
+                        && LAST_Z_NUDGE_MS
+                            .compare_exchange(prev_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        let _ = PostMessageW(
+                            Some(hwnd),
+                            WM_APP_SYNC_ZORDER,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
             if let Some(rc) = host_from_hwnd::<A>(hwnd) {
                 if let Ok(st) = rc.try_borrow().map(|h| h.store.clone()) {
                     sync_notch_window(HwndHandle(hwnd.0 as isize), &st);
                 }
+                let updated_displays = crate::backend::display::get_displays_info();
                 if let Ok(mut h) = rc.try_borrow_mut() {
+                    let _ = h.app.on_event(UiEvent::DisplaysChanged(updated_displays));
                     h.dirty = true;
                     h.full_upload_needed = true;
                 }
@@ -949,6 +1004,24 @@ unsafe extern "system" fn wnd_proc<A: UiApp + 'static>(
         }
         WM_APP_SYNC_ZORDER => {
             sync_zorder_with_myfinder(HwndHandle(hwnd.0 as isize));
+            return LRESULT(0);
+        }
+        WM_APP_REVEAL => {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if let Some(rc) = host_from_hwnd::<A>(hwnd) {
+                let st = rc.try_borrow().ok().map(|h| h.store.clone());
+                if let Some(st) = st {
+                    sync_notch_window(HwndHandle(hwnd.0 as isize), &st);
+                }
+                if let Ok(mut h) = rc.try_borrow_mut() {
+                    h.full_upload_needed = true;
+                    h.dirty = true;
+                    let _ = h.app.on_event(UiEvent::RevealRequested);
+                    h.tick_and_render();
+                }
+            } else {
+                sync_zorder_with_myfinder(HwndHandle(hwnd.0 as isize));
+            }
             return LRESULT(0);
         }
         WM_APP_START_FILE_DRAG => {

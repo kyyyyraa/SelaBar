@@ -275,6 +275,7 @@ pub struct TextInputState {
     pub scroll_y: f32,
     pub multiline: bool,
     pub top_align: bool,
+    pub enter_inserts_newline: bool,
     pub max_chars: Option<usize>,
     pub rich_paste: bool,
     pub focused: bool,
@@ -651,8 +652,10 @@ impl TextInputState {
             for k in &input.keys {
                 match k.vk {
                     VK_RETURN => {
-                        if is_multiline && (k.shift || k.alt) {
-                            if self.insert_text_respecting_limit("\n") {
+                        if is_multiline && (self.enter_inserts_newline || k.shift || k.alt) {
+                            if self.enter_inserts_newline && k.ctrl {
+                                act.submitted = true;
+                            } else if self.insert_text_respecting_limit("\n") {
                                 act.changed = true;
                             }
                         } else {

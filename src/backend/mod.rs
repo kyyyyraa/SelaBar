@@ -15,6 +15,7 @@ pub mod logfile;
 pub mod lrc;
 pub mod notif;
 pub mod ocr;
+pub mod phone_share;
 pub mod pipe_server;
 pub mod privacy;
 pub mod rates;
@@ -146,6 +147,7 @@ pub struct BackendServices {
     pub rt: tokio::runtime::Handle,
     pub ui: UiSender,
     pub bridge: Arc<bridge_server::BridgeServerController>,
+    pub phone_share: Arc<phone_share::PhoneShareController>,
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ use crate::backend::system;
 use crate::backend::updater::{self, UpdateReleaseInfo};
 use crate::events::{
     AiLimitItem, DisplayInfo, HwndHandle, OpenBotAgentInfo, OpenBotChannelInfo, UiEvent, UiSender,
+    WeatherSnapshot,
 };
 use crate::logic::memory;
 use crate::logic::router::{self, AiProviderKind};
@@ -21,8 +22,8 @@ use crate::ui::d2d::{Color, D2dEngine, Rect, TextStyle};
 use crate::ui::icons::IconId;
 use crate::ui::tabs::conversation::{draw_openbot_avatar, draw_openbot_channel_avatar};
 use crate::ui::widgets::{
-    draw_pill_btn, draw_segmented, draw_switch_visual, CursorKind, HitRegistry, ScrollState,
-    TextInputState, UiInput, VK_ESCAPE,
+    draw_icon_btn, draw_pill_btn, draw_segmented, draw_switch_visual, CursorKind, HitRegistry,
+    ScrollState, TextInputState, UiInput, VK_ESCAPE,
 };
 use crate::voice::{
     downloader::{self, WhisperBackendKind},
@@ -61,11 +62,13 @@ pub struct SettingsTabState {
     pub section: SettingsSection,
     pub scroll: ScrollState,
     pub displays: Vec<DisplayInfo>,
-    pub assistant_card: AssistantCard,
+    pub assistant_card: Option<AssistantCard>,
     pub mem_items: Vec<AiMemoryEntry>,
     pub mem_loaded: bool,
     pub mem_fact_inp: TextInputState,
     pub mem_cat_idx: usize,
+    pub mem_cat_hovered: Option<usize>,
+    pub mem_editing_id: Option<String>,
     pub mem_msg: String,
     pub soul_date_str: String,
     pub ai_provider_tab: usize, // 0 = Gemini, 1 = OpenAI, 2 = Local Router
@@ -114,6 +117,7 @@ pub struct SettingsTabState {
     pub hooks_detail: AgentHookStatus,
     pub hooks_msg: String,
     pub local_tts_dir_inp: TextInputState,
+    pub local_tts_path_open: bool,
     pub local_tts_msg: String,
     pub router_loaded: bool,
     pub router_models: Vec<String>,
@@ -138,6 +142,8 @@ pub struct SettingsTabState {
     pub update_downloading: bool,
     pub update_status: String,
     pub update_info: Option<UpdateReleaseInfo>,
+    pub weather_loc_inp: TextInputState,
+    pub weather_msg: String,
     pub measured_h: [f32; 7],
     pub nav_indicator_y: f32,
 }
@@ -148,11 +154,13 @@ impl Default for SettingsTabState {
             section: SettingsSection::Notch,
             scroll: ScrollState::default(),
             displays: Vec::new(),
-            assistant_card: AssistantCard::Soul,
+            assistant_card: None,
             mem_items: Vec::new(),
             mem_loaded: false,
             mem_fact_inp: TextInputState::default(),
             mem_cat_idx: 0,
+            mem_cat_hovered: None,
+            mem_editing_id: None,
             mem_msg: String::new(),
             soul_date_str: String::new(),
             ai_provider_tab: 0,
@@ -201,6 +209,7 @@ impl Default for SettingsTabState {
             hooks_detail: AgentHookStatus::default(),
             hooks_msg: String::new(),
             local_tts_dir_inp: TextInputState::default(),
+            local_tts_path_open: false,
             local_tts_msg: String::new(),
             router_loaded: false,
             router_models: Vec::new(),
@@ -225,7 +234,9 @@ impl Default for SettingsTabState {
             update_downloading: false,
             update_status: String::new(),
             update_info: None,
-            measured_h: [460.0, 260.0, 620.0, 600.0, 580.0, 260.0, 460.0],
+            weather_loc_inp: TextInputState::default(),
+            weather_msg: String::new(),
+            measured_h: [460.0, 420.0, 620.0, 600.0, 580.0, 260.0, 460.0],
             nav_indicator_y: 0.0,
         }
     }
@@ -320,13 +331,19 @@ impl SettingsTabState {
             self.ai_dir_inp.set_text(&settings.ai_workspace_dir);
             let soul_txt = store.read_soul_md();
             self.soul_inp.multiline = true;
+            self.soul_inp.top_align = true;
+            self.soul_inp.enter_inserts_newline = true;
             self.soul_inp.set_text(&soul_txt);
+            self.mem_fact_inp.multiline = true;
+            self.mem_fact_inp.top_align = true;
+            self.mem_fact_inp.enter_inserts_newline = false;
             self.soul_date_str = format_mm_dd_yy_from_meta(&store.soul_md_path());
             let st = inspect_agent_hooks_status();
             self.hooks_status = st.summary_line();
             self.hooks_detail = st;
             self.ob_mcp_detected = integrations::read_openbot_mcp_connected(settings.bridge_server_port);
             self.local_tts_dir_inp.set_text(&settings.local_tts_dir);
+            self.weather_loc_inp.set_text(&settings.weather_location);
         }
     }
 }
@@ -352,6 +369,7 @@ pub fn draw_settings(
     custom_photo: &str,
     accent: Color,
     ai_limits: &[AiLimitItem],
+    weather: Option<&WeatherSnapshot>,
     hotkey_failures: &[String],
     state: &mut SettingsTabState,
     comp_renderer: &mut crate::ui::companion::CompanionRenderer,
@@ -660,7 +678,7 @@ pub fn draw_settings(
             y += shape_h + 14.0;
 
             y = group_label(d2d, inner.x, y, w, tr_s("Appearance & Clock", "Tampilan & Jam"));
-            draw_card_box(d2d, Rect::new(inner.x, y, w, 128.0));
+            draw_card_box(d2d, Rect::new(inner.x, y, w, 176.0));
             d2d.draw_text(
                 tr_s("Notch Size", "Ukuran Notch"),
                 Rect::new(inner.x + 12.0, y, 130.0, 40.0),
@@ -746,7 +764,32 @@ pub fn draw_settings(
             ) {
                 patch_str(store, ui, "uiLanguage", &lang);
             }
-            y += 40.0 + 14.0;
+            y += 40.0;
+            d2d.draw_line(
+                inner.x + 12.0,
+                y,
+                inner.x + w - 12.0,
+                y,
+                1.0,
+                Color::white(0.06),
+            );
+            if let Some(v) = grouped_toggle_row(
+                d2d,
+                hits,
+                "set_two_finger_swipe",
+                Rect::new(inner.x, y, w, 48.0),
+                tr_s("2-Finger Tab Swipe", "Swipe 2 Jari Ganti Tab"),
+                Some(tr_s(
+                    "Slide two fingers horizontally on trackpad to switch notch tabs",
+                    "Geser 2 jari di trackpad untuk pindah tab notch",
+                )),
+                settings.two_finger_swipe,
+                false,
+                input,
+            ) {
+                patch_bool(store, ui, "twoFingerSwipe", v);
+            }
+            y += 48.0 + 14.0;
 
             let active_cards = settings.active_home_card_count();
             let at_card_limit = active_cards >= 4;
@@ -1221,6 +1264,111 @@ pub fn draw_settings(
                 }
             }
             y += dur_h + 14.0;
+
+            // 4. Weather inside Companion main card
+            y = group_label(d2d, inner.x, y, w, tr_s("Weather", "Cuaca"));
+            let w_toggle_h = 48.0;
+            let w_loc_h = if settings.show_weather { 76.0 } else { 0.0 };
+            draw_card_box(d2d, Rect::new(inner.x, y, w, w_toggle_h + w_loc_h));
+            if let Some(v) = grouped_toggle_row(
+                d2d,
+                hits,
+                "set_weather_show",
+                Rect::new(inner.x, y, w, w_toggle_h),
+                tr_s("Weather in Companion card", "Cuaca di kartu Companion"),
+                Some(tr_s(
+                    "Show temp next to clock (click pill for hourly forecast)",
+                    "Tampilkan suhu di kartu jam (klik untuk ramalan per jam)",
+                )),
+                settings.show_weather,
+                false,
+                input,
+            ) {
+                patch_bool(store, ui, "showWeather", v);
+            }
+            y += w_toggle_h;
+
+            if settings.show_weather {
+                d2d.draw_line(inner.x + 12.0, y, inner.x + w - 12.0, y, 1.0, Color::white(0.06));
+                let active_txt = match weather {
+                    Some(ws) if ws.error.is_empty() => format!(
+                        "{}: {} · {}°C ({})",
+                        tr_s("Active", "Aktif"),
+                        ws.city,
+                        ws.temp_c.round() as i32,
+                        if ws.auto_detected { "Auto" } else { "Manual" }
+                    ),
+                    Some(ws) if !ws.error.is_empty() => format!("Error: {}", ws.error),
+                    _ => tr_s("Detecting location automatically...", "Mendeteksi lokasi otomatis...").to_string(),
+                };
+                d2d.draw_text(
+                    &active_txt,
+                    Rect::new(inner.x + 12.0, y + 6.0, w - 24.0, 16.0),
+                    &TextStyle::default()
+                        .size(10.5)
+                        .color(Color::white(0.58))
+                        .vcenter()
+                        .ellipsis(),
+                );
+                let btn_auto_w = 56.0;
+                let btn_save_w = 64.0;
+                let inp_w = (w - 24.0 - btn_auto_w - btn_save_w - 14.0).max(90.0);
+                let inp_r = Rect::new(inner.x + 12.0, y + 28.0, inp_w, 28.0);
+                let inp_act = state.weather_loc_inp.draw(
+                    d2d,
+                    hits,
+                    "set_weather_loc",
+                    inp_r,
+                    tr_s("Auto-detect city (or type city name)", "Otomatis (atau ketik nama kota, misal: Purwokerto)"),
+                    false,
+                    None,
+                    input,
+                );
+                let auto_r = Rect::new(inp_r.right() + 7.0, y + 29.0, btn_auto_w, 26.0);
+                if draw_pill_btn(
+                    d2d,
+                    hits,
+                    "set_weather_auto",
+                    auto_r,
+                    "Auto",
+                    settings.weather_location.trim().is_empty(),
+                    Some(accent),
+                    input,
+                ) {
+                    state.weather_loc_inp.clear();
+                    state.weather_msg = tr_s("Switched to auto location", "Lokasi otomatis aktif").to_string();
+                    patch_str(store, ui, "weatherLocation", "");
+                }
+                let save_r = Rect::new(auto_r.right() + 7.0, y + 29.0, btn_save_w, 26.0);
+                if draw_pill_btn(
+                    d2d,
+                    hits,
+                    "set_weather_save",
+                    save_r,
+                    tr_s("Save", "Simpan"),
+                    false,
+                    Some(accent),
+                    input,
+                ) || inp_act.submitted
+                {
+                    let city = state.weather_loc_inp.text.trim().to_string();
+                    state.weather_msg = if city.is_empty() {
+                        tr_s("Using automatic location", "Memakai lokasi otomatis").to_string()
+                    } else {
+                        format!("{}: {}", tr_s("Location saved", "Kota disimpan"), city)
+                    };
+                    patch_str(store, ui, "weatherLocation", &city);
+                }
+                if !state.weather_msg.is_empty() {
+                    d2d.draw_text(
+                        &state.weather_msg,
+                        Rect::new(inner.x + 12.0, y + 58.0, w - 24.0, 14.0),
+                        &TextStyle::default().size(9.5).color(accent).vcenter().ellipsis(),
+                    );
+                }
+                y += w_loc_h;
+            }
+            y += 14.0;
         }
 
         SettingsSection::Assistant => {
@@ -1231,7 +1379,7 @@ pub fn draw_settings(
                 state.soul_date_str = format_mm_dd_yy_from_meta(&store.soul_md_path());
             }
 
-            // 1. Two Foto-5 Organic Mesh Gradient Cards side-by-side: SOUL & MEMORY
+            // 1. Two Organic Mesh Gradient Cards side-by-side: SOUL & MEMORY (collapsed until clicked)
             let card_gap = 12.0;
             let card_w = ((w - card_gap) * 0.5).max(130.0);
             let card_h = 132.0;
@@ -1242,23 +1390,33 @@ pub fn draw_settings(
                 "set_asst_card_soul",
                 soul_r,
                 CursorKind::Pointer,
-                Some("Edit persona & aturan AI (SOUL.md)".to_string()),
+                Some("Klik untuk buka / tutup editor SOUL.md".to_string()),
                 input,
             );
             let mem_h = hits.register(
                 "set_asst_card_mem",
                 mem_r,
                 CursorKind::Pointer,
-                Some("Kelola memori jangka panjang AI".to_string()),
+                Some("Klik untuk buka / tutup daftar Memori".to_string()),
                 input,
             );
             if soul_h.clicked {
-                state.assistant_card = AssistantCard::Soul;
+                state.assistant_card = if state.assistant_card == Some(AssistantCard::Soul) {
+                    None
+                } else {
+                    Some(AssistantCard::Soul)
+                };
+                state.mem_editing_id = None;
                 state.model_dropdown_open = false;
             }
             if mem_h.clicked {
-                state.assistant_card = AssistantCard::Memory;
-                state.mem_items = memory::load(store);
+                if state.assistant_card == Some(AssistantCard::Memory) {
+                    state.assistant_card = None;
+                    state.mem_editing_id = None;
+                } else {
+                    state.assistant_card = Some(AssistantCard::Memory);
+                    state.mem_items = memory::load(store);
+                }
                 state.model_dropdown_open = false;
             }
 
@@ -1281,7 +1439,7 @@ pub fn draw_settings(
                 "ACCESS WITH CARE",
                 &state.soul_date_str,
                 None,
-                state.assistant_card == AssistantCard::Soul,
+                state.assistant_card == Some(AssistantCard::Soul),
                 soul_h.hovered,
             );
             let mem_badge = if state.mem_items.is_empty() {
@@ -1298,57 +1456,111 @@ pub fn draw_settings(
                 "ACCESS WITH CARE",
                 &mem_date,
                 mem_badge.as_deref(),
-                state.assistant_card == AssistantCard::Memory,
+                state.assistant_card == Some(AssistantCard::Memory),
                 mem_h.hovered,
             );
             y += card_h + 14.0;
 
-            // 2. Expanded Editor Panel for whichever card is active (SOUL or MEMORY)
+            // 2. Expanded Editor Panel ONLY when user clicks SOUL or MEMORY
             let rx = inner.x + 12.0;
             let rw = w - 24.0;
             match state.assistant_card {
-                AssistantCard::Soul => {
-                    let msg_h = if state.soul_msg.is_empty() { 0.0 } else { 20.0 };
+                Some(AssistantCard::Soul) => {
+                    let soul_path = store.soul_md_path();
+                    let soul_has_content = !state.soul_inp.text.trim().is_empty()
+                        || std::fs::metadata(&soul_path)
+                            .map(|m| m.len() > 0)
+                            .unwrap_or(false);
+                    let msg_h = if state.soul_msg.is_empty() { 0.0 } else { 18.0 };
                     let p_top = y;
-                    let p_h = 186.0 + msg_h;
+                    let p_h = 172.0 + msg_h;
                     draw_card_box(d2d, Rect::new(inner.x, p_top, w, p_h));
                     y += 10.0;
+
+                    let right_btns_w = if soul_has_content { 126.0 } else { 96.0 };
                     d2d.draw_text(
                         "SOUL.md · Kepribadian & Aturan AI",
-                        Rect::new(rx, y, rw - 80.0, 17.0),
-                        &TextStyle::default().size(12.0).semibold().color(Color::white(0.92)).vcenter(),
+                        Rect::new(rx, y + 1.0, (rw - right_btns_w - 8.0).max(80.0), 16.0),
+                        &TextStyle::default().size(12.0).semibold().color(Color::white(0.92)).vcenter().ellipsis(),
                     );
-                    y += 19.0;
                     d2d.draw_text(
-                        "Tulis gaya bahasa atau instruksi pribadi yang selalu diikuti asisten.",
-                        Rect::new(rx, y, rw, 15.0),
-                        &TextStyle::default().size(10.2).color(Color::white(0.48)).ellipsis(),
+                        "Tulis gaya bahasa atau instruksi pribadi asisten.",
+                        Rect::new(rx, y + 17.0, (rw - right_btns_w - 8.0).max(80.0), 14.0),
+                        &TextStyle::default().size(10.0).color(Color::white(0.46)).ellipsis(),
                     );
-                    y += 18.0;
+
+                    // Top-right controls: [Refresh (only if file/text non-empty)] [FileOutput Circle] [Simpan]
+                    let save_r = Rect::new(rx + rw - 66.0, y + 2.0, 66.0, 24.0);
+                    let open_r = Rect::new(save_r.x - 30.0, y + 2.0, 24.0, 24.0);
+                    if soul_has_content {
+                        let ref_r = Rect::new(open_r.x - 28.0, y + 2.0, 24.0, 24.0);
+                        d2d.fill_circle(ref_r.center_x(), ref_r.center_y(), 11.5, Color::white(0.065));
+                        if draw_icon_btn(
+                            d2d,
+                            hits,
+                            "set_soul_reload",
+                            ref_r,
+                            IconId::Refresh,
+                            12.0,
+                            Color::white(0.74),
+                            Color::white(0.15),
+                            Some("Muat ulang isi SOUL.md"),
+                            input,
+                        ) {
+                            let fresh = store.read_soul_md();
+                            state.soul_inp.set_text(&fresh);
+                            state.soul_date_str = format_mm_dd_yy_from_meta(&soul_path);
+                            state.soul_msg = "SOUL.md dimuat ulang.".to_string();
+                        }
+                    }
+
+                    d2d.fill_circle(open_r.center_x(), open_r.center_y(), 11.5, Color::white(0.065));
+                    if draw_icon_btn(
+                        d2d,
+                        hits,
+                        "set_soul_open",
+                        open_r,
+                        IconId::FileOutput,
+                        12.5,
+                        Color::white(0.76),
+                        Color::white(0.15),
+                        Some("Buka file SOUL.md"),
+                        input,
+                    ) {
+                        if !soul_path.exists() {
+                            let _ = store.write_soul_md(&state.soul_inp.text);
+                        }
+                        system::open_path_async(&soul_path.to_string_lossy());
+                    }
+
+                    let save_clicked = draw_primary_btn(
+                        d2d,
+                        hits,
+                        "set_soul_save",
+                        save_r,
+                        "Simpan",
+                        input,
+                    );
+
+                    y += 35.0;
                     state.soul_inp.multiline = true;
+                    state.soul_inp.top_align = true;
+                    state.soul_inp.enter_inserts_newline = true;
                     let soul_st = TextStyle::default()
                         .size(11.0)
                         .color(Color::white(0.92))
-                        .line_height(15.0);
-                    state.soul_inp.draw(
+                        .line_height(15.5);
+                    let soul_act = state.soul_inp.draw(
                         d2d,
                         hits,
                         "set_soul_md",
-                        Rect::new(rx, y, rw, 94.0),
+                        Rect::new(rx, y, rw, 114.0),
                         "Contoh: Selalu jawab ringkas, santai, pakai Bahasa Indonesia.",
                         false,
                         Some(soul_st),
                         input,
                     );
-                    y += 100.0;
-                    if draw_primary_btn(
-                        d2d,
-                        hits,
-                        "set_soul_save",
-                        Rect::new(rx, y, 114.0, 26.0),
-                        "Simpan SOUL",
-                        input,
-                    ) {
+                    if save_clicked || soul_act.submitted {
                         match store.write_soul_md(&state.soul_inp.text) {
                             Ok(p) => {
                                 state.soul_date_str = format_mm_dd_yy_from_meta(&p);
@@ -1357,38 +1569,7 @@ pub fn draw_settings(
                             Err(e) => state.soul_msg = e,
                         }
                     }
-                    if draw_pill_btn(
-                        d2d,
-                        hits,
-                        "set_soul_open",
-                        Rect::new(rx + 122.0, y + 1.0, 96.0, 24.0),
-                        "Buka File",
-                        false,
-                        None,
-                        input,
-                    ) {
-                        let p = store.soul_md_path();
-                        if !p.exists() {
-                            let _ = store.write_soul_md(&state.soul_inp.text);
-                        }
-                        system::open_path_async(&p.to_string_lossy());
-                    }
-                    if draw_pill_btn(
-                        d2d,
-                        hits,
-                        "set_soul_reload",
-                        Rect::new(rx + 226.0, y + 1.0, 96.0, 24.0),
-                        "Muat Ulang",
-                        false,
-                        None,
-                        input,
-                    ) {
-                        let fresh = store.read_soul_md();
-                        state.soul_inp.set_text(&fresh);
-                        state.soul_date_str = format_mm_dd_yy_from_meta(&store.soul_md_path());
-                        state.soul_msg = "SOUL.md dimuat ulang.".to_string();
-                    }
-                    y += 30.0;
+                    y += 120.0;
                     if !state.soul_msg.is_empty() {
                         d2d.draw_text(
                             &state.soul_msg,
@@ -1398,171 +1579,383 @@ pub fn draw_settings(
                     }
                     y = p_top + p_h + 14.0;
                 }
-                AssistantCard::Memory => {
-                    const CATS: [&str; 4] = ["profil", "preferensi", "proyek", "umum"];
-                    let cur_cat = CATS[state.mem_cat_idx % CATS.len()];
-                    let shown_items: Vec<AiMemoryEntry> = state.mem_items.iter().take(6).cloned().collect();
+                Some(AssistantCard::Memory) => {
+                    const MEM_CATS: [(&str, &str, Color); 4] = [
+                        ("umum", "Umum", Color::rgb(59, 130, 246)),
+                        ("profil", "Profil", Color::rgb(168, 85, 247)),
+                        ("preferensi", "Preferensi", Color::rgb(236, 72, 153)),
+                        ("proyek", "Proyek", Color::rgb(245, 158, 11)),
+                    ];
+                    let cat_color = |raw: &str| -> (&str, Color) {
+                        for &(k, lbl, col) in &MEM_CATS {
+                            if raw.trim().eq_ignore_ascii_case(k) {
+                                return (lbl, col);
+                            }
+                        }
+                        ("Umum", Color::rgb(59, 130, 246))
+                    };
+
+                    state.mem_fact_inp.multiline = true;
+                    state.mem_fact_inp.top_align = true;
+                    state.mem_fact_inp.enter_inserts_newline = false;
+                    let mem_inp_st = TextStyle::default()
+                        .size(11.0)
+                        .color(Color::white(0.92))
+                        .line_height(15.5);
+                    let mem_inp_h = state.mem_fact_inp.measure_composer_height(
+                        d2d,
+                        rw,
+                        10.0,
+                        10.0,
+                        &mem_inp_st,
+                        34.0,
+                        108.0,
+                    );
+
+                    let shown_items: Vec<AiMemoryEntry> =
+                        state.mem_items.iter().take(8).cloned().collect();
+                    let subbar_h = if shown_items.is_empty() { 0.0 } else { 24.0 };
                     let list_h = if shown_items.is_empty() {
-                        34.0
+                        30.0
                     } else {
-                        shown_items.len() as f32 * 30.0
+                        shown_items.len() as f32 * 31.0
                     };
                     let msg_h = if state.mem_msg.is_empty() { 0.0 } else { 18.0 };
-                    let footer_h = if state.mem_items.is_empty() { 0.0 } else { 28.0 };
                     let p_top = y;
-                    let p_h = 84.0 + list_h + footer_h + msg_h;
+                    let p_h = 46.0 + mem_inp_h + 8.0 + subbar_h + list_h + msg_h + 10.0;
                     draw_card_box(d2d, Rect::new(inner.x, p_top, w, p_h));
                     y += 10.0;
-                    d2d.draw_text(
-                        "MEMORY · Ingatan Jangka Panjang Asisten",
-                        Rect::new(rx, y, rw - 70.0, 17.0),
-                        &TextStyle::default().size(12.0).semibold().color(Color::white(0.92)).vcenter(),
-                    );
-                    y += 18.0;
-                    d2d.draw_text(
-                        "Fakta tentang kamu (nama, proyek, kebiasaan) agar AI selalu ingat.",
-                        Rect::new(rx, y, rw, 15.0),
-                        &TextStyle::default().size(10.2).color(Color::white(0.48)).ellipsis(),
-                    );
-                    y += 20.0;
 
-                    let cat_w = 80.0;
-                    let add_w = 72.0;
-                    let inp_w = (rw - cat_w - add_w - 12.0).max(110.0);
-                    let mem_act = state.mem_fact_inp.draw(
-                        d2d,
-                        hits,
-                        "set_mem_inp",
-                        Rect::new(rx, y, inp_w, 26.0),
-                        "Tambah fakta, misal: Nama saya Raka, kuliah Teknik Informatika",
-                        false,
-                        None,
-                        input,
+                    let is_edit_mode = state.mem_editing_id.is_some();
+                    let cur_cat_idx = state.mem_cat_idx % MEM_CATS.len();
+                    let cur_cat = MEM_CATS[cur_cat_idx].0;
+
+                    let title_x = rx;
+                    d2d.draw_text(
+                        "MEMORY",
+                        Rect::new(title_x, y + 2.0, 74.0, 20.0),
+                        &TextStyle::default().size(12.5).semibold().color(Color::white(0.94)).vcenter(),
                     );
-                    if draw_pill_btn(
-                        d2d,
-                        hits,
-                        "set_mem_cat",
-                        Rect::new(rx + inp_w + 6.0, y + 1.0, cat_w, 24.0),
-                        cur_cat,
-                        false,
-                        None,
-                        input,
-                    ) {
-                        state.mem_cat_idx = (state.mem_cat_idx + 1) % CATS.len();
+                    if is_edit_mode {
+                        let badge_r = Rect::new(title_x + 70.0, y + 3.0, 62.0, 18.0);
+                        d2d.fill_rounded_rect(badge_r, 9.0, Color::rgba(59, 130, 246, 0.22));
+                        d2d.draw_text(
+                            "Edit ×",
+                            badge_r,
+                            &TextStyle::default()
+                                .size(9.5)
+                                .semibold()
+                                .color(Color::rgb(147, 197, 253))
+                                .center()
+                                .vcenter(),
+                        );
+                        let eh = hits.register(
+                            "set_mem_cancel_edit",
+                            badge_r,
+                            CursorKind::Pointer,
+                            Some("Batal edit memori".to_string()),
+                            input,
+                        );
+                        if eh.clicked {
+                            state.mem_editing_id = None;
+                            state.mem_fact_inp.clear();
+                        }
                     }
+
+                    // Top-right: Colored category dots (expand to pill on click/hover) + [Simpan] button
+                    let save_lbl = if is_edit_mode { "Update" } else { "Simpan" };
+                    let save_r = Rect::new(rx + rw - 66.0, y, 66.0, 24.0);
                     let add_mem_clicked = draw_primary_btn(
                         d2d,
                         hits,
                         "set_mem_add",
-                        Rect::new(rx + inp_w + cat_w + 12.0, y, add_w, 26.0),
-                        "+ Simpan",
+                        save_r,
+                        save_lbl,
+                        input,
+                    );
+
+                    // Lay out colored grouping dots / pills right-to-left beside Simpan
+                    let mut chip_widths = [18.0f32; 4];
+                    for (ci, (_, clbl, _)) in MEM_CATS.iter().enumerate() {
+                        let active = ci == cur_cat_idx;
+                        let hovered = state.mem_cat_hovered == Some(ci);
+                        if active || hovered {
+                            let (tw, _) = d2d.measure_text(
+                                clbl,
+                                90.0,
+                                &TextStyle::default().size(9.5).semibold(),
+                            );
+                            chip_widths[ci] = (tw + 20.0).max(46.0);
+                        }
+                    }
+                    let mut cx_right = save_r.x - 8.0;
+                    let mut chip_rects = [Rect::default(); 4];
+                    for ci in (0..MEM_CATS.len()).rev() {
+                        let cw = chip_widths[ci];
+                        cx_right -= cw;
+                        chip_rects[ci] = Rect::new(cx_right, y + 1.0, cw, 22.0);
+                        cx_right -= 4.0;
+                    }
+                    let mut next_cat_hov = None;
+                    for (ci, (_, clbl, ccol)) in MEM_CATS.iter().enumerate() {
+                        let cr = chip_rects[ci];
+                        let ch = hits.register(
+                            &format!("set_mem_cat_{}", ci),
+                            cr,
+                            CursorKind::Pointer,
+                            Some(format!("Kategori: {}", clbl)),
+                            input,
+                        );
+                        if ch.hovered {
+                            next_cat_hov = Some(ci);
+                        }
+                        let active = ci == cur_cat_idx;
+                        let hovered = state.mem_cat_hovered == Some(ci) || ch.hovered;
+                        if active || hovered {
+                            d2d.fill_rounded_rect(
+                                cr,
+                                11.0,
+                                ccol.with_alpha(if active { 0.22 } else { 0.14 }),
+                            );
+                            d2d.stroke_rounded_rect(
+                                cr,
+                                11.0,
+                                1.0,
+                                ccol.with_alpha(if active { 0.65 } else { 0.36 }),
+                            );
+                            d2d.fill_circle(cr.x + 9.0, cr.center_y(), 3.2, *ccol);
+                            d2d.draw_text(
+                                clbl,
+                                Rect::new(cr.x + 15.0, cr.y, (cr.w - 19.0).max(16.0), cr.h),
+                                &TextStyle::default()
+                                    .size(9.5)
+                                    .semibold()
+                                    .color(ccol.lerp(Color::white(1.0), 0.55))
+                                    .vcenter(),
+                            );
+                        } else {
+                            d2d.fill_circle(cr.center_x(), cr.center_y(), 4.2, ccol.with_alpha(0.88));
+                        }
+                        if ch.clicked {
+                            state.mem_cat_idx = ci;
+                        }
+                    }
+                    state.mem_cat_hovered = next_cat_hov;
+
+                    y += 32.0;
+
+                    // Expanding multiline Memory input (Shift+Enter grows box, Enter saves)
+                    let mem_act = state.mem_fact_inp.draw(
+                        d2d,
+                        hits,
+                        "set_mem_inp",
+                        Rect::new(rx, y, rw, mem_inp_h),
+                        "Tambah fakta... (Enter simpan, Shift+Enter baris baru)",
+                        false,
+                        Some(mem_inp_st),
                         input,
                     );
                     if add_mem_clicked || mem_act.submitted {
                         let fact = state.mem_fact_inp.text.trim().to_string();
                         if !fact.is_empty() {
-                            let saved = memory::save(store, Some(ui), &fact, cur_cat);
+                            if let Some(edit_id) = state.mem_editing_id.take() {
+                                let upd = memory::update(store, Some(ui), &edit_id, &fact, cur_cat);
+                                state.mem_msg = if upd.is_some() {
+                                    "Memori diperbarui ✓".to_string()
+                                } else {
+                                    "Gagal memperbarui memori.".to_string()
+                                };
+                            } else {
+                                let saved = memory::save(store, Some(ui), &fact, cur_cat);
+                                state.mem_msg = if saved.is_some() {
+                                    "Memori tersimpan ✓".to_string()
+                                } else {
+                                    "Gagal menyimpan memori.".to_string()
+                                };
+                            }
                             state.mem_fact_inp.clear();
                             state.mem_items = memory::load(store);
-                            state.mem_msg = if saved.is_some() {
-                                "Memori tersimpan ✓".to_string()
-                            } else {
-                                "Gagal menyimpan memori.".to_string()
-                            };
                         }
                     }
-                    y += 34.0;
+                    y += mem_inp_h + 8.0;
 
                     if shown_items.is_empty() {
                         d2d.draw_text(
-                            "Belum ada memori tersimpan. Tambahkan di atas atau minta lewat chat AI.",
+                            "Belum ada memori tersimpan. Tulis fakta di atas atau lewat chat AI.",
                             Rect::new(rx, y, rw, 24.0),
                             &TextStyle::default().size(10.5).color(Color::white(0.42)).vcenter().ellipsis(),
                         );
                         y += 30.0;
                     } else {
+                        // Compact count + minimalist Trash all icon button
+                        d2d.draw_text(
+                            &format!("{} tersimpan", state.mem_items.len()),
+                            Rect::new(rx + 2.0, y, rw - 32.0, 18.0),
+                            &TextStyle::default().size(9.8).color(Color::white(0.44)).vcenter(),
+                        );
+                        let clr_r = Rect::new(rx + rw - 22.0, y - 1.0, 20.0, 20.0);
+                        d2d.fill_circle(clr_r.center_x(), clr_r.center_y(), 9.5, Color::white(0.05));
+                        if draw_icon_btn(
+                            d2d,
+                            hits,
+                            "set_mem_clear",
+                            clr_r,
+                            IconId::Trash,
+                            11.0,
+                            Color::white(0.54),
+                            Color::rgba(239, 68, 68, 0.24),
+                            Some("Hapus semua memori"),
+                            input,
+                        ) {
+                            memory::clear(store, Some(ui));
+                            state.mem_items.clear();
+                            state.mem_editing_id = None;
+                            state.mem_fact_inp.clear();
+                            state.mem_msg = "Semua memori dibersihkan.".to_string();
+                        }
+                        y += subbar_h;
+
                         for (mi, item) in shown_items.iter().enumerate() {
-                            let row_r = Rect::new(rx, y, rw, 26.0);
-                            d2d.fill_rounded_rect(row_r, 8.0, Color::white(0.035));
-                            let cat_pill = Rect::new(row_r.x + 6.0, row_r.center_y() - 8.5, 62.0, 17.0);
-                            d2d.fill_rounded_rect(cat_pill, 6.0, Color::white(0.08));
-                            d2d.draw_text(
-                                &item.category,
-                                cat_pill,
-                                &TextStyle::default()
-                                    .size(9.0)
-                                    .semibold()
-                                    .color(Color::white(0.76))
-                                    .center()
-                                    .vcenter()
-                                    .ellipsis(),
+                            let row_r = Rect::new(rx, y, rw, 27.0);
+                            let is_editing =
+                                state.mem_editing_id.as_deref() == Some(item.id.as_str());
+                            let row_hov = row_r.contains(input.mouse_x, input.mouse_y);
+                            let (cat_lbl, cat_col) = cat_color(&item.category);
+                            d2d.fill_rounded_rect(
+                                row_r,
+                                8.0,
+                                if is_editing {
+                                    cat_col.with_alpha(0.12)
+                                } else if row_hov {
+                                    Color::white(0.065)
+                                } else {
+                                    Color::white(0.032)
+                                },
                             );
+                            if is_editing {
+                                d2d.stroke_rounded_rect(row_r, 8.0, 1.0, cat_col.with_alpha(0.45));
+                            }
+
+                            let text_x = if row_hov || is_editing {
+                                let (cw_lbl, _) = d2d.measure_text(
+                                    cat_lbl,
+                                    80.0,
+                                    &TextStyle::default().size(9.0).semibold(),
+                                );
+                                let pill_w = (cw_lbl + 14.0).clamp(44.0, 74.0);
+                                let cat_pill = Rect::new(row_r.x + 6.0, row_r.center_y() - 8.5, pill_w, 17.0);
+                                d2d.fill_rounded_rect(cat_pill, 8.5, cat_col.with_alpha(0.18));
+                                d2d.stroke_rounded_rect(cat_pill, 8.5, 1.0, cat_col.with_alpha(0.44));
+                                d2d.draw_text(
+                                    cat_lbl,
+                                    cat_pill,
+                                    &TextStyle::default()
+                                        .size(9.0)
+                                        .semibold()
+                                        .color(cat_col.lerp(Color::white(1.0), 0.55))
+                                        .center()
+                                        .vcenter()
+                                        .ellipsis(),
+                                );
+                                cat_pill.right() + 8.0
+                            } else {
+                                d2d.fill_circle(row_r.x + 12.0, row_r.center_y(), 3.6, cat_col);
+                                row_r.x + 23.0
+                            };
+
+                            let action_reserve = if row_hov || is_editing { 46.0 } else { 10.0 };
+                            let single_line_fact = item.fact.replace('\n', " · ");
                             d2d.draw_text(
-                                &item.fact,
-                                Rect::new(cat_pill.right() + 8.0, row_r.y, (row_r.w - 102.0).max(60.0), row_r.h),
+                                &single_line_fact,
+                                Rect::new(
+                                    text_x,
+                                    row_r.y,
+                                    (row_r.right() - action_reserve - text_x).max(40.0),
+                                    row_r.h,
+                                ),
                                 &TextStyle::default()
                                     .size(10.8)
                                     .color(Color::white(0.88))
                                     .vcenter()
                                     .ellipsis(),
                             );
-                            let del_r = Rect::new(row_r.right() - 24.0, row_r.center_y() - 9.0, 18.0, 18.0);
-                            let dh = hits.register(
-                                &format!("set_mem_del_{}", mi),
-                                del_r,
-                                CursorKind::Pointer,
-                                Some("Hapus memori ini".to_string()),
-                                input,
-                            );
-                            if dh.hovered {
-                                d2d.fill_circle(del_r.center_x(), del_r.center_y(), 8.5, Color::rgba(239, 68, 68, 0.22));
+
+                            if row_hov || is_editing {
+                                let edit_r = Rect::new(row_r.right() - 44.0, row_r.center_y() - 9.0, 18.0, 18.0);
+                                if draw_icon_btn(
+                                    d2d,
+                                    hits,
+                                    &format!("set_mem_edit_{}", mi),
+                                    edit_r,
+                                    IconId::Edit,
+                                    11.0,
+                                    if is_editing {
+                                        cat_col.lerp(Color::white(1.0), 0.45)
+                                    } else {
+                                        Color::white(0.60)
+                                    },
+                                    cat_col.with_alpha(0.22),
+                                    Some("Edit memori ini"),
+                                    input,
+                                ) {
+                                    state.mem_editing_id = Some(item.id.clone());
+                                    state.mem_fact_inp.set_text(&item.fact);
+                                    if let Some(ci) = MEM_CATS
+                                        .iter()
+                                        .position(|&(k, _, _)| k.eq_ignore_ascii_case(&item.category))
+                                    {
+                                        state.mem_cat_idx = ci;
+                                    }
+                                    hits.focused_input = Some("input:set_mem_inp".to_string());
+                                }
+
+                                let del_r = Rect::new(row_r.right() - 22.0, row_r.center_y() - 9.0, 18.0, 18.0);
+                                let dh = hits.register(
+                                    &format!("set_mem_del_{}", mi),
+                                    del_r,
+                                    CursorKind::Pointer,
+                                    Some("Hapus memori ini".to_string()),
+                                    input,
+                                );
+                                if dh.hovered {
+                                    d2d.fill_circle(del_r.center_x(), del_r.center_y(), 8.5, Color::rgba(239, 68, 68, 0.22));
+                                }
+                                d2d.draw_text(
+                                    "×",
+                                    del_r,
+                                    &TextStyle::default()
+                                        .size(12.5)
+                                        .color(if dh.hovered { Color::rgb(248, 113, 113) } else { Color::white(0.45) })
+                                        .center()
+                                        .vcenter(),
+                                );
+                                if dh.clicked {
+                                    if state.mem_editing_id.as_deref() == Some(item.id.as_str()) {
+                                        state.mem_editing_id = None;
+                                        state.mem_fact_inp.clear();
+                                    }
+                                    let removed = memory::delete(store, Some(ui), &item.id);
+                                    state.mem_items = memory::load(store);
+                                    state.mem_msg = if removed > 0 {
+                                        "Memori dihapus.".to_string()
+                                    } else {
+                                        String::new()
+                                    };
+                                }
                             }
-                            d2d.draw_text(
-                                "×",
-                                del_r,
-                                &TextStyle::default()
-                                    .size(12.5)
-                                    .color(if dh.hovered { Color::rgb(248, 113, 113) } else { Color::white(0.45) })
-                                    .center()
-                                    .vcenter(),
-                            );
-                            if dh.clicked {
-                                let removed = memory::delete(store, Some(ui), &item.id);
-                                state.mem_items = memory::load(store);
-                                state.mem_msg = if removed > 0 {
-                                    "Memori dihapus.".to_string()
-                                } else {
-                                    String::new()
-                                };
-                            }
-                            y += 30.0;
+                            y += 31.0;
                         }
-                        if draw_pill_btn(
-                            d2d,
-                            hits,
-                            "set_mem_clear",
-                            Rect::new(rx + rw - 112.0, y, 112.0, 22.0),
-                            "Hapus Semua",
-                            false,
-                            None,
-                            input,
-                        ) {
-                            memory::clear(store, Some(ui));
-                            state.mem_items.clear();
-                            state.mem_msg = "Semua memori dibersihkan.".to_string();
-                        }
-                        y += footer_h;
                     }
                     if !state.mem_msg.is_empty() {
                         d2d.draw_text(
                             &state.mem_msg,
-                            Rect::new(rx, y, rw, 16.0),
+                            Rect::new(rx, y + 2.0, rw, 16.0),
                             &TextStyle::default().size(10.0).color(Color::rgb(134, 211, 174)).ellipsis(),
                         );
                     }
                     y = p_top + p_h + 14.0;
                 }
+                None => {}
             }
 
             // 3. Redesigned User-Friendly AI API Key & Model Card
@@ -1633,6 +2026,33 @@ pub fn draw_settings(
             draw_card_box(d2d, Rect::new(inner.x, card_top, w, card_h));
             y += 10.0;
 
+            // Active Routing Priority row FIRST (above provider tabs)
+            let prio_seg_w = 248.0_f32.min((rw * 0.66).max(160.0));
+            let prio_lbl_w = (rw - prio_seg_w - 8.0).max(60.0);
+            d2d.draw_text(
+                "Prioritas Utama",
+                Rect::new(rx, y, prio_lbl_w, 26.0),
+                &TextStyle::default().size(11.0).medium().color(Color::white(0.76)).vcenter(),
+            );
+            if let Some(prio) = draw_segmented(
+                d2d,
+                hits,
+                "set_ai_prio",
+                Rect::new(rx + rw - prio_seg_w, y, prio_seg_w, 24.0),
+                &[
+                    ("auto", "Auto"),
+                    ("gemini", "Gemini"),
+                    ("openai", "OpenAI"),
+                    ("router", "Router"),
+                ],
+                &settings.dn_ai_primary_provider,
+                None,
+                input,
+            ) {
+                patch_str(store, ui, "dnAiPrimaryProvider", &prio);
+            }
+            y += 32.0;
+
             // Provider Switcher Tabs — quiet monochrome surface with authentic brand marks
             let p_tabs: [(usize, IconId, &str); 3] = [
                 (0, IconId::LogoGemini, "Gemini API"),
@@ -1695,34 +2115,7 @@ pub fn draw_settings(
                     state.model_custom_mode = false;
                 }
             }
-            y += 38.0;
-
-            // Active Priority row
-            let prio_seg_w = 248.0_f32.min((rw * 0.66).max(160.0));
-            let prio_lbl_w = (rw - prio_seg_w - 8.0).max(60.0);
-            d2d.draw_text(
-                "Prioritas Utama",
-                Rect::new(rx, y, prio_lbl_w, 26.0),
-                &TextStyle::default().size(11.0).medium().color(Color::white(0.76)).vcenter(),
-            );
-            if let Some(prio) = draw_segmented(
-                d2d,
-                hits,
-                "set_ai_prio",
-                Rect::new(rx + rw - prio_seg_w, y, prio_seg_w, 24.0),
-                &[
-                    ("auto", "Auto"),
-                    ("gemini", "Gemini"),
-                    ("openai", "OpenAI"),
-                    ("router", "Router"),
-                ],
-                &settings.dn_ai_primary_provider,
-                None,
-                input,
-            ) {
-                patch_str(store, ui, "dnAiPrimaryProvider", &prio);
-            }
-            y += 34.0;
+            y += 40.0;
             d2d.draw_line(rx, y, rx + rw, y, 1.0, Color::white(0.06));
             y += 10.0;
 
@@ -2477,8 +2870,8 @@ pub fn draw_settings(
                 d2d,
                 hits,
                 "set_rescan_tts",
-                Rect::new(inner.x + 228.0, y + 10.0, 134.0, 24.0),
-                tr_s("Rescan Local TTS", "Scan Ulang TTS"),
+                Rect::new(inner.x + 228.0, y + 10.0, 82.0, 24.0),
+                tr_s("Scan TTS", "Scan TTS"),
                 false,
                 None,
                 input,
@@ -2493,6 +2886,28 @@ pub fn draw_settings(
                         count,
                         message: format!("Ditemukan {} model TTS lokal (Supertonic/Kokoro/Piper).", count),
                     });
+                });
+            }
+            let lt_pick_r = Rect::new(inner.x + 316.0, y + 10.0, 24.0, 24.0);
+            d2d.fill_circle(lt_pick_r.center_x(), lt_pick_r.center_y(), 11.5, Color::white(0.065));
+            if draw_icon_btn(
+                d2d,
+                hits,
+                "set_voice_lt_pick",
+                lt_pick_r,
+                IconId::Folder,
+                12.0,
+                Color::white(0.76),
+                Color::white(0.15),
+                Some(tr_s("Select custom Local TTS folder", "Pilih folder model TTS lokal")),
+                input,
+            ) {
+                let owner = ui.get_hwnd();
+                let u = ui.clone();
+                std::thread::spawn(move || {
+                    if let Some(dir) = system::pick_folder_dialog(owner, "Pilih Folder Model Local TTS") {
+                        u.send(UiEvent::LocalTtsDirPicked(dir));
+                    }
                 });
             }
 
@@ -3907,41 +4322,76 @@ pub fn draw_settings(
             }
             y = hk_top + hk_h + 14.0;
 
-            // 3. Local Neural TTS Models Discovery & Custom Folder
-            y = group_label(d2d, inner.x, y, w, "Local Neural TTS (Supertonic-3 / Kokoro / Piper)");
+            // 3. Compact Minimalist Local Neural TTS Discovery & Optional Folder Path
+            y = group_label(d2d, inner.x, y, w, "Local Neural TTS");
             let lt_top = y;
             let local_cnt = voice_mgr
                 .voice_infos()
                 .iter()
                 .filter(|v| v.is_local_neural())
                 .count();
-            let lt_msg_h = if state.local_tts_msg.is_empty() { 0.0 } else { 20.0 };
-            let lt_h = 104.0 + lt_msg_h;
+            let base_h = 46.0;
+            let path_h = if state.local_tts_path_open { 36.0 } else { 0.0 };
+            let lt_msg_h = if state.local_tts_msg.is_empty() { 0.0 } else { 18.0 };
+            let lt_h = base_h + path_h + lt_msg_h;
             draw_card_box(d2d, Rect::new(inner.x, lt_top, w, lt_h));
+
+            let has_custom_dir = !state.local_tts_dir_inp.text.trim().is_empty();
+            let dir_short = std::path::Path::new(state.local_tts_dir_inp.text.trim())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(state.local_tts_dir_inp.text.trim());
+            let lt_sub = if has_custom_dir && !dir_short.is_empty() {
+                format!("{} model terdeteksi · {}", local_cnt, dir_short)
+            } else {
+                format!("{} model terdeteksi (Supertonic / Kokoro / Piper)", local_cnt)
+            };
+            let btn_scan_r = Rect::new(rx + rw - 60.0, y + 11.0, 60.0, 24.0);
+            let btn_path_r = Rect::new(btn_scan_r.x - 30.0, y + 11.0, 24.0, 24.0);
+            let lbl_max_w = (btn_path_r.x - rx - 8.0).max(80.0);
+
             d2d.draw_text(
-                &format!(
-                    "{} model TTS lokal terdeteksi otomatis (OpenBot Supertonic-3, AppData, Kokoro, Piper)",
-                    local_cnt
-                ),
-                Rect::new(rx, y + 8.0, rw, 18.0),
-                &TextStyle::default().size(11.0).color(Color::white(0.84)).vcenter().ellipsis(),
+                "Supertonic-3 / Kokoro / Piper",
+                Rect::new(rx, y + 6.0, lbl_max_w, 16.0),
+                &TextStyle::default().size(11.8).medium().color(Color::white(0.92)).vcenter().ellipsis(),
             );
-            y += 32.0;
-            d2d.draw_text("Custom Folder", Rect::new(rx, y, 96.0, 24.0), &TextStyle::default().size(11.0).color(Color::white(0.72)).vcenter());
-            state.local_tts_dir_inp.draw(d2d, hits, "set_lt_dir", Rect::new(rx + 100.0, y, rw - 100.0, 25.0), "Opsional: folder tambahan berisi Kokoro / Piper / Supertonic", false, None, input);
-            y += 34.0;
+            d2d.draw_text(
+                &lt_sub,
+                Rect::new(rx, y + 23.0, lbl_max_w, 15.0),
+                &TextStyle::default().size(10.0).color(Color::white(0.46)).vcenter().ellipsis(),
+            );
+
+            d2d.fill_circle(
+                btn_path_r.center_x(),
+                btn_path_r.center_y(),
+                11.5,
+                Color::white(if state.local_tts_path_open { 0.16 } else { 0.065 }),
+            );
+            if draw_icon_btn(
+                d2d,
+                hits,
+                "set_lt_toggle_path",
+                btn_path_r,
+                IconId::Folder,
+                12.0,
+                Color::white(if state.local_tts_path_open { 0.96 } else { 0.68 }),
+                Color::white(0.15),
+                Some(tr_s("Custom TTS folder path", "Atur path folder TTS")),
+                input,
+            ) {
+                state.local_tts_path_open = !state.local_tts_path_open;
+            }
             if draw_pill_btn(
                 d2d,
                 hits,
                 "set_lt_rescan",
-                Rect::new(rx, y, 162.0, 24.0),
-                "Save & Rescan Models",
+                btn_scan_r,
+                "Scan",
                 false,
                 None,
                 input,
             ) {
                 let dir = state.local_tts_dir_inp.text.trim().to_string();
-                patch_str(store, ui, "localTtsDir", &dir);
                 let vm = Arc::clone(voice_mgr);
                 let u = ui.clone();
                 rt.spawn_blocking(move || {
@@ -3949,16 +4399,80 @@ pub fn draw_settings(
                     let count = vm.rescan_local_tts();
                     u.send(UiEvent::LocalTtsRescanned {
                         count,
-                        message: format!("Scan selesai: {} model TTS lokal aktif di dropdown Voice.", count),
+                        message: format!("Scan selesai: {} model TTS lokal ditemukan.", count),
                     });
                 });
             }
-            y += 30.0;
+            y += base_h;
+
+            if state.local_tts_path_open {
+                d2d.draw_line(rx, y, rx + rw, y, 1.0, Color::white(0.06));
+                let save_r = Rect::new(rx + rw - 54.0, y + 6.0, 54.0, 24.0);
+                let brw_r = Rect::new(save_r.x - 28.0, y + 6.0, 24.0, 24.0);
+                let inp_w = (brw_r.x - rx - 6.0).max(80.0);
+                let inp_act = state.local_tts_dir_inp.draw(
+                    d2d,
+                    hits,
+                    "set_lt_dir",
+                    Rect::new(rx, y + 6.0, inp_w, 24.0),
+                    "Path folder tambahan (C:\\...)",
+                    false,
+                    None,
+                    input,
+                );
+                d2d.fill_circle(brw_r.center_x(), brw_r.center_y(), 11.5, Color::white(0.065));
+                if draw_icon_btn(
+                    d2d,
+                    hits,
+                    "set_lt_browse",
+                    brw_r,
+                    IconId::FolderOpen,
+                    12.0,
+                    Color::white(0.78),
+                    Color::white(0.15),
+                    Some(tr_s("Browse folder", "Pilih folder")),
+                    input,
+                ) {
+                    let owner = ui.get_hwnd();
+                    let u = ui.clone();
+                    std::thread::spawn(move || {
+                        if let Some(dir) = system::pick_folder_dialog(owner, "Pilih Folder Model Local TTS") {
+                            u.send(UiEvent::LocalTtsDirPicked(dir));
+                        }
+                    });
+                }
+                if draw_pill_btn(
+                    d2d,
+                    hits,
+                    "set_lt_save",
+                    save_r,
+                    "Save",
+                    false,
+                    Some(accent),
+                    input,
+                ) || inp_act.submitted
+                {
+                    let dir = state.local_tts_dir_inp.text.trim().to_string();
+                    patch_str(store, ui, "localTtsDir", &dir);
+                    let vm = Arc::clone(voice_mgr);
+                    let u = ui.clone();
+                    rt.spawn_blocking(move || {
+                        crate::voice::local_tts::set_custom_tts_dir(&dir);
+                        let count = vm.rescan_local_tts();
+                        u.send(UiEvent::LocalTtsRescanned {
+                            count,
+                            message: format!("Folder disimpan & scan selesai: {} model lokal.", count),
+                        });
+                    });
+                }
+                y += path_h;
+            }
+
             if !state.local_tts_msg.is_empty() {
                 d2d.draw_text(
                     &state.local_tts_msg,
-                    Rect::new(rx, y, rw, 18.0),
-                    &TextStyle::default().size(10.5).color(Color::rgb(125, 211, 252)).ellipsis(),
+                    Rect::new(rx, y, rw, 16.0),
+                    &TextStyle::default().size(10.0).color(Color::rgb(125, 211, 252)).ellipsis(),
                 );
             }
             y = lt_top + lt_h + 14.0;
@@ -4235,8 +4749,8 @@ pub fn draw_settings(
             if state.displays.is_empty() {
                 state.displays = display::get_displays_info();
             }
-            let has_multi_disp = state.displays.len() > 1;
-            let sys_h = 38.0 + 48.0 * 3.0 + if has_multi_disp { 40.0 } else { 0.0 };
+            let disp_row_h = 68.0;
+            let sys_h = 38.0 + 48.0 * 3.0 + disp_row_h;
             draw_card_box(d2d, Rect::new(inner.x, y, w, sys_h));
 
             let row0 = Rect::new(inner.x, y, w, 38.0);
@@ -4306,39 +4820,183 @@ pub fn draw_settings(
                 }
                 y += 48.0;
             }
-            if has_multi_disp {
-                d2d.draw_line(inner.x + 12.0, y, inner.x + w - 12.0, y, 1.0, Color::white(0.06));
-                d2d.draw_text(
-                    "Display",
-                    Rect::new(inner.x + 12.0, y, 90.0, 40.0),
-                    &TextStyle::default().size(12.0).medium().color(Color::white(0.92)).vcenter(),
-                );
-                let mut dx = inner.x + 110.0;
-                for (i, mon) in state.displays.iter().take(4).enumerate() {
-                    let lbl = if mon.is_primary {
-                        format!("Primary {}", i + 1)
-                    } else {
-                        format!("Display {}", i + 1)
-                    };
-                    let act = settings.selected_display_id == mon.id
-                        || (settings.selected_display_id == "primary" && mon.is_primary);
-                    if draw_pill_btn(
-                        d2d,
-                        hits,
-                        &format!("set_disp_{}", i),
-                        Rect::new(dx, y + 8.0, 74.0, 24.0),
-                        &lbl,
-                        act,
-                        Some(accent),
-                        input,
-                    ) {
-                        patch_str(store, ui, "selectedDisplayId", &mon.id);
-                        display::sync_notch_window(ui.get_hwnd(), store);
-                    }
-                    dx += 78.0;
+            // Always-visible Multi-Display & Follow-Cursor selector row
+            d2d.draw_line(inner.x + 12.0, y, inner.x + w - 12.0, y, 1.0, Color::white(0.06));
+            d2d.draw_text(
+                tr_s("Display", "Layar & Multi-Display"),
+                Rect::new(inner.x + 12.0, y + 6.0, 150.0, 22.0),
+                &TextStyle::default()
+                    .size(12.0)
+                    .medium()
+                    .color(Color::white(0.92))
+                    .vcenter(),
+            );
+            let disp_summary = if state.displays.len() <= 1 {
+                if let Some(m0) = state.displays.first() {
+                    format!(
+                        "{} · {}×{} ({:.0}%)",
+                        tr_s("1 screen", "1 layar"),
+                        m0.width,
+                        m0.height,
+                        m0.scale_factor * 100.0
+                    )
+                } else {
+                    tr_s("Primary display", "Layar utama").to_string()
                 }
-                y += 40.0;
+            } else {
+                format!(
+                    "{} {}",
+                    state.displays.len(),
+                    tr_s("screens detected", "layar terdeteksi")
+                )
+            };
+            d2d.draw_text(
+                &disp_summary,
+                Rect::new(inner.x + 160.0, y + 6.0, (w - 196.0).max(60.0), 22.0),
+                &TextStyle::default()
+                    .size(10.5)
+                    .color(Color::white(0.46))
+                    .right()
+                    .vcenter()
+                    .ellipsis(),
+            );
+            let disp_ref_r = Rect::new(inner.x + w - 32.0, y + 7.0, 20.0, 20.0);
+            if draw_icon_btn(
+                d2d,
+                hits,
+                "set_disp_refresh",
+                disp_ref_r,
+                IconId::Refresh,
+                11.5,
+                Color::white(0.62),
+                Color::white(0.09),
+                Some(tr_s("Rescan connected displays", "Deteksi ulang layar terhubung")),
+                input,
+            ) {
+                state.displays = display::get_displays_info();
             }
+
+            let pill_y = y + 34.0;
+            let mut dx = inner.x + 12.0;
+            let max_dx = inner.x + w - 12.0;
+
+            let draw_disp_pill = |d2d: &mut D2dEngine,
+                                  hits: &mut HitRegistry,
+                                  id: &str,
+                                  rect: Rect,
+                                  label: &str,
+                                  active: bool,
+                                  tip: String|
+             -> bool {
+                let h = hits.register(id, rect, CursorKind::Pointer, Some(tip), input);
+                let bg = if active {
+                    accent.with_alpha(if h.hovered { 0.28 } else { 0.20 })
+                } else if h.hovered {
+                    Color::white(0.11)
+                } else {
+                    Color::white(0.055)
+                };
+                let bd = if active {
+                    accent.with_alpha(0.50)
+                } else {
+                    Color::white(0.09)
+                };
+                let fg = if active {
+                    Color::white(0.96)
+                } else if h.hovered {
+                    Color::white(0.90)
+                } else {
+                    Color::white(0.68)
+                };
+                d2d.fill_rounded_rect(rect, 11.5, bg);
+                d2d.stroke_rounded_rect(rect, 11.5, 1.0, bd);
+                d2d.draw_text(
+                    label,
+                    rect.inset(6.0, 0.0),
+                    &TextStyle::default()
+                        .size(10.5)
+                        .medium()
+                        .color(fg)
+                        .center()
+                        .vcenter()
+                        .ellipsis(),
+                );
+                h.clicked
+            };
+
+            let is_primary_sel = settings.selected_display_id.trim().is_empty()
+                || settings.selected_display_id == "primary";
+            if draw_disp_pill(
+                d2d,
+                hits,
+                "set_disp_primary",
+                Rect::new(dx, pill_y, 68.0, 23.0),
+                "Primary",
+                is_primary_sel,
+                tr_s("Always pin SelaBar to Primary display", "Selalu tampil di layar utama").to_string(),
+            ) {
+                patch_str(store, ui, "selectedDisplayId", "primary");
+                display::sync_notch_window(ui.get_hwnd(), store);
+            }
+            dx += 74.0;
+
+            let is_cursor_sel = matches!(
+                settings.selected_display_id.as_str(),
+                "cursor" | "follow" | "all"
+            );
+            let cur_lbl = tr_s("Follow Cursor", "Ikuti Kursor");
+            let cur_w = 96.0;
+            if draw_disp_pill(
+                d2d,
+                hits,
+                "set_disp_cursor",
+                Rect::new(dx, pill_y, cur_w, 23.0),
+                cur_lbl,
+                is_cursor_sel,
+                tr_s(
+                    "Automatically move SelaBar to whichever monitor your cursor is on",
+                    "Otomatis pindah ke monitor tempat kursor aktif",
+                )
+                .to_string(),
+            ) {
+                patch_str(store, ui, "selectedDisplayId", "cursor");
+                display::sync_notch_window(ui.get_hwnd(), store);
+            }
+            dx += cur_w + 6.0;
+
+            for (i, mon) in state.displays.iter().take(3).enumerate() {
+                let mw = 68.0;
+                if dx + mw > max_dx {
+                    break;
+                }
+                let lbl = if mon.is_primary {
+                    format!("{} {}*", tr_s("Display", "Layar"), i + 1)
+                } else {
+                    format!("{} {}", tr_s("Display", "Layar"), i + 1)
+                };
+                let act = settings.selected_display_id == mon.id;
+                let tip = format!(
+                    "{} · {}×{} · {:.0}%",
+                    mon.label,
+                    mon.width,
+                    mon.height,
+                    mon.scale_factor * 100.0
+                );
+                if draw_disp_pill(
+                    d2d,
+                    hits,
+                    &format!("set_disp_{}", i),
+                    Rect::new(dx, pill_y, mw, 23.0),
+                    &lbl,
+                    act,
+                    tip,
+                ) {
+                    patch_str(store, ui, "selectedDisplayId", &mon.id);
+                    display::sync_notch_window(ui.get_hwnd(), store);
+                }
+                dx += mw + 6.0;
+            }
+            y += disp_row_h;
             y += 14.0;
 
             let q_card = Rect::new(inner.x, y, w, 44.0);

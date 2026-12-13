@@ -26,6 +26,7 @@ pub struct ClickThroughManager {
     drag_active: Arc<AtomicBool>,
     drag_out_active: Arc<AtomicBool>,
     notch_open: Arc<AtomicBool>,
+    follow_cursor: Arc<AtomicBool>,
 }
 
 impl ClickThroughManager {
@@ -36,6 +37,7 @@ impl ClickThroughManager {
             drag_active: Arc::new(AtomicBool::new(false)),
             drag_out_active: Arc::new(AtomicBool::new(false)),
             notch_open: Arc::new(AtomicBool::new(false)),
+            follow_cursor: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -46,6 +48,10 @@ impl ClickThroughManager {
 
     pub fn set_notch_open(&self, open: bool) {
         self.notch_open.store(open, Ordering::Relaxed);
+    }
+
+    pub fn set_follow_cursor(&self, enabled: bool) {
+        self.follow_cursor.store(enabled, Ordering::Relaxed);
     }
 
     pub fn set_drag_active(&self, hwnd: HwndHandle, active: bool) {
@@ -71,6 +77,7 @@ impl ClickThroughManager {
         let drag_clone = Arc::clone(&self.drag_active);
         let drag_out_clone = Arc::clone(&self.drag_out_active);
         let open_clone = Arc::clone(&self.notch_open);
+        let follow_clone = Arc::clone(&self.follow_cursor);
 
         std::thread::spawn(move || {
             let mut last_rel_x = -999;
@@ -81,6 +88,8 @@ impl ClickThroughManager {
             let mut pressed_inside = false;
             let mut was_near_band = false;
             let mut sleep_ms: u64 = 100;
+            let mut diff_mon: Option<(String, std::time::Instant)> = None;
+            let mut last_follow_switch = std::time::Instant::now() - Duration::from_secs(2);
 
             loop {
                 std::thread::sleep(Duration::from_millis(sleep_ms));
@@ -177,6 +186,43 @@ impl ClickThroughManager {
                 // top notch band (or once when exiting it), so mouse motion elsewhere on
                 // screen (games, OBS, browser) causes zero overlay redraws.
                 let is_open_now = open_clone.load(Ordering::Relaxed);
+                let is_dragging_now =
+                    drag_clone.load(Ordering::Relaxed) || drag_out_clone.load(Ordering::SeqCst);
+
+                if follow_clone.load(Ordering::Relaxed) && !is_open_now && !is_dragging_now {
+                    if let Some((win_mon_id, cursor_mon)) =
+                        crate::backend::display::cursor_monitor_if_different(hwnd, pt.x, pt.y)
+                    {
+                        let now = std::time::Instant::now();
+                        let started = match &diff_mon {
+                            Some((prev_id, t)) if prev_id == &cursor_mon.id => *t,
+                            _ => {
+                                diff_mon = Some((cursor_mon.id.clone(), now));
+                                now
+                            }
+                        };
+                        let dwell_ms = now.saturating_duration_since(started).as_millis() as u64;
+                        if last_follow_switch.elapsed() >= Duration::from_millis(600)
+                            && crate::backend::display::should_follow_cursor_switch(
+                                &win_mon_id,
+                                &cursor_mon,
+                                pt.y,
+                                dwell_ms,
+                                false,
+                                false,
+                            )
+                        {
+                            ui.send(UiEvent::FollowDisplayChanged(cursor_mon.id.clone()));
+                            last_follow_switch = now;
+                            diff_mon = None;
+                        }
+                    } else {
+                        diff_mon = None;
+                    }
+                } else {
+                    diff_mon = None;
+                }
+
                 let near_band = effective_inside
                     || (rel_y >= -24
                         && rel_y <= win_h_log + 64

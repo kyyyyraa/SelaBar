@@ -15,10 +15,18 @@ pub struct CalendarTabState {
     pub view_month: u32,
     pub selected: NaiveDate,
     pub selected_event_id: Option<String>,
+    pub sel_x_anim: f32,
+    pub sel_y_anim: f32,
+    pub detail_anim: f32,
+    pub month_anim: f32,
+    pub month_dir: f32,
     pub add_input: TextInputState,
     pub agenda_scroll: ScrollState,
     pub detail_scroll: ScrollState,
     pub syncing: bool,
+    pub sync_ok: bool,
+    pub sync_status: String,
+    pub last_auto_sync_ms: u64,
 }
 
 impl Default for CalendarTabState {
@@ -29,12 +37,24 @@ impl Default for CalendarTabState {
             view_month: today.month(),
             selected: today,
             selected_event_id: None,
+            sel_x_anim: -1.0,
+            sel_y_anim: -1.0,
+            detail_anim: 0.0,
+            month_anim: 1.0,
+            month_dir: 1.0,
             add_input: TextInputState::default(),
             agenda_scroll: ScrollState::default(),
             detail_scroll: ScrollState::default(),
             syncing: false,
+            sync_ok: true,
+            sync_status: String::new(),
+            last_auto_sync_ms: 0,
         }
     }
+}
+
+pub fn calendar_rows_needed(offset: i64, dim: i64) -> i64 {
+    ((offset + dim + 6) / 7).clamp(4, 6)
 }
 
 fn days_in_month(y: i32, m: u32) -> u32 {
@@ -328,6 +348,20 @@ pub fn draw_calendar(
         }
     }
 
+    // Auto-refresh Google Calendar shortly after opening Calendar tab (debounced >= 15s)
+    if gcal_enabled
+        && !state.syncing
+        && (state.last_auto_sync_ms == 0 || input.now_ms.saturating_sub(state.last_auto_sync_ms) >= 15_000)
+    {
+        state.last_auto_sync_ms = input.now_ms.max(1);
+        state.syncing = true;
+        let st_c = store.clone();
+        let ui_c = ui.clone();
+        rt.spawn(async move {
+            let _ = gcal::sync_events(&st_c, &ui_c).await;
+        });
+    }
+
     // LEFT PANEL — FRAMELESS (no card box): Bold Month + muted Year on left, [< | Today | >] on right
     let month_lbl = if is_id {
         month_name_id(state.view_month)
@@ -438,17 +472,23 @@ pub fn draw_calendar(
         let (py, pm) = prev_year_month(state.view_year, state.view_month);
         state.view_year = py;
         state.view_month = pm;
+        state.month_dir = -1.0;
+        state.month_anim = 0.0;
     }
     if th.clicked {
         state.view_year = today.year();
         state.view_month = today.month();
         state.selected = today;
         state.selected_event_id = None;
+        state.month_dir = -1.0;
+        state.month_anim = 0.0;
     }
     if nh.clicked {
         let (ny, nm) = next_year_month(state.view_year, state.view_month);
         state.view_year = ny;
         state.view_month = nm;
+        state.month_dir = 1.0;
+        state.month_anim = 0.0;
     }
 
     // Weekday row (Mon-Sun — muted gray matching screenshot)
@@ -482,11 +522,61 @@ pub fn draw_calendar(
     let prev_dim = days_in_month(py, pm) as i64;
     let (ny, nm) = next_year_month(state.view_year, state.view_month);
 
+    let dt = input.dt.max(0.001);
+    state.month_anim = (state.month_anim + dt * 6.0).min(1.0);
+    let m_ease = 1.0 - (1.0 - state.month_anim).powi(3);
+    let m_dx = (1.0 - m_ease) * 8.0 * state.month_dir;
+
     let grid_top = dow_y + 16.0;
-    let ch = ((left.bottom() - grid_top) / 6.0).clamp(24.0, 28.5);
+    let rows_needed = calendar_rows_needed(offset, dim);
+    let ch = ((left.bottom() - grid_top) / rows_needed as f32).clamp(24.0, 31.0);
+
+    // Pre-pass: smooth selected-date pill sliding in grid-relative (col, row) coordinates
+    let mut sel_target: Option<(f32, f32)> = None;
+    for row in 0..rows_needed {
+        for col in 0..7 {
+            let rel = (row * 7 + col) as i64 - offset + 1;
+            let date = if rel < 1 {
+                NaiveDate::from_ymd_opt(py, pm, (prev_dim + rel) as u32)
+            } else if rel > dim {
+                NaiveDate::from_ymd_opt(ny, nm, (rel - dim) as u32)
+            } else {
+                NaiveDate::from_ymd_opt(state.view_year, state.view_month, rel as u32)
+            };
+            if date == Some(state.selected) {
+                sel_target = Some((col as f32, row as f32));
+                break;
+            }
+        }
+        if sel_target.is_some() {
+            break;
+        }
+    }
+    if let Some((tc, tr_f)) = sel_target {
+        if state.sel_x_anim < 0.0 || (tc - state.sel_x_anim).hypot(tr_f - state.sel_y_anim) > 6.5 {
+            state.sel_x_anim = tc;
+            state.sel_y_anim = tr_f;
+        } else {
+            let sk = (1.0 - (-20.0 * dt).exp()).clamp(0.08, 1.0);
+            state.sel_x_anim += (tc - state.sel_x_anim) * sk;
+            state.sel_y_anim += (tr_f - state.sel_y_anim) * sk;
+            if (tc - state.sel_x_anim).abs() < 0.01 {
+                state.sel_x_anim = tc;
+            }
+            if (tr_f - state.sel_y_anim).abs() < 0.01 {
+                state.sel_y_anim = tr_f;
+            }
+        }
+        let px = gx + m_dx + state.sel_x_anim * cw + cw * 0.5 - 13.0;
+        let py_sel = grid_top + state.sel_y_anim * ch + ch * 0.5 - 12.0;
+        d2d.fill_rounded_rect(Rect::new(px, py_sel, 26.0, 24.0), 7.5, Color::rgb(239, 68, 68));
+    }
+
+    let grid_clip = Rect::new(gx - 4.0, grid_top - 2.0, left.w + 8.0, (left.bottom() - grid_top + 4.0).max(20.0));
+    let pushed_m_fade = d2d.push_opacity_layer(grid_clip, m_ease.max(0.04));
     let mut gy = grid_top;
 
-    for row in 0..6 {
+    for row in 0..rows_needed {
         for col in 0..7 {
             let rel = (row * 7 + col) as i64 - offset + 1;
             let (date, in_month) = if rel < 1 {
@@ -513,7 +603,7 @@ pub fn draw_calendar(
             let is_sunday = col == 6;
             let holiday = holiday_for(date);
 
-            let cr = Rect::new(gx + col as f32 * cw, gy, cw, ch);
+            let cr = Rect::new(gx + m_dx + col as f32 * cw, gy, cw, ch);
             let dh = hits.register(
                 format!("cal_cell_{}_{}", row, col),
                 cr,
@@ -536,7 +626,7 @@ pub fn draw_calendar(
             );
 
             if is_sel {
-                d2d.fill_rounded_rect(badge, 7.5, Color::rgb(239, 68, 68));
+                // Smooth sliding red badge already drawn under text
             } else if is_today {
                 d2d.fill_rounded_rect(badge, 7.5, Color::white(0.14));
                 d2d.stroke_rounded_rect(badge, 7.5, 1.0, Color::white(0.32));
@@ -618,6 +708,8 @@ pub fn draw_calendar(
                 state.selected = date;
                 state.selected_event_id = None;
                 if !in_month {
+                    state.month_dir = if date.month() > state.view_month || date.year() > state.view_year { 1.0 } else { -1.0 };
+                    state.month_anim = 0.0;
                     state.view_year = date.year();
                     state.view_month = date.month();
                 }
@@ -625,17 +717,30 @@ pub fn draw_calendar(
         }
         gy += ch;
     }
+    if pushed_m_fade {
+        d2d.pop_layer();
+    }
 
     // RIGHT PANEL — sleek dark rounded card (List by default, Detail View on click)
     d2d.fill_rounded_rect(right, 14.0, Color::white(0.036));
     d2d.stroke_rounded_rect(right, 14.0, 1.0, Color::white(0.08));
 
+    let detail_target = if state.selected_event_id.is_some() { 1.0 } else { 0.0 };
+    let dk = (1.0 - (-16.0 * dt).exp()).clamp(0.06, 1.0);
+    state.detail_anim += (detail_target - state.detail_anim) * dk;
+    if (detail_target - state.detail_anim).abs() < 0.002 {
+        state.detail_anim = detail_target;
+    }
+
     if let Some(sel_id) = state.selected_event_id.clone() {
         if let Some(ev) = events.iter().find(|e| e.id == sel_id).cloned() {
+            let d_ease = 1.0 - (1.0 - state.detail_anim).powi(3);
+            let anim_right = Rect::new(right.x + (1.0 - d_ease) * 10.0, right.y, right.w, right.h);
+            let pushed_df = d2d.push_opacity_layer(right, d_ease.max(0.04));
             draw_event_detail(
                 d2d,
                 hits,
-                right,
+                anim_right,
                 &ev,
                 events,
                 reminders,
@@ -647,10 +752,15 @@ pub fn draw_calendar(
                 rt,
                 input,
             );
+            if pushed_df {
+                d2d.pop_layer();
+            }
             return;
         }
     }
 
+    let l_alpha = 1.0 - state.detail_anim;
+    let pushed_lf = d2d.push_opacity_layer(right, l_alpha.max(0.04));
     draw_agenda_list(
         d2d,
         hits,
@@ -666,6 +776,9 @@ pub fn draw_calendar(
         rt,
         input,
     );
+    if pushed_lf {
+        d2d.pop_layer();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -737,6 +850,22 @@ fn draw_agenda_list(
     }
 
     let mut panel_y = right.y + 34.0;
+    if gcal_enabled && !state.sync_ok && !state.sync_status.is_empty() {
+        let err_r = Rect::new(right.x + 12.0, panel_y, right.w - 24.0, 20.0);
+        d2d.fill_rounded_rect(err_r, 6.0, Color::rgba(245, 158, 11, 0.14));
+        d2d.stroke_rounded_rect(err_r, 6.0, 1.0, Color::rgba(245, 158, 11, 0.36));
+        d2d.draw_text(
+            &state.sync_status,
+            err_r.inset(8.0, 0.0),
+            &TextStyle::default()
+                .size(9.6)
+                .semibold()
+                .color(Color::rgb(252, 211, 77))
+                .vcenter()
+                .ellipsis(),
+        );
+        panel_y += 24.0;
+    }
     if let Some(h) = sel_holiday {
         let banner_r = Rect::new(right.x + 12.0, panel_y, right.w - 24.0, 20.0);
         let (bg, border, fg, prefix) = if h.is_cuti {
@@ -1436,5 +1565,22 @@ fn draw_event_detail(
     ) {
         delete_event_two_way(ev, events, reminders, store, ui, rt);
         state.selected_event_id = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::calendar_rows_needed;
+
+    #[test]
+    fn calendar_stops_at_last_row_containing_end_of_month() {
+        // Dec 2026: Tue Dec 1 (offset=1), 31 days -> 32 cells -> 5 rows (ends Sun Jan 3)
+        assert_eq!(calendar_rows_needed(1, 31), 5);
+        // Oct 2026: Thu Oct 1 (offset=3), 31 days -> 34 cells -> 5 rows
+        assert_eq!(calendar_rows_needed(3, 31), 5);
+        // Feb 2027: Mon Feb 1 (offset=0), 28 days -> 28 cells -> 4 rows
+        assert_eq!(calendar_rows_needed(0, 28), 4);
+        // Aug 2026: Sat Aug 1 (offset=5), 31 days -> 36 cells -> 6 rows
+        assert_eq!(calendar_rows_needed(5, 31), 6);
     }
 }

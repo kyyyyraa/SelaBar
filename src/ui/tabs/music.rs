@@ -18,6 +18,7 @@ pub struct MusicTabState {
     pub last_idx: i32,
     pub scrub_frac: Option<f32>,
     pub audio_picker_open: bool,
+    pub picker_anim: f32,
     pub audio_snapshot: AudioOutputSnapshot,
     pub audio_scroll: ScrollState,
     pub vol_scrub: Option<f32>,
@@ -485,8 +486,26 @@ pub fn draw_music(
         (notch_rect.h - 48.0).max(96.0),
     );
 
+    let pk_target = if state.audio_picker_open { 1.0 } else { 0.0 };
+    let pk_k = (1.0 - (-14.0 * input.dt.max(0.001)).exp()).clamp(0.06, 1.0);
+    state.picker_anim += (pk_target - state.picker_anim) * pk_k;
+    if (pk_target - state.picker_anim).abs() < 0.002 {
+        state.picker_anim = pk_target;
+    }
+
     if state.audio_picker_open {
-        draw_audio_output_panel(d2d, hits, content, state, ui, rt, input);
+        let ease = 1.0 - (1.0 - state.picker_anim).powi(3);
+        let anim_r = Rect::new(
+            content.x,
+            content.y + (1.0 - ease) * 8.0,
+            content.w,
+            content.h,
+        );
+        let pushed = d2d.push_opacity_layer(content, ease.max(0.04));
+        draw_audio_output_panel(d2d, hits, anim_r, state, ui, rt, input);
+        if pushed {
+            d2d.pop_layer();
+        }
         return;
     }
 

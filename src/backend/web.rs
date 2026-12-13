@@ -1,4 +1,5 @@
 use crate::backend::{lrc, notif};
+use crate::events::{HourlyWeatherPoint, WeatherGeoCandidate, WeatherSnapshot};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -6,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 SelaBar/0.3.2";
+const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 SelaBar/0.3.3";
 const MAX_FETCH_BYTES: usize = 512 * 1024;
 const CACHE_TTL_SECS: u64 = 120;
 const CACHE_MAX_ENTRIES: usize = 64;
@@ -646,6 +647,339 @@ async fn resolve_location_coords(
     Ok((lat, lon, label))
 }
 
+pub fn wmo_weather_short_label(code: i64, is_id: bool) -> &'static str {
+    if is_id {
+        match code {
+            0 => "Cerah",
+            1 | 2 => "Berawan",
+            3 => "Mendung",
+            45 | 48 => "Kabut",
+            51 | 53 | 55 | 56 | 57 => "Gerimis",
+            61 | 63 | 65 | 66 | 67 | 80 | 81 | 82 => "Hujan",
+            71 | 73 | 75 | 77 | 85 | 86 => "Salju",
+            95 | 96 | 99 => "Badai",
+            _ => "Berawan",
+        }
+    } else {
+        match code {
+            0 => "Clear",
+            1 | 2 => "Partly Cloudy",
+            3 => "Overcast",
+            45 | 48 => "Fog",
+            51 | 53 | 55 | 56 | 57 => "Drizzle",
+            61 | 63 | 65 | 66 | 67 | 80 | 81 | 82 => "Rain",
+            71 | 73 | 75 | 77 | 85 | 86 => "Snow",
+            95 | 96 | 99 => "Storm",
+            _ => "Cloudy",
+        }
+    }
+}
+
+pub fn parse_open_meteo_snapshot(
+    v: &Value,
+    city: String,
+    auto_detected: bool,
+    is_id: bool,
+) -> Result<WeatherSnapshot, String> {
+    let cur = v
+        .get("current")
+        .ok_or_else(|| "data cuaca saat ini kosong".to_string())?;
+    let temp_c = cur
+        .get("temperature_2m")
+        .and_then(|x| x.as_f64())
+        .unwrap_or(0.0) as f32;
+    let code = cur.get("weather_code").and_then(|x| x.as_i64()).unwrap_or(2);
+    let is_day = cur.get("is_day").and_then(|x| x.as_i64()).unwrap_or(1) != 0;
+    let cur_time = cur.get("time").and_then(|x| x.as_str()).unwrap_or("");
+    let cur_hour_prefix = cur_time.get(..13).unwrap_or("");
+
+    let daily = v.get("daily");
+    let high_c = daily
+        .and_then(|d| d.get("temperature_2m_max"))
+        .and_then(|a| a.get(0))
+        .and_then(|x| x.as_f64())
+        .unwrap_or(temp_c as f64) as f32;
+    let low_c = daily
+        .and_then(|d| d.get("temperature_2m_min"))
+        .and_then(|a| a.get(0))
+        .and_then(|x| x.as_f64())
+        .unwrap_or(temp_c as f64) as f32;
+
+    let mut hourly = Vec::new();
+    if let Some(hobj) = v.get("hourly") {
+        let times = hobj.get("time").and_then(|x| x.as_array());
+        let temps = hobj.get("temperature_2m").and_then(|x| x.as_array());
+        let codes = hobj.get("weather_code").and_then(|x| x.as_array());
+        let days = hobj.get("is_day").and_then(|x| x.as_array());
+        if let (Some(ts), Some(tvals), Some(cvals)) = (times, temps, codes) {
+            let start_idx = if !cur_hour_prefix.is_empty() {
+                ts.iter()
+                    .position(|tv| {
+                        tv.as_str()
+                            .map(|s| s.get(..13).unwrap_or("") >= cur_hour_prefix)
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let end_idx = (start_idx + 6).min(ts.len()).min(tvals.len()).min(cvals.len());
+            for i in start_idx..end_idx {
+                let raw_t = ts[i].as_str().unwrap_or("");
+                let hour_label = raw_t
+                    .split_once('T')
+                    .and_then(|(_, hm)| hm.get(..2))
+                    .unwrap_or("--")
+                    .to_string();
+                let t = tvals[i].as_f64().unwrap_or(temp_c as f64) as f32;
+                let c = cvals[i].as_i64().unwrap_or(code);
+                let h_day = days
+                    .and_then(|d| d.get(i))
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(if is_day { 1 } else { 0 })
+                    != 0;
+                hourly.push(HourlyWeatherPoint {
+                    hour_label,
+                    temp_c: t,
+                    weather_code: c,
+                    is_day: h_day,
+                });
+            }
+        }
+    }
+
+    Ok(WeatherSnapshot {
+        city,
+        temp_c,
+        high_c,
+        low_c,
+        weather_code: code,
+        is_day,
+        condition: wmo_weather_short_label(code, is_id).to_string(),
+        hourly,
+        fetched_at_ms: 0,
+        auto_detected,
+        error: String::new(),
+    })
+}
+
+pub fn clean_city_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["kota ", "kabupaten ", "kab. "] {
+        if lower.starts_with(prefix) {
+            let rest = trimmed[prefix.len()..].trim();
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+async fn resolve_weather_coords(
+    cl: &reqwest::Client,
+    location: &str,
+) -> Result<(f64, f64, String, bool), String> {
+    let trimmed = location.trim();
+    if trimmed.is_empty() {
+        if let Ok(resp) = cl.get("https://ipwho.is/").send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if v.get("success").and_then(|x| x.as_bool()) == Some(true) {
+                        if let (Some(lat), Some(lon)) = (
+                            v.get("latitude").and_then(|x| x.as_f64()),
+                            v.get("longitude").and_then(|x| x.as_f64()),
+                        ) {
+                            let city = v
+                                .get("city")
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| v.get("region").and_then(|x| x.as_str()))
+                                .map(clean_city_name)
+                                .unwrap_or_else(|| "Lokasi IP".to_string());
+                            return Ok((lat, lon, city, true));
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(resp) = cl.get("https://ipapi.co/json/").send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let (Some(lat), Some(lon)) = (
+                        v.get("latitude").and_then(|x| x.as_f64()),
+                        v.get("longitude").and_then(|x| x.as_f64()),
+                    ) {
+                        let city = v
+                            .get("city")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(clean_city_name)
+                            .unwrap_or_else(|| "Lokasi IP".to_string());
+                        return Ok((lat, lon, city, true));
+                    }
+                }
+            }
+        }
+        return Ok((-6.2088, 106.8456, "Jakarta".to_string(), true));
+    }
+
+    let geo_url = format!(
+        "https://geocoding-api.open-meteo.com/v1/search?name={}&count=1&language=id&format=json",
+        lrc::urlencode(trimmed)
+    );
+    let resp = cl
+        .get(&geo_url)
+        .send()
+        .await
+        .map_err(|e| format!("gagal mencari koordinat kota: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("geocoding HTTP {}", resp.status().as_u16()));
+    }
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("gagal membaca lokasi: {}", e))?;
+    let Some(first) = v
+        .get("results")
+        .and_then(|r| r.as_array())
+        .and_then(|a| a.first())
+    else {
+        return Err(format!("kota '{}' tidak ditemukan", trimmed));
+    };
+    let lat = first
+        .get("latitude")
+        .and_then(|x| x.as_f64())
+        .ok_or_else(|| "latitude lokasi tidak tersedia".to_string())?;
+    let lon = first
+        .get("longitude")
+        .and_then(|x| x.as_f64())
+        .ok_or_else(|| "longitude lokasi tidak tersedia".to_string())?;
+    let name = clean_city_name(
+        first
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or(trimmed),
+    );
+    Ok((lat, lon, name, false))
+}
+
+pub async fn search_weather_cities(
+    query: &str,
+    is_id: bool,
+) -> Result<Vec<WeatherGeoCandidate>, String> {
+    let trimmed = query.trim();
+    if trimmed.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let cl = shared_client()?;
+    let lang = if is_id { "id" } else { "en" };
+    let geo_url = format!(
+        "https://geocoding-api.open-meteo.com/v1/search?name={}&count=6&language={}&format=json",
+        lrc::urlencode(trimmed),
+        lang
+    );
+    let resp = cl
+        .get(&geo_url)
+        .send()
+        .await
+        .map_err(|e| format!("gagal mencari kota: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("geocoding HTTP {}", resp.status().as_u16()));
+    }
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("gagal membaca hasil kota: {}", e))?;
+    let mut out: Vec<WeatherGeoCandidate> = Vec::new();
+    if let Some(arr) = v.get("results").and_then(|r| r.as_array()) {
+        for item in arr {
+            let Some(name_raw) = item.get("name").and_then(|x| x.as_str()) else {
+                continue;
+            };
+            let name = clean_city_name(name_raw);
+            let Some(lat) = item.get("latitude").and_then(|x| x.as_f64()) else {
+                continue;
+            };
+            let Some(lon) = item.get("longitude").and_then(|x| x.as_f64()) else {
+                continue;
+            };
+            let admin = item
+                .get("admin1")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let country = item
+                .get("country")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if name.is_empty()
+                || out.iter().any(|c| {
+                    c.name.eq_ignore_ascii_case(&name) && c.country.eq_ignore_ascii_case(&country)
+                })
+            {
+                continue;
+            }
+            out.push(WeatherGeoCandidate {
+                name,
+                admin,
+                country,
+                lat,
+                lon,
+            });
+            if out.len() >= 5 {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub async fn fetch_weather_snapshot_by_coords(
+    lat: f64,
+    lon: f64,
+    city: String,
+    auto_detected: bool,
+    is_id: bool,
+) -> Result<WeatherSnapshot, String> {
+    let cl = shared_client()?;
+    let forecast_url = format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,weather_code,is_day&hourly=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=2",
+        lat, lon
+    );
+    let resp = cl
+        .get(&forecast_url)
+        .send()
+        .await
+        .map_err(|e| format!("gagal mengambil cuaca: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("layanan cuaca HTTP {}", resp.status().as_u16()));
+    }
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("gagal membaca cuaca: {}", e))?;
+    let mut snap = parse_open_meteo_snapshot(&v, clean_city_name(&city), auto_detected, is_id)?;
+    snap.fetched_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Ok(snap)
+}
+
+pub async fn fetch_weather_snapshot(
+    location: &str,
+    is_id: bool,
+) -> Result<WeatherSnapshot, String> {
+    let cl = shared_client()?;
+    let (lat, lon, city, auto_detected) = resolve_weather_coords(cl, location).await?;
+    fetch_weather_snapshot_by_coords(lat, lon, city, auto_detected, is_id).await
+}
+
 pub async fn weather(location: &str) -> Result<String, String> {
     let cl = shared_client()?;
     let (lat, lon, label) = resolve_location_coords(cl, location).await?;
@@ -886,5 +1220,56 @@ mod tests {
         cache.put("k1".to_string(), "v1".to_string(), t0);
         assert_eq!(cache.get("k1", t0 + Duration::from_secs(10)), Some("v1".to_string()));
         assert_eq!(cache.get("k1", t0 + Duration::from_secs(CACHE_TTL_SECS + 1)), None);
+    }
+
+    #[test]
+    fn parse_open_meteo_snapshot_extracts_current_and_six_hourly_points() {
+        let payload = serde_json::json!({
+            "current": {
+                "time": "2026-12-13T13:15",
+                "temperature_2m": 27.4,
+                "weather_code": 61,
+                "is_day": 1
+            },
+            "daily": {
+                "temperature_2m_max": [29.2, 30.1],
+                "temperature_2m_min": [23.8, 24.0]
+            },
+            "hourly": {
+                "time": [
+                    "2026-12-13T12:00",
+                    "2026-12-13T13:00",
+                    "2026-12-13T14:00",
+                    "2026-12-13T15:00",
+                    "2026-12-13T16:00",
+                    "2026-12-13T17:00",
+                    "2026-12-13T18:00",
+                    "2026-12-13T19:00"
+                ],
+                "temperature_2m": [28.0, 27.4, 27.0, 26.8, 26.1, 25.4, 25.0, 24.6],
+                "weather_code": [3, 61, 61, 95, 95, 95, 61, 3],
+                "is_day": [1, 1, 1, 1, 1, 1, 0, 0]
+            }
+        });
+        let snap = parse_open_meteo_snapshot(&payload, "Purwokerto".to_string(), true, true)
+            .expect("snapshot");
+        assert_eq!(snap.city, "Purwokerto");
+        assert!(snap.auto_detected);
+        assert_eq!(snap.condition, "Hujan");
+        assert!((snap.temp_c - 27.4).abs() < 0.01);
+        assert!((snap.high_c - 29.2).abs() < 0.01);
+        assert!((snap.low_c - 23.8).abs() < 0.01);
+        assert_eq!(snap.hourly.len(), 6);
+        assert_eq!(snap.hourly[0].hour_label, "13");
+        assert_eq!(snap.hourly[5].hour_label, "18");
+        assert!(!snap.hourly[5].is_day);
+    }
+
+    #[test]
+    fn clean_city_name_strips_kota_and_kabupaten_prefixes() {
+        assert_eq!(clean_city_name("Kota Purwokerto"), "Purwokerto");
+        assert_eq!(clean_city_name("Kabupaten Banyumas"), "Banyumas");
+        assert_eq!(clean_city_name("Kab. Sleman"), "Sleman");
+        assert_eq!(clean_city_name("  Jakarta  "), "Jakarta");
     }
 }

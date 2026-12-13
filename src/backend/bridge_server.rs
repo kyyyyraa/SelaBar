@@ -1131,6 +1131,7 @@ mod tests {
             rt: rt.handle().clone(),
             ui,
             bridge: Arc::clone(&bridge),
+            phone_share: Arc::new(crate::backend::phone_share::PhoneShareController::new()),
         };
 
         rt.block_on(async move {

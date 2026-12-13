@@ -1,5 +1,5 @@
-use crate::events::{ActiveCallInfo, PrivacySnapshot};
-use crate::ui::d2d::{Color, D2dEngine, Rect, TextStyle};
+use crate::events::PrivacySnapshot;
+use crate::ui::d2d::{Color, D2dEngine, Rect};
 use crate::ui::icons::IconId;
 use crate::ui::widgets::{draw_icon_btn, CursorKind, HitRegistry, UiInput};
 
@@ -47,7 +47,6 @@ pub struct TopBarAction {
     pub select_tab: Option<ActiveTab>,
     pub toggle_pin: bool,
     pub toggle_dnd: bool,
-    pub end_call: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -65,12 +64,18 @@ pub fn draw_top_bar(
     media_playing: bool,
     has_update: bool,
     privacy: &PrivacySnapshot,
-    active_call: Option<&ActiveCallInfo>,
     accent: Color,
     input: &UiInput,
 ) -> TopBarAction {
     let mut act = TopBarAction::default();
-    let bar = Rect::new(notch_rect.x + 14.0, notch_rect.y + 6.0, notch_rect.w - 28.0, 26.0);
+    let compact_bar = notch_rect.w < 306.0;
+    let side_pad = if compact_bar { 10.0 } else { 14.0 };
+    let bar = Rect::new(
+        notch_rect.x + side_pad,
+        notch_rect.y + 6.0,
+        (notch_rect.w - side_pad * 2.0).max(160.0),
+        26.0,
+    );
 
     let all_tabs: [(ActiveTab, &str, IconId, &str); 6] = [
         (ActiveTab::Glance, "glance", IconId::Home, "Home"),
@@ -81,6 +86,16 @@ pub fn draw_top_bar(
         (ActiveTab::Conversation, "conversation", IconId::Chat, "Chat AI"),
     ];
 
+    let btn_w = if compact_bar { 23.0 } else { 26.0 };
+    let step_x = if compact_bar { 24.5 } else { 28.0 };
+    let ico_sz = if compact_bar { 12.5 } else { 13.5 };
+    let ind_k = (1.0 - (-20.0 * input.dt.max(0.001)).exp()).clamp(0.08, 1.0);
+    if *indicator_x > 0.0
+        && !matches!(active, ActiveTab::Notifs | ActiveTab::Settings)
+    {
+        let cap_r = Rect::new(*indicator_x - (btn_w - 14.0) * 0.5, bar.y, btn_w, 24.0);
+        d2d.fill_rounded_rect(cap_r, 8.0, Color::white(0.095));
+    }
     let mut has_active_left_tab = false;
     let mut x = bar.x;
     for (tab, key, icon, tip) in all_tabs {
@@ -91,7 +106,7 @@ pub fn draw_top_bar(
         if hidden {
             continue;
         }
-        let btn = Rect::new(x, bar.y, 26.0, 24.0);
+        let btn = Rect::new(x, bar.y, btn_w, 24.0);
         let is_act = active == tab;
         let fg = if is_act {
             Color::white(0.98)
@@ -104,7 +119,7 @@ pub fn draw_top_bar(
             &format!("tb_{}", key),
             btn,
             icon,
-            13.5,
+            ico_sz,
             fg,
             Color::white(0.08),
             Some(tip),
@@ -118,7 +133,10 @@ pub fn draw_top_bar(
             if *indicator_x <= 0.0 {
                 *indicator_x = target_x;
             } else {
-                *indicator_x += (target_x - *indicator_x) * 0.36;
+                *indicator_x += (target_x - *indicator_x) * ind_k;
+                if (*indicator_x - target_x).abs() < 0.2 {
+                    *indicator_x = target_x;
+                }
             }
         }
 
@@ -129,7 +147,7 @@ pub fn draw_top_bar(
             d2d.fill_circle(btn.right() - 4.5, btn.y + 5.0, 2.0, accent);
         }
 
-        x += 28.0;
+        x += step_x;
     }
 
     if has_active_left_tab && *indicator_x > 0.0 {
@@ -144,8 +162,8 @@ pub fn draw_top_bar(
     let mut rx = bar.right();
 
     // Settings
-    rx -= 26.0;
-    let set_btn = Rect::new(rx, bar.y, 26.0, 24.0);
+    rx -= btn_w;
+    let set_btn = Rect::new(rx, bar.y, btn_w, 24.0);
     let set_act = active == ActiveTab::Settings;
     if set_act {
         d2d.fill_rounded_rect(set_btn, 8.0, Color::white(0.14));
@@ -156,7 +174,7 @@ pub fn draw_top_bar(
         "tb_settings",
         set_btn,
         IconId::Settings,
-        13.5,
+        ico_sz,
         if set_act { Color::white(0.95) } else { Color::white(0.48) },
         Color::white(0.09),
         Some(if has_update {
@@ -178,8 +196,8 @@ pub fn draw_top_bar(
     }
 
     // Pin
-    rx -= 28.0;
-    let pin_btn = Rect::new(rx, bar.y, 26.0, 24.0);
+    rx -= step_x;
+    let pin_btn = Rect::new(rx, bar.y, btn_w, 24.0);
     if pinned {
         d2d.fill_rounded_rect(pin_btn, 8.0, Color::white(0.16));
     }
@@ -189,7 +207,7 @@ pub fn draw_top_bar(
         "tb_pin",
         pin_btn,
         IconId::Pin,
-        13.0,
+        (ico_sz - 0.5).max(11.5),
         if pinned { Color::white(0.96) } else { Color::white(0.48) },
         Color::white(0.09),
         Some(if pinned { "Unpin" } else { "Pin notch open" }),
@@ -199,8 +217,8 @@ pub fn draw_top_bar(
     }
 
     // Bell / Notifications + right-click DND
-    rx -= 28.0;
-    let bell_btn = Rect::new(rx, bar.y, 26.0, 24.0);
+    rx -= step_x;
+    let bell_btn = Rect::new(rx, bar.y, btn_w, 24.0);
     let bell_act = active == ActiveTab::Notifs;
     if bell_act {
         d2d.fill_rounded_rect(bell_btn, 8.0, Color::white(0.14));
@@ -245,9 +263,9 @@ pub fn draw_top_bar(
         act.toggle_dnd = true;
     }
 
-    // Privacy LEDs + optional active call indicator pill to the left of Bell
+    // Privacy LEDs to the left of Bell
     rx -= 8.0;
-    let mut util_left = crate::ui::popups::draw_privacy_dots(
+    let _ = crate::ui::popups::draw_privacy_dots(
         d2d,
         hits,
         "tb_priv",
@@ -256,60 +274,6 @@ pub fn draw_top_bar(
         privacy,
         input,
     );
-    if let Some(call) = active_call {
-        let secs = input.now_ms.saturating_sub(call.started_at_ms) / 1000;
-        let dur_txt = format!("{:02}:{:02}", secs / 60, secs % 60);
-        let pill_w = 58.0;
-        util_left -= pill_w + 6.0;
-        if util_left >= x + 6.0 {
-            let pr = Rect::new(util_left, bar.y + 2.0, pill_w, 20.0);
-            let ch = hits.register(
-                "tb_active_call_end",
-                pr,
-                CursorKind::Pointer,
-                Some("Active call — click to stop call mode".to_string()),
-                input,
-            );
-            let fill = if ch.hovered {
-                Color::rgba(239, 68, 68, 0.24)
-            } else {
-                Color::rgba(34, 197, 94, 0.20)
-            };
-            let stroke = if ch.hovered {
-                Color::rgba(239, 68, 68, 0.55)
-            } else {
-                Color::rgba(34, 197, 94, 0.45)
-            };
-            let fg = if ch.hovered {
-                Color::rgb(252, 165, 165)
-            } else {
-                Color::rgb(74, 222, 128)
-            };
-            d2d.fill_rounded_rect(pr, 10.0, fill);
-            d2d.stroke_rounded_rect(pr, 10.0, 1.0, stroke);
-            d2d.draw_icon(
-                IconId::Phone,
-                Rect::new(pr.x + 6.0, pr.center_y() - 5.0, 10.0, 10.0),
-                fg,
-                2.0,
-                1.0,
-            );
-            d2d.draw_text(
-                &dur_txt,
-                Rect::new(pr.x + 17.0, pr.y, pr.w - 21.0, pr.h),
-                &TextStyle::default()
-                    .size(10.0)
-                    .semibold()
-                    .color(fg)
-                    .center()
-                    .vcenter()
-                    .nowrap(),
-            );
-            if ch.clicked {
-                act.end_call = true;
-            }
-        }
-    }
 
     act
 }
@@ -334,17 +298,16 @@ pub fn draw_island_bottom_bar(
     media_playing: bool,
     has_update: bool,
     privacy: &PrivacySnapshot,
-    active_call: Option<&ActiveCallInfo>,
     accent: Color,
     input: &UiInput,
 ) -> TopBarAction {
     let mut act = TopBarAction::default();
 
-    // Keep live privacy LEDs & active call pill tucked cleanly inside the Island corner curve
-    let mut top_rx = notch_rect.right() - 26.0;
+    // Keep live privacy LEDs tucked cleanly inside the Island corner curve
+    let top_rx = notch_rect.right() - 26.0;
     let top_cy = notch_rect.y + 11.0;
     if privacy.mic || privacy.camera {
-        top_rx = crate::ui::popups::draw_privacy_dots(
+        let _ = crate::ui::popups::draw_privacy_dots(
             d2d,
             hits,
             "isl_priv",
@@ -353,51 +316,6 @@ pub fn draw_island_bottom_bar(
             privacy,
             input,
         );
-    }
-    if let Some(call) = active_call {
-        let secs = input.now_ms.saturating_sub(call.started_at_ms) / 1000;
-        let dur_txt = format!("{:02}:{:02}", secs / 60, secs % 60);
-        let pill_w = 56.0;
-        let pr = Rect::new(top_rx - pill_w - 4.0, notch_rect.y + 4.0, pill_w, 18.0);
-        let ch = hits.register(
-            "isl_active_call_end",
-            pr,
-            CursorKind::Pointer,
-            Some("Panggilan aktif — klik untuk hentikan mode telepon".to_string()),
-            input,
-        );
-        let fill = if ch.hovered {
-            Color::rgba(239, 68, 68, 0.24)
-        } else {
-            Color::rgba(34, 197, 94, 0.20)
-        };
-        let fg = if ch.hovered {
-            Color::rgb(252, 165, 165)
-        } else {
-            Color::rgb(74, 222, 128)
-        };
-        d2d.fill_rounded_rect(pr, 9.0, fill);
-        d2d.draw_icon(
-            IconId::Phone,
-            Rect::new(pr.x + 5.0, pr.center_y() - 4.5, 9.0, 9.0),
-            fg,
-            2.0,
-            1.0,
-        );
-        d2d.draw_text(
-            &dur_txt,
-            Rect::new(pr.x + 15.0, pr.y, pr.w - 18.0, pr.h),
-            &TextStyle::default()
-                .size(9.5)
-                .semibold()
-                .color(fg)
-                .center()
-                .vcenter()
-                .nowrap(),
-        );
-        if ch.clicked {
-            act.end_call = true;
-        }
     }
 
     let all_tabs: [(ActiveTab, &str, IconId, &str); 6] = [
@@ -422,7 +340,11 @@ pub fn draw_island_bottom_bar(
 
     let n_main = visible_tabs.len();
     let total_dots = n_main + 3; // main tabs + Notifs, Pin, Settings
-    let expanded_w = ((n_main as f32) * 28.0 + 12.0 + 3.0 * 28.0 + 18.0).min(notch_rect.w - 24.0);
+    let compact_isl = notch_rect.w < 306.0;
+    let isl_step = if compact_isl { 24.5 } else { 28.0 };
+    let isl_btn_w = if compact_isl { 23.0 } else { 26.0 };
+    let isl_ico_sz = if compact_isl { 12.0 } else { 13.0 };
+    let expanded_w = ((n_main as f32) * isl_step + 12.0 + 3.0 * isl_step + 16.0).min(notch_rect.w - 16.0);
     let dots_w = (total_dots as f32 * 10.0 + 24.0).min(expanded_w);
     let cx = notch_rect.center_x();
     let frac = dock_open_frac.clamp(0.0, 1.0);
@@ -471,13 +393,14 @@ pub fn draw_island_bottom_bar(
     d2d.fill_rounded_rect(pill_r, pill_h * 0.5, Color::white(0.045 * icon_alpha));
 
     {
-        let total_items_w = (n_main as f32) * 28.0 + 10.0 + 3.0 * 28.0 - 2.0;
+        let total_items_w = (n_main as f32) * isl_step + 10.0 + 3.0 * isl_step - (isl_step - isl_btn_w);
         let mut x = cx - total_items_w * 0.5;
         let btn_y = pill_cy - 11.5;
         let mut has_active_main = false;
 
+        let ind_k = (1.0 - (-20.0 * input.dt.max(0.001)).exp()).clamp(0.08, 1.0);
         for (tab, key, icon, tip) in visible_tabs {
-            let btn = Rect::new(x, btn_y, 26.0, 23.0);
+            let btn = Rect::new(x, btn_y, isl_btn_w, 23.0);
             let is_act = active == tab;
             let fg = Color::white((if is_act { 0.98 } else { 0.50 }) * icon_alpha);
             if draw_icon_btn(
@@ -486,7 +409,7 @@ pub fn draw_island_bottom_bar(
                 &format!("isl_tb_{}", key),
                 btn,
                 icon,
-                13.0,
+                isl_ico_sz,
                 fg,
                 Color::white(0.10 * icon_alpha),
                 Some(tip),
@@ -500,7 +423,10 @@ pub fn draw_island_bottom_bar(
                 if *indicator_x <= 0.0 || (*indicator_x - target_x).abs() > 260.0 {
                     *indicator_x = target_x;
                 } else {
-                    *indicator_x += (target_x - *indicator_x) * 0.38;
+                    *indicator_x += (target_x - *indicator_x) * ind_k;
+                    if (*indicator_x - target_x).abs() < 0.2 {
+                        *indicator_x = target_x;
+                    }
                 }
             }
             if tab == ActiveTab::Desk && focus_running {
@@ -518,7 +444,7 @@ pub fn draw_island_bottom_bar(
                     accent.with_alpha(icon_alpha),
                 );
             }
-            x += 28.0;
+            x += isl_step;
         }
 
         if has_active_main && *indicator_x > 0.0 {
@@ -541,7 +467,7 @@ pub fn draw_island_bottom_bar(
         x += 10.0;
 
         // Bell / Notifs (right-click DND)
-        let bell_btn = Rect::new(x, btn_y, 26.0, 23.0);
+        let bell_btn = Rect::new(x, btn_y, isl_btn_w, 23.0);
         let bell_act = active == ActiveTab::Notifs;
         if bell_act {
             d2d.fill_rounded_rect(bell_btn, 8.0, Color::white(0.14 * icon_alpha));
@@ -571,7 +497,7 @@ pub fn draw_island_bottom_bar(
         };
         d2d.draw_icon(
             if dnd { IconId::BellOff } else { IconId::Bell },
-            Rect::new(bell_btn.center_x() - 6.5, bell_btn.center_y() - 6.5, 13.0, 13.0),
+            Rect::new(bell_btn.center_x() - isl_ico_sz * 0.5, bell_btn.center_y() - isl_ico_sz * 0.5, isl_ico_sz, isl_ico_sz),
             bell_col,
             1.85,
             1.0,
@@ -590,10 +516,10 @@ pub fn draw_island_bottom_bar(
         if bell_hit.right_clicked {
             act.toggle_dnd = true;
         }
-        x += 28.0;
+        x += isl_step;
 
         // Pin
-        let pin_btn = Rect::new(x, btn_y, 26.0, 23.0);
+        let pin_btn = Rect::new(x, btn_y, isl_btn_w, 23.0);
         if pinned {
             d2d.fill_rounded_rect(pin_btn, 8.0, Color::white(0.16 * icon_alpha));
         }
@@ -603,7 +529,7 @@ pub fn draw_island_bottom_bar(
             "isl_tb_pin",
             pin_btn,
             IconId::Pin,
-            12.5,
+            (isl_ico_sz - 0.5).max(11.5),
             Color::white((if pinned { 0.96 } else { 0.52 }) * icon_alpha),
             Color::white(0.10 * icon_alpha),
             Some(if pinned { "Unpin" } else { "Pin island open" }),
@@ -611,10 +537,10 @@ pub fn draw_island_bottom_bar(
         ) {
             act.toggle_pin = true;
         }
-        x += 28.0;
+        x += isl_step;
 
         // Settings
-        let set_btn = Rect::new(x, btn_y, 26.0, 23.0);
+        let set_btn = Rect::new(x, btn_y, isl_btn_w, 23.0);
         let set_act = active == ActiveTab::Settings;
         if set_act {
             d2d.fill_rounded_rect(set_btn, 8.0, Color::white(0.14 * icon_alpha));
@@ -625,7 +551,7 @@ pub fn draw_island_bottom_bar(
             "isl_tb_settings",
             set_btn,
             IconId::Settings,
-            13.0,
+            isl_ico_sz,
             Color::white((if set_act { 0.96 } else { 0.52 }) * icon_alpha),
             Color::white(0.10 * icon_alpha),
             Some(if has_update {

@@ -5,6 +5,7 @@ use serde_json::Value;
 pub const WM_APP_WAKE: u32 = 0x8001;
 pub const WM_APP_SYNC_ZORDER: u32 = 0x8005;
 pub const WM_APP_START_FILE_DRAG: u32 = 0x8006;
+pub const WM_APP_REVEAL: u32 = 0x8007;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct HwndHandle(pub isize);
@@ -148,14 +149,59 @@ pub struct MeetingLink {
     pub pwd: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct ActiveCallInfo {
-    pub app: String,
-    pub caller: String,
-    pub started_at_ms: u64,
-    pub call_hwnd: isize,
-    pub raw_app: String,
-    pub decline_args: String,
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HourlyWeatherPoint {
+    pub hour_label: String,
+    pub temp_c: f32,
+    pub weather_code: i64,
+    pub is_day: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WeatherGeoCandidate {
+    pub name: String,
+    pub admin: String,
+    pub country: String,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WeatherSnapshot {
+    pub city: String,
+    pub temp_c: f32,
+    pub high_c: f32,
+    pub low_c: f32,
+    pub weather_code: i64,
+    pub is_day: bool,
+    pub condition: String,
+    pub hourly: Vec<HourlyWeatherPoint>,
+    pub fetched_at_ms: u64,
+    pub auto_detected: bool,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhonePeerInfo {
+    pub id: String,
+    pub device: String,
+    pub address: String,
+    pub code: String,
+    pub allowed: bool,
+    pub uploaded_count: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PhoneShareSnapshot {
+    pub running: bool,
+    pub url: String,
+    pub lan_ip: String,
+    pub qr_size: usize,
+    pub qr_modules: Vec<bool>,
+    pub asking: Vec<PhonePeerInfo>,
+    pub connected: Vec<PhonePeerInfo>,
+    pub received_total: usize,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -346,12 +392,19 @@ pub enum UiEvent {
     NotifRemoved(String),
     IncomingCallDetected(NotifPayload),
     IncomingCallDismissed,
-    ActiveCallStarted(ActiveCallInfo),
-    CallUiProbeResult {
-        call_started_ms: u64,
-        still_active: Option<bool>,
+    WeatherUpdated(WeatherSnapshot),
+    WeatherCitySnapshot {
+        key: String,
+        snapshot: WeatherSnapshot,
     },
-    ActiveCallEnded,
+    WeatherCitySearchResult {
+        query: String,
+        results: Vec<WeatherGeoCandidate>,
+        error: String,
+    },
+    PhoneShareUpdated(PhoneShareSnapshot),
+    LocalTtsDirPicked(String),
+    RevealRequested,
     ScreenshotNew(String),
     SmtcNowPlaying(Option<SmtcSessionInfo>),
     SmtcPosition {
@@ -493,6 +546,8 @@ pub enum UiEvent {
     AiLimitsUpdated(Vec<AiLimitItem>),
     PhotoPicked(String),
     OutsideClick,
+    DisplaysChanged(Vec<DisplayInfo>),
+    FollowDisplayChanged(String),
     WindowBoundsResynced,
     RequestRedraw,
     SetClickThrough(bool),

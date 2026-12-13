@@ -10,13 +10,13 @@ pub mod top_bar;
 pub mod widgets;
 pub mod window;
 
-use crate::backend::{approval_gate, display, lrc, privacy, system, BackendServices};
+use crate::backend::{approval_gate, display, lrc, system, BackendServices};
 use crate::events::{
-    ActiveCallInfo, AiLimitItem, ApprovalRequest, BatteryState, LiveUsage, PrivacySnapshot,
-    PttAbortReason, PttMode, SmtcSessionInfo, UiEvent,
+    AiLimitItem, ApprovalRequest, BatteryState, LiveUsage, PhoneShareSnapshot, PrivacySnapshot,
+    PttAbortReason, PttMode, SmtcSessionInfo, UiEvent, WeatherSnapshot,
 };
 use chrono::Timelike as _;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use crate::logic::executor;
 use crate::logic::lyrics::LyricsState;
 use crate::state::{
@@ -100,6 +100,9 @@ pub struct NotchApp {
     battery: BatteryState,
     live_usage: LiveUsage,
     ai_limits: Vec<AiLimitItem>,
+    weather: Option<WeatherSnapshot>,
+    weather_cache: HashMap<String, WeatherSnapshot>,
+    phone_share: PhoneShareSnapshot,
     update_available: Option<crate::backend::updater::UpdateReleaseInfo>,
     last_notified_update_version: String,
     hotkey_failures: Vec<String>,
@@ -111,12 +114,6 @@ pub struct NotchApp {
     files_drag_over: bool,
     tucked: bool,
     hardware_moment: Option<HardwareMoment>,
-    active_call: Option<ActiveCallInfo>,
-    call_mic_idle_since_ms: Option<u64>,
-    call_mic_ever_seen: bool,
-    call_ui_absent_hits: u8,
-    last_call_ui_probe_ms: u64,
-    call_ui_probe_inflight: bool,
     last_meeting_clip: String,
     alerted_cal_agent: HashSet<String>,
 
@@ -129,6 +126,7 @@ pub struct NotchApp {
     swipe_cooldown_until_ms: u64,
     swipe_dots_until_ms: u64,
     tab_fade_start_ms: u64,
+    tab_switch_dir: f32,
     prev_rendered_tab: Option<ActiveTab>,
     is_open: bool,
     pinned: bool,
@@ -239,6 +237,9 @@ impl NotchApp {
             battery: BatteryState::default(),
             live_usage: LiveUsage::default(),
             ai_limits: Vec::new(),
+            weather: None,
+            weather_cache: HashMap::new(),
+            phone_share: PhoneShareSnapshot::default(),
             update_available: None,
             last_notified_update_version: String::new(),
             hotkey_failures: Vec::new(),
@@ -250,12 +251,6 @@ impl NotchApp {
             files_drag_over: false,
             tucked: false,
             hardware_moment: None,
-            active_call: None,
-            call_mic_idle_since_ms: None,
-            call_mic_ever_seen: false,
-            call_ui_absent_hits: 0,
-            last_call_ui_probe_ms: 0,
-            call_ui_probe_inflight: false,
             last_meeting_clip: String::new(),
             alerted_cal_agent: HashSet::new(),
             active_tab: ActiveTab::Glance,
@@ -266,6 +261,7 @@ impl NotchApp {
             swipe_cooldown_until_ms: 0,
             swipe_dots_until_ms: 0,
             tab_fade_start_ms: 0,
+            tab_switch_dir: 1.0,
             prev_rendered_tab: None,
             is_open: false,
             pinned: false,
@@ -393,6 +389,56 @@ impl NotchApp {
         }
     }
 
+    fn refresh_saved_weather_cities(&self, force: bool) {
+        if !self.settings.show_weather {
+            return;
+        }
+        let now_epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let is_id = self.settings.is_id();
+        let mut targets: Vec<String> = Vec::with_capacity(self.settings.weather_saved_cities.len() + 1);
+        targets.push(String::new());
+        for c in &self.settings.weather_saved_cities {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() && !targets.iter().any(|t| t.eq_ignore_ascii_case(trimmed)) {
+                targets.push(trimmed.to_string());
+            }
+        }
+        for loc in targets {
+            let key = loc.trim().to_lowercase();
+            let is_stale = force
+                || self
+                    .weather_cache
+                    .get(&key)
+                    .map(|s| {
+                        !s.error.is_empty()
+                            || now_epoch_ms.saturating_sub(s.fetched_at_ms) > 15 * 60 * 1000
+                    })
+                    .unwrap_or(true);
+            if !is_stale {
+                continue;
+            }
+            let u = self.svc.ui.clone();
+            self.svc.rt.spawn(async move {
+                let snap = match crate::backend::web::fetch_weather_snapshot(&loc, is_id).await {
+                    Ok(w) => w,
+                    Err(err) => WeatherSnapshot {
+                        city: crate::backend::web::clean_city_name(&loc),
+                        error: err,
+                        auto_detected: loc.trim().is_empty(),
+                        ..Default::default()
+                    },
+                };
+                u.send(UiEvent::WeatherCitySnapshot {
+                    key,
+                    snapshot: snap,
+                });
+            });
+        }
+    }
+
     fn reload_store_key(&mut self, key: &str, val: &Value) {
         match key {
             "settings" => {
@@ -401,7 +447,45 @@ impl NotchApp {
                 let prev_voice = self.settings.tts_voice.clone();
                 let prev_noise = self.settings.mic_noise_suppression.clone();
                 let prev_tts_dir = self.settings.local_tts_dir.clone();
+                let prev_weather_on = self.settings.show_weather;
+                let prev_weather_loc = self.settings.weather_location.clone();
+                let prev_saved_cities = self.settings.weather_saved_cities.clone();
+                let prev_lang = self.settings.ui_language.clone();
                 self.settings = Settings::from_value(val);
+                if self.settings.show_weather
+                    && (!prev_weather_on
+                        || self.settings.weather_location != prev_weather_loc
+                        || self.settings.ui_language != prev_lang)
+                {
+                    let loc = self.settings.weather_location.clone();
+                    let cache_k = loc.trim().to_lowercase();
+                    if self.settings.ui_language == prev_lang {
+                        if let Some(cached) = self.weather_cache.get(&cache_k).filter(|s| s.error.is_empty()) {
+                            self.weather = Some(cached.clone());
+                        }
+                    }
+                    let is_id = self.settings.is_id();
+                    let u = self.svc.ui.clone();
+                    self.svc.rt.spawn(async move {
+                        let snap = match crate::backend::web::fetch_weather_snapshot(&loc, is_id).await {
+                            Ok(w) => w,
+                            Err(err) => WeatherSnapshot {
+                                city: crate::backend::web::clean_city_name(&loc),
+                                error: err,
+                                auto_detected: loc.trim().is_empty(),
+                                ..Default::default()
+                            },
+                        };
+                        u.send(UiEvent::WeatherUpdated(snap));
+                    });
+                }
+                if self.settings.show_weather
+                    && (!prev_weather_on
+                        || self.settings.weather_saved_cities != prev_saved_cities
+                        || self.settings.ui_language != prev_lang)
+                {
+                    self.refresh_saved_weather_cities(self.settings.ui_language != prev_lang);
+                }
                 if let Some(b) = self.svc.store.get("lyricsOnClosed").as_bool() {
                     self.settings.lyrics_on_closed = b;
                 }
@@ -503,10 +587,17 @@ impl NotchApp {
                     self.focus_running,
                     self.focus_remaining_sec,
                     self.focus_total_sec,
+                    self.home_state.weather_expanded,
                 )
             }
             ActiveTab::Desk => target_desk_size(d2d, &self.todos, &self.home_state),
-            ActiveTab::Files => (560.0, 190.0),
+            ActiveTab::Files => {
+                if self.files_state.phone_open {
+                    (580.0, 232.0)
+                } else {
+                    (580.0, 206.0)
+                }
+            }
             ActiveTab::Music => target_music_size(
                 d2d,
                 self.media.as_ref(),
@@ -591,90 +682,6 @@ impl NotchApp {
                     };
                 }
             }
-        }
-
-        // Auto-end active call. Primary signals are `UiEvent::ActiveCallEnded`
-        // (incoming ring gone) and live browser UI / CoreAudio mic checks:
-        // - hard cap: 3 hours
-        // - process closed (`!is_call_process_running`) -> end immediately
-        // - non-browser window closed (`!call_window_alive`) after 4s grace
-        // - browser call UI ended (`check_browser_call_ui_active == Some(false)` x2)
-        // - CoreAudio live mic idle for >= 2s once mic was acquired, or never
-        //   acquired after 10s
-        if let Some(call) = &self.active_call {
-            let age_ms = now_ms.saturating_sub(call.started_at_ms);
-            let is_browser_call = system::is_browser_raw_app(&call.raw_app);
-            let hard_cap = age_ms > 3 * 60 * 60 * 1000;
-            let proc_gone = age_ms > 2_000
-                && !system::is_call_process_running(&call.raw_app, &call.app);
-            let window_gone = !is_browser_call
-                && age_ms > 4_000
-                && call.call_hwnd != 0
-                && !system::call_window_alive(call.call_hwnd);
-            let mic_live = privacy::is_call_mic_live(&self.privacy, &call.raw_app, &call.app);
-            if mic_live {
-                self.call_mic_ever_seen = true;
-                self.call_mic_idle_since_ms = None;
-            } else if self.call_mic_ever_seen && self.call_mic_idle_since_ms.is_none() {
-                self.call_mic_idle_since_ms = Some(now_ms);
-            }
-            let mic_idle = self.call_mic_ever_seen
-                && self
-                    .call_mic_idle_since_ms
-                    .map_or(false, |t| now_ms.saturating_sub(t) >= 2_000);
-            let never_acquired = !self.call_mic_ever_seen && age_ms > 10_000;
-
-            if hard_cap || proc_gone || window_gone || mic_idle || never_acquired {
-                let reason = if hard_cap {
-                    "hard-cap"
-                } else if proc_gone {
-                    "process-closed"
-                } else if window_gone {
-                    "window-closed"
-                } else if mic_idle {
-                    "mic-idle"
-                } else {
-                    "mic-never-acquired"
-                };
-                crate::backend::logfile::append(&format!(
-                    "[call] ended app='{}' reason={}",
-                    call.app, reason
-                ));
-                self.active_call = None;
-                self.call_mic_idle_since_ms = None;
-                self.call_mic_ever_seen = false;
-                self.call_ui_absent_hits = 0;
-                self.call_ui_probe_inflight = false;
-            } else if is_browser_call
-                && call.call_hwnd != 0
-                && age_ms >= 8_000
-                && !self.call_ui_probe_inflight
-                && now_ms.saturating_sub(self.last_call_ui_probe_ms) >= 2_500
-            {
-                self.call_ui_probe_inflight = true;
-                self.last_call_ui_probe_ms = now_ms;
-                let started = call.started_at_ms;
-                let ch = call.call_hwnd;
-                let ca = call.app.clone();
-                let ui_tx = self.svc.ui.clone();
-                self.svc.rt.spawn(async move {
-                    let still_active = tokio::task::spawn_blocking(move || {
-                        system::check_browser_call_ui_active(ch, &ca)
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    ui_tx.send(UiEvent::CallUiProbeResult {
-                        call_started_ms: started,
-                        still_active,
-                    });
-                });
-            }
-        } else {
-            self.call_mic_idle_since_ms = None;
-            self.call_mic_ever_seen = false;
-            self.call_ui_absent_hits = 0;
-            self.call_ui_probe_inflight = false;
         }
 
         // Pure AI Agent proactive calendar alert at 10 minutes and 5 minutes before event
@@ -802,14 +809,6 @@ impl UiApp for NotchApp {
                 let cam_on = snap.camera && !self.privacy.camera;
                 let mic_on = snap.mic && !self.privacy.mic;
                 self.privacy = snap.clone();
-                if let Some(call) = &self.active_call {
-                    if privacy::is_call_mic_live(&self.privacy, &call.raw_app, &call.app) {
-                        self.call_mic_ever_seen = true;
-                        self.call_mic_idle_since_ms = None;
-                    } else if self.call_mic_ever_seen && self.call_mic_idle_since_ms.is_none() {
-                        self.call_mic_idle_since_ms = Some(now_ms);
-                    }
-                }
                 if cam_on {
                     let app = snap.camera_apps.first().cloned().unwrap_or_else(|| "Camera".to_string());
                     self.hardware_moment = Some(HardwareMoment {
@@ -836,6 +835,7 @@ impl UiApp for NotchApp {
                 self.is_open = true;
                 self.active_tab = ActiveTab::Files;
                 self.files_state.sub = FilesSubTab::Files;
+                self.files_state.phone_open = false;
                 self.close_after_ms = None;
             }
             UiEvent::FilesDragLeave => {
@@ -857,6 +857,7 @@ impl UiApp for NotchApp {
                 }
                 self.active_tab = ActiveTab::Files;
                 self.files_state.sub = FilesSubTab::Files;
+                self.files_state.phone_open = false;
                 self.is_open = true;
                 self.close_after_ms = Some(now_ms + 3000);
             }
@@ -1724,6 +1725,22 @@ impl UiApp for NotchApp {
             UiEvent::LocalTtsRescanned { count: _, message } => {
                 self.settings_state.local_tts_msg = message;
             }
+            UiEvent::LocalTtsDirPicked(dir) => {
+                self.settings_state.local_tts_dir_inp.set_text(&dir);
+                let mut m = serde_json::Map::new();
+                m.insert("localTtsDir".to_string(), serde_json::Value::String(dir.clone()));
+                self.svc.store.patch_settings(Some(&self.svc.ui), m);
+                let vm = std::sync::Arc::clone(&self.svc.voice);
+                let u = self.svc.ui.clone();
+                self.svc.rt.spawn_blocking(move || {
+                    crate::voice::local_tts::set_custom_tts_dir(&dir);
+                    let count = vm.rescan_local_tts();
+                    u.send(UiEvent::LocalTtsRescanned {
+                        count,
+                        message: format!("Scan selesai: {} model TTS lokal ditemukan.", count),
+                    });
+                });
+            }
             UiEvent::GcalAuthLinkReady { url, auto_opened } => {
                 self.settings_state.gcal_auth_url = url;
                 self.settings_state.gcal_msg = if auto_opened {
@@ -1742,10 +1759,13 @@ impl UiApp for NotchApp {
                     self.cal_state.syncing = true;
                 }
             }
-            UiEvent::GcalSyncDone { ok: _, count: _, message } => {
+            UiEvent::GcalSyncDone { ok, count: _, message } => {
                 self.settings_state.gcal_busy = false;
                 self.cal_state.syncing = false;
-                if self.settings_state.gcal_msg.is_empty()
+                self.cal_state.sync_ok = ok;
+                self.cal_state.sync_status = if ok { String::new() } else { message.clone() };
+                if !ok
+                    || self.settings_state.gcal_msg.is_empty()
                     || self.settings_state.gcal_msg.starts_with("Menyinkron")
                     || self.settings_state.gcal_msg.starts_with("Sinkron")
                 {
@@ -1960,7 +1980,6 @@ impl UiApp for NotchApp {
             }
             UiEvent::IncomingCallDetected(mut payload) => {
                 if !self.settings.dnd
-                    && self.active_call.is_none()
                     && !self.is_assistant_overlay_active()
                     && !matches!(&self.popup, PopupState::Notif { payload: p, .. } if p.is_call)
                 {
@@ -1999,62 +2018,68 @@ impl UiApp for NotchApp {
                     }
                 }
             }
-            UiEvent::ActiveCallStarted(mut call) => {
-                call.started_at_ms = now_ms;
-                self.call_mic_idle_since_ms = None;
-                self.call_mic_ever_seen = false;
-                self.call_ui_absent_hits = 0;
-                self.last_call_ui_probe_ms = now_ms;
-                self.call_ui_probe_inflight = false;
-                crate::backend::logfile::append(&format!(
-                    "[call] active call started app='{}' caller='{}' hwnd={}",
-                    call.app, call.caller, call.call_hwnd
-                ));
-                self.active_call = Some(call);
-            }
-            UiEvent::CallUiProbeResult {
-                call_started_ms,
-                still_active,
-            } => {
-                self.call_ui_probe_inflight = false;
-                if self
-                    .active_call
-                    .as_ref()
-                    .is_some_and(|c| c.started_at_ms == call_started_ms)
-                {
-                    match still_active {
-                        Some(true) => {
-                            self.call_ui_absent_hits = 0;
+            UiEvent::WeatherUpdated(w) => {
+                if w.error.is_empty() {
+                    if w.auto_detected {
+                        self.weather_cache.insert(String::new(), w.clone());
+                    } else {
+                        let k = self.settings.weather_location.trim().to_lowercase();
+                        if !k.is_empty() {
+                            self.weather_cache.insert(k, w.clone());
                         }
-                        Some(false) => {
-                            self.call_ui_absent_hits = self.call_ui_absent_hits.saturating_add(1);
-                            if self.call_ui_absent_hits >= 2 {
-                                crate::backend::logfile::append("[call] ended: browser call UI gone");
-                                self.active_call = None;
-                                self.call_mic_idle_since_ms = None;
-                                self.call_mic_ever_seen = false;
-                                self.call_ui_absent_hits = 0;
-                            }
-                        }
-                        None => {}
                     }
                 }
+                self.weather = Some(w);
+                needs_redraw = (self.is_open && self.active_tab == ActiveTab::Glance)
+                    || self.settings_window_open;
             }
-            UiEvent::ActiveCallEnded => {
-                self.active_call = None;
-                self.call_mic_idle_since_ms = None;
-                self.call_mic_ever_seen = false;
-                self.call_ui_absent_hits = 0;
-                self.call_ui_probe_inflight = false;
-                if let PopupState::Notif {
-                    payload,
-                    replying: false,
-                    ..
-                } = &self.popup
+            UiEvent::WeatherCitySnapshot { key, snapshot } => {
+                let active_key = self.settings.weather_location.trim().to_lowercase();
+                if snapshot.error.is_empty() || !self.weather_cache.contains_key(&key) {
+                    self.weather_cache.insert(key.clone(), snapshot.clone());
+                }
+                if key == active_key && snapshot.error.is_empty() {
+                    self.weather = Some(snapshot);
+                }
+                needs_redraw = (self.is_open && self.active_tab == ActiveTab::Glance)
+                    || self.settings_window_open;
+            }
+            UiEvent::WeatherCitySearchResult {
+                query,
+                results,
+                error: _,
+            } => {
+                self.home_state.weather_search_busy = false;
+                if self
+                    .home_state
+                    .weather_search_inp
+                    .text
+                    .trim()
+                    .eq_ignore_ascii_case(&query)
                 {
-                    if payload.is_call {
-                        self.popup = PopupState::None;
-                    }
+                    self.home_state.weather_search_results = results;
+                }
+                needs_redraw = self.is_open && self.active_tab == ActiveTab::Glance;
+            }
+            UiEvent::PhoneShareUpdated(s) => {
+                let newly_asking = !s.asking.is_empty() && self.phone_share.asking.is_empty();
+                self.phone_share = s;
+                if newly_asking && !self.is_assistant_overlay_active() {
+                    self.tucked = false;
+                    self.is_open = true;
+                    self.active_tab = ActiveTab::Files;
+                    self.files_state.sub = FilesSubTab::Files;
+                    self.files_state.phone_open = true;
+                    self.close_after_ms = None;
+                    self.last_interaction_ms = now_ms;
+                }
+            }
+            UiEvent::RevealRequested => {
+                self.tucked = false;
+                if !self.popup.is_active() {
+                    self.is_open = true;
+                    self.close_after_ms = None;
+                    self.last_interaction_ms = now_ms;
                 }
             }
             UiEvent::OutsideClick => {
@@ -2081,10 +2106,19 @@ impl UiApp for NotchApp {
                 }
                 if self.is_open && !self.pinned && !self.popup.is_active() && !self.files_drag_over {
                     self.is_open = false;
+                    self.home_state.weather_expanded = false;
+                    self.home_state.weather_show_hourly = false;
                     self.close_after_ms = None;
                     changed = true;
                 }
                 needs_redraw = changed;
+            }
+            UiEvent::DisplaysChanged(list) => {
+                self.settings_state.displays = list;
+                needs_redraw = self.settings_window_open;
+            }
+            UiEvent::FollowDisplayChanged(_) => {
+                needs_redraw = false;
             }
             UiEvent::WindowBoundsResynced | UiEvent::RequestRedraw => {}
         }
@@ -2095,7 +2129,6 @@ impl UiApp for NotchApp {
         self.last_now_ms = now_ms;
         let had_popup = self.popup.is_active();
         let had_moment = self.hardware_moment.is_some();
-        let had_call = self.active_call.is_some();
         let had_focus_sec = self.focus_remaining_sec;
 
         if now_ms.saturating_sub(self.last_sec_wall_ms) >= 1000 {
@@ -2133,7 +2166,6 @@ impl UiApp for NotchApp {
             || trim_due
             || self.popup.is_active() != had_popup
             || self.hardware_moment.is_some() != had_moment
-            || self.active_call.is_some() != had_call
             || (self.focus_running && self.focus_remaining_sec != had_focus_sec)
             || self.close_after_ms.is_some()
             || !self.pending_approvals.is_empty()
@@ -2215,7 +2247,6 @@ impl UiApp for NotchApp {
             || self.voice_live
             || self.convo_thinking
             || self.convo_live_running
-            || self.active_call.is_some()
             || self.svc.voice.is_recording()
             || self.svc.voice.is_speaking()
             || matches!(
@@ -2279,7 +2310,6 @@ impl UiApp for NotchApp {
             lyrics: &self.lyrics,
             closed_lyrics_enabled: self.settings.lyrics_on_closed,
             privacy: &self.privacy,
-            active_call: self.active_call.as_ref(),
             battery_pct: bat_pct,
             battery_charging: self.battery.charging,
             hardware_moment: self.hardware_moment.as_ref(),
@@ -2733,12 +2763,35 @@ impl UiApp for NotchApp {
         } else if self.is_open && cur_h > 48.0 {
             d2d.push_notch_clip(notch_rect, self.sp_br.pos.max(2.0), 0.0, use_island_shell);
 
+            fn tab_order(t: ActiveTab) -> u8 {
+                match t {
+                    ActiveTab::Glance => 0,
+                    ActiveTab::Desk => 1,
+                    ActiveTab::Files => 2,
+                    ActiveTab::Music => 3,
+                    ActiveTab::Calendar => 4,
+                    ActiveTab::Conversation => 5,
+                    ActiveTab::Notifs => 6,
+                    ActiveTab::Settings => 7,
+                }
+            }
             if self.prev_rendered_tab != Some(self.active_tab) {
+                self.tab_switch_dir = if let Some(prev) = self.prev_rendered_tab {
+                    if tab_order(self.active_tab) >= tab_order(prev) {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                } else {
+                    1.0
+                };
                 self.prev_rendered_tab = Some(self.active_tab);
                 self.tab_fade_start_ms = input.now_ms;
             }
-            let fade_t = ((input.now_ms.saturating_sub(self.tab_fade_start_ms)) as f32 / 140.0).clamp(0.0, 1.0);
-            let tab_alpha = 1.0 - (1.0 - fade_t).powi(2);
+            let fade_t =
+                ((input.now_ms.saturating_sub(self.tab_fade_start_ms)) as f32 / 185.0).clamp(0.0, 1.0);
+            let tab_alpha = 1.0 - (1.0 - fade_t).powi(3);
+            let slide_x = (1.0 - tab_alpha) * 12.0 * self.tab_switch_dir;
 
             let unread = self.notifs.iter().filter(|n| !n.read).count();
             let media_playing_now = self.media.as_ref().map(|m| m.is_playing).unwrap_or(false);
@@ -2757,7 +2810,6 @@ impl UiApp for NotchApp {
                     media_playing_now,
                     self.update_available.is_some(),
                     &self.privacy,
-                    self.active_call.as_ref(),
                     accent,
                     input,
                 )
@@ -2767,22 +2819,29 @@ impl UiApp for NotchApp {
 
             // In Island Mode, keep tab cards pinned at `island_base_h + 20.0` so hovering the bottom
             // expands ONLY the Island shell downward by +34px to reveal logos cleanly beneath cards.
-            let tab_rect = if is_island {
+            let base_tab_rect = if is_island {
                 Rect::new(notch_rect.x, notch_rect.y - 24.0, notch_rect.w, island_base_h + 20.0)
             } else {
                 notch_rect
             };
+            let tab_rect = Rect::new(
+                base_tab_rect.x + slide_x,
+                base_tab_rect.y,
+                base_tab_rect.w,
+                base_tab_rect.h,
+            );
 
             let tab_bounds = Rect::new(
-                tab_rect.x + 14.0,
-                tab_rect.y + 40.0,
-                tab_rect.w - 28.0,
-                tab_rect.h - 52.0,
+                base_tab_rect.x,
+                base_tab_rect.y + 38.0,
+                base_tab_rect.w,
+                (base_tab_rect.h - 46.0).max(20.0),
             );
             let pushed_fade = d2d.push_opacity_layer(tab_bounds, tab_alpha);
 
             match self.active_tab {
                 ActiveTab::Glance => {
+                    let was_weather_open = self.home_state.weather_expanded;
                     let act = draw_glance(
                         d2d,
                         &mut self.hits,
@@ -2798,6 +2857,8 @@ impl UiApp for NotchApp {
                         &self.live_usage,
                         &self.battery,
                         &self.ai_limits,
+                        self.weather.as_ref(),
+                        &self.weather_cache,
                         self.focus_running,
                         self.focus_remaining_sec,
                         self.focus_total_sec,
@@ -2811,6 +2872,9 @@ impl UiApp for NotchApp {
                         &self.svc.rt,
                         input,
                     );
+                    if !was_weather_open && self.home_state.weather_expanded {
+                        self.refresh_saved_weather_cities(false);
+                    }
                     if let Some(tab) = act.switch_tab {
                         if tab == ActiveTab::Settings {
                             self.request_open_settings(None);
@@ -2903,7 +2967,10 @@ impl UiApp for NotchApp {
                         &self.shelf,
                         &self.search_hits,
                         self.files_drag_over,
+                        self.settings.is_id(),
                         accent,
+                        &self.phone_share,
+                        &self.svc.phone_share,
                         &mut self.files_state,
                         &self.svc.store,
                         &self.svc.ui,
@@ -2989,6 +3056,7 @@ impl UiApp for NotchApp {
                         &self.custom_photo,
                         accent,
                         &self.ai_limits,
+                        self.weather.as_ref(),
                         &self.hotkey_failures,
                         &mut self.settings_state,
                         &mut self.comp_renderer,
@@ -3014,7 +3082,8 @@ impl UiApp for NotchApp {
                 && !((input.wheel_x < 0.0 && self.files_state.scroll.offset <= 1.0)
                     || (input.wheel_x > 0.0
                         && self.files_state.scroll.offset >= files_max_off - 1.0));
-            if input.mouse_inside
+            if self.settings.two_finger_swipe
+                && input.mouse_inside
                 && notch_rect.contains(input.mouse_x, input.mouse_y)
                 && !files_scrolling_h
             {
@@ -3023,25 +3092,25 @@ impl UiApp for NotchApp {
                         self.swipe_accum_x += input.wheel_x;
                         if self.swipe_accum_x.abs() >= 0.42 {
                             let dir: isize = if self.swipe_accum_x > 0.0 { 1 } else { -1 };
-                            let ordered: Vec<ActiveTab> = [
+                            let mut ordered: Vec<ActiveTab> = Vec::with_capacity(6);
+                            for (t, k) in [
                                 (ActiveTab::Glance, "glance"),
                                 (ActiveTab::Desk, "desk"),
                                 (ActiveTab::Files, "files"),
                                 (ActiveTab::Music, "music"),
                                 (ActiveTab::Calendar, "cal"),
                                 (ActiveTab::Conversation, "conversation"),
-                            ]
-                            .into_iter()
-                            .filter(|(t, k)| {
-                                *k == "glance"
+                            ] {
+                                if k == "glance"
                                     || !self
                                         .settings
                                         .hidden_views
                                         .iter()
-                                        .any(|v| ActiveTab::from_enabled_key(v) == Some(*t))
-                            })
-                            .map(|(t, _)| t)
-                            .collect();
+                                        .any(|v| ActiveTab::from_enabled_key(v) == Some(t))
+                                {
+                                    ordered.push(t);
+                                }
+                            }
                             if !ordered.is_empty() {
                                 let next_tab = match ordered.iter().position(|&t| t == self.active_tab) {
                                     Some(idx) => {
@@ -3108,7 +3177,6 @@ impl UiApp for NotchApp {
                     media_playing_now,
                     self.update_available.is_some(),
                     &self.privacy,
-                    self.active_call.as_ref(),
                     accent,
                     input,
                 );
@@ -3131,26 +3199,6 @@ impl UiApp for NotchApp {
                 let mut m = Map::new();
                 m.insert("dnd".to_string(), Value::Bool(!self.settings.dnd));
                 self.svc.store.patch_settings(Some(&self.svc.ui), m);
-            }
-            if tb.end_call {
-                let decline = self
-                    .active_call
-                    .as_ref()
-                    .filter(|c| !system::is_browser_raw_app(&c.raw_app))
-                    .map(|c| (c.raw_app.clone(), c.decline_args.clone()));
-                self.active_call = None;
-                self.call_mic_idle_since_ms = None;
-                self.call_mic_ever_seen = false;
-                self.call_ui_absent_hits = 0;
-                self.call_ui_probe_inflight = false;
-                if let Some((raw_app, args)) = decline {
-                    if !args.is_empty() {
-                        self.svc.rt.spawn_blocking(move || {
-                            let _ =
-                                crate::backend::system::activate_toast_com(&raw_app, &args, None);
-                        });
-                    }
-                }
             }
 
             d2d.pop_layer();
@@ -3176,6 +3224,12 @@ impl UiApp for NotchApp {
                 self.close_after_ms = None;
                 self.last_interaction_ms = input.now_ms;
             }
+            self.home_state.weather_expanded = false;
+            self.home_state.weather_show_hourly = false;
+            self.home_state.weather_search_inp.clear();
+            self.home_state.weather_search_results.clear();
+            self.home_state.weather_search_last_q.clear();
+            self.home_state.weather_search_dirty_ms = None;
         }
 
         draw_tooltip(d2d, &self.hits, input.now_ms, canvas_w);
@@ -3295,6 +3349,7 @@ impl UiApp for NotchApp {
             || (self.music_glow_alpha - target_music_glow).abs() > 0.004
             || self.hardware_moment.is_some()
             || self.hits.any_switch_animating()
+            || self.files_state.is_animating()
             || self.convo_thinking
             || self.voice_live
             || self.svc.voice.is_recording()
@@ -3306,7 +3361,7 @@ impl UiApp for NotchApp {
         // - 55ms (~18 FPS) + 64 DIP top-strip dirty upload for closed equalizer / call / focus
         // - 1000ms + on_idle_tick full D2D skip (0% UI CPU) when completely idle
         let closed_passive_anim =
-            !shown_open && (is_playing_song || self.active_call.is_some() || self.focus_running);
+            !shown_open && (is_playing_song || self.focus_running);
 
         let frame_interval_ms = if fast_anim {
             16
@@ -3376,6 +3431,9 @@ impl UiApp for NotchApp {
         let prev_gcal_guide = self.settings_state.gcal_show_guide;
         let prev_gcal_link = !self.settings_state.gcal_auth_url.is_empty();
         let prev_sel_integ = self.settings_state.selected_integration;
+        let prev_lt_path = self.settings_state.local_tts_path_open;
+        let prev_mem_edit = self.settings_state.mem_editing_id.is_some();
+        let prev_cat_hov = self.settings_state.mem_cat_hovered;
         draw_settings(
             d2d,
             &mut self.settings_hits,
@@ -3384,6 +3442,7 @@ impl UiApp for NotchApp {
             &self.custom_photo,
             accent,
             &self.ai_limits,
+            self.weather.as_ref(),
             &self.hotkey_failures,
             &mut self.settings_state,
             &mut self.comp_renderer,
@@ -3412,7 +3471,10 @@ impl UiApp for NotchApp {
             || self.settings_state.ob_show_mcp_copy != prev_mcp
             || self.settings_state.gcal_show_guide != prev_gcal_guide
             || (!self.settings_state.gcal_auth_url.is_empty()) != prev_gcal_link
-            || self.settings_state.selected_integration != prev_sel_integ;
+            || self.settings_state.selected_integration != prev_sel_integ
+            || self.settings_state.local_tts_path_open != prev_lt_path
+            || self.settings_state.mem_editing_id.is_some() != prev_mem_edit
+            || self.settings_state.mem_cat_hovered != prev_cat_hov;
         let anim = nav_moving
             || scroll_moving
             || layout_changed

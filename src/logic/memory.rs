@@ -94,6 +94,44 @@ pub fn save(store: &StoreManager, ui: Option<&UiSender>, fact: &str, category: &
     Some(entry)
 }
 
+pub fn update_in_list(
+    list: &mut Vec<AiMemoryEntry>,
+    id: &str,
+    fact: &str,
+    category: &str,
+    now_ms: i64,
+) -> Option<AiMemoryEntry> {
+    let clean_id = id.trim();
+    let clean_fact = fact.trim();
+    if clean_id.is_empty() || clean_fact.is_empty() {
+        return None;
+    }
+    let clean_cat = {
+        let c = category.trim();
+        if c.is_empty() { "umum" } else { c }
+    };
+    let item = list
+        .iter_mut()
+        .find(|m| m.id.eq_ignore_ascii_case(clean_id))?;
+    item.fact = clean_fact.to_string();
+    item.category = clean_cat.to_string();
+    item.at = now_ms;
+    Some(item.clone())
+}
+
+pub fn update(
+    store: &StoreManager,
+    ui: Option<&UiSender>,
+    id: &str,
+    fact: &str,
+    category: &str,
+) -> Option<AiMemoryEntry> {
+    let mut list = load(store);
+    let entry = update_in_list(&mut list, id, fact, category, now_unix_ms())?;
+    persist(store, ui, &list);
+    Some(entry)
+}
+
 pub fn delete(store: &StoreManager, ui: Option<&UiSender>, id_or_query: &str) -> usize {
     let mut list = load(store);
     let removed = delete_in_list(&mut list, id_or_query);
@@ -137,7 +175,12 @@ mod tests {
 
         assert_eq!(delete_in_list(&mut list, &first.id), 1);
         assert_eq!(list.len(), 1);
-        assert_eq!(delete_in_list(&mut list, "zacky"), 1);
+        let remaining_id = list[0].id.clone();
+        let edited = update_in_list(&mut list, &remaining_id, "Nama user Raka", "umum", 400).unwrap();
+        assert_eq!(edited.id, remaining_id);
+        assert_eq!(edited.fact, "Nama user Raka");
+        assert_eq!(edited.category, "umum");
+        assert_eq!(delete_in_list(&mut list, "raka"), 1);
         assert!(list.is_empty());
         assert_eq!(format_prompt_block(&list), "");
     }

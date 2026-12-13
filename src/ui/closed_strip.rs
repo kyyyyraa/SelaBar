@@ -1,4 +1,4 @@
-use crate::events::{ActiveCallInfo, PrivacySnapshot, SmtcSessionInfo};
+use crate::events::{PrivacySnapshot, SmtcSessionInfo};
 use crate::logic::lyrics::LyricsState;
 use crate::ui::d2d::{Color, D2dEngine, Rect, TextStyle};
 use crate::ui::icons::IconId;
@@ -28,7 +28,6 @@ pub struct ClosedStripState<'a> {
     pub lyrics: &'a LyricsState,
     pub closed_lyrics_enabled: bool,
     pub privacy: &'a PrivacySnapshot,
-    pub active_call: Option<&'a ActiveCallInfo>,
     pub battery_pct: Option<u32>,
     pub battery_charging: bool,
     pub hardware_moment: Option<&'a HardwareMoment>,
@@ -52,9 +51,6 @@ pub fn target_closed_width(
     }
     if state.hardware_moment.is_some() {
         return if is_island { 244.0 } else { 264.0 };
-    }
-    if state.active_call.is_some() {
-        return if is_island { 244.0 } else { 260.0 };
     }
     if state.lyrics.mid_active(state.closed_lyrics_enabled) {
         if let Some(m) = state.media {
@@ -166,63 +162,7 @@ pub fn draw_closed_strip(
         }
     }
 
-    // 2. Active Voice / Video Call Strip (green phone left + caller middle + live MM:SS timer right)
-    if let Some(call) = state.active_call {
-        let pulse = (t * 3.2).sin() * 0.5 + 0.5;
-        let phone_cx = inner.x + 9.0;
-        let phone_cy = inner.center_y();
-        d2d.fill_circle(
-            phone_cx,
-            phone_cy,
-            10.5,
-            Color::rgb(34, 197, 94).with_alpha(0.22 + pulse * 0.18),
-        );
-        d2d.fill_circle(phone_cx, phone_cy, 8.2, Color::rgb(34, 197, 94));
-        d2d.draw_icon(
-            IconId::Phone,
-            Rect::new(phone_cx - 4.8, phone_cy - 4.8, 9.6, 9.6),
-            Color::white(0.98),
-            2.1,
-            1.0,
-        );
-
-        let secs = input.now_ms.saturating_sub(call.started_at_ms) / 1000;
-        let mm = secs / 60;
-        let ss = secs % 60;
-        let dur_txt = format!("{:02}:{:02}", mm, ss);
-        let right_end = draw_right_dots_only(d2d, hits, inner, state, input);
-
-        let st_dur = TextStyle::default()
-            .size(10.5)
-            .semibold()
-            .color(Color::rgb(74, 222, 128))
-            .right()
-            .vcenter()
-            .nowrap();
-        let (dw, _) = d2d.measure_text(&dur_txt, 60.0, &st_dur);
-        let dur_x = (right_end - dw - 2.0).max(inner.x + 110.0);
-        d2d.draw_text(&dur_txt, Rect::new(dur_x, inner.y, dw + 2.0, inner.h), &st_dur);
-
-        let mid_x = phone_cx + 14.0;
-        let mid_w = (dur_x - mid_x - 8.0).max(0.0);
-        if mid_w > 28.0 {
-            d2d.draw_text(
-                &call.caller,
-                Rect::new(mid_x, inner.y, mid_w, inner.h),
-                &TextStyle::default()
-                    .size(10.5)
-                    .medium()
-                    .color(Color::white(0.84))
-                    .vcenter()
-                    .ellipsis(),
-            );
-        }
-
-        d2d.pop_layer();
-        return act;
-    }
-
-    // 3. Focus Running Strip (11x11 ring on left + M:SS, optional closed lyric, clock + dots on right)
+    // 2. Focus Running Strip (11x11 ring on left + M:SS, optional closed lyric, clock + dots on right)
     if state.focus_running {
         let total = state.focus_total_sec.max(1) as f32;
         let rem = state.focus_remaining_sec.min(state.focus_total_sec) as f32;

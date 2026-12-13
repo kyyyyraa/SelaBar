@@ -424,6 +424,19 @@ pub async fn start_oauth_flow(
         return;
     }
 
+    let granted_scope = token_json
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !granted_scope.is_empty() && !granted_scope.to_ascii_lowercase().contains("calendar") {
+        ui.send(UiEvent::GcalAuthDone {
+            ok: false,
+            email: String::new(),
+            message: "Izin Google Calendar belum dicentang saat login Google. Klik Generate & Salin Link ulang lalu centang semua izin Google Calendar.".to_string(),
+        });
+        return;
+    }
+
     let email = fetch_google_email(&access_token).await.unwrap_or_default();
     store.write_gcal_access_token(Some(&ui), &access_token);
     if !refresh_token.is_empty() {
@@ -766,48 +779,72 @@ pub fn merge_gcal_events(existing: &[CalendarEvent], fetched: Vec<CalendarEvent>
     merged
 }
 
-async fn fetch_calendar_list(token: &str, fallback_id: &str) -> Vec<GoogleCalendarMeta> {
+async fn fetch_calendar_list(
+    token: &str,
+    fallback_id: &str,
+) -> Result<Vec<GoogleCalendarMeta>, (u16, String)> {
     let url = format!("{}/users/me/calendarList?minAccessRole=reader", GCAL_API_BASE);
-    if let Ok(resp) = http_client().get(&url).bearer_auth(token).send().await {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<Value>().await {
-                if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
-                    let list: Vec<GoogleCalendarMeta> = items
-                        .iter()
-                        .filter(|c| c.get("selected").and_then(|v| v.as_bool()).unwrap_or(true))
-                        .filter_map(|c| {
-                            let id = c.get("id")?.as_str()?.trim().to_string();
-                            if id.is_empty() {
-                                return None;
-                            }
-                            let is_primary = c
-                                .get("primary")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            let name = c
-                                .get("summaryOverride")
-                                .or_else(|| c.get("summary"))
-                                .and_then(|v| v.as_str())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(if is_primary { "Primary" } else { "Google" })
-                                .to_string();
-                            let color = c
-                                .get("backgroundColor")
-                                .and_then(|v| v.as_str())
-                                .map(str::trim)
-                                .filter(|s| s.starts_with('#') && s.len() == 7)
-                                .unwrap_or("#38BDF8")
-                                .to_string();
-                            Some(GoogleCalendarMeta { id, name, color })
-                        })
-                        .take(8)
-                        .collect();
-                    if !list.is_empty() {
-                        return list;
-                    }
+    let resp = http_client()
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| (0u16, format!("Koneksi Google gagal: {e}")))?;
+    let status = resp.status().as_u16();
+    let val: Value = resp.json().await.unwrap_or(Value::Null);
+    if status >= 400 {
+        let msg = val
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|v| v.as_str())
+            .or_else(|| val.get("error_description").and_then(|v| v.as_str()))
+            .unwrap_or("calendarList gagal")
+            .to_string();
+        return Err((status, msg));
+    }
+
+    if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+        let mut with_primary: Vec<(bool, GoogleCalendarMeta)> = items
+            .iter()
+            .filter(|c| !c.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false))
+            .filter(|c| {
+                let is_primary = c.get("primary").and_then(|v| v.as_bool()).unwrap_or(false);
+                let selected = c.get("selected").and_then(|v| v.as_bool()).unwrap_or(true);
+                let role = c.get("accessRole").and_then(|v| v.as_str()).unwrap_or("");
+                is_primary || selected || role == "owner" || role == "writer"
+            })
+            .filter_map(|c| {
+                let id = c.get("id")?.as_str()?.trim().to_string();
+                if id.is_empty() {
+                    return None;
                 }
-            }
+                let is_primary = c
+                    .get("primary")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let name = c
+                    .get("summaryOverride")
+                    .or_else(|| c.get("summary"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(if is_primary { "Primary" } else { "Google" })
+                    .to_string();
+                let color = c
+                    .get("backgroundColor")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| s.starts_with('#') && s.len() == 7)
+                    .unwrap_or("#38BDF8")
+                    .to_string();
+                Some((is_primary, GoogleCalendarMeta { id, name, color }))
+            })
+            .collect();
+        with_primary.sort_by_key(|(is_p, _)| !*is_p);
+        let list: Vec<GoogleCalendarMeta> =
+            with_primary.into_iter().take(25).map(|(_, m)| m).collect();
+        if !list.is_empty() {
+            return Ok(list);
         }
     }
 
@@ -816,17 +853,46 @@ async fn fetch_calendar_list(token: &str, fallback_id: &str) -> Vec<GoogleCalend
     } else {
         fallback_id.trim()
     };
-    vec![GoogleCalendarMeta {
+    Ok(vec![GoogleCalendarMeta {
         id: fid.to_string(),
         name: "Primary".to_string(),
         color: "#F59E0B".to_string(),
-    }]
+    }])
+}
+
+fn friendly_gcal_sync_error(status: u16, raw: &str) -> String {
+    let low = raw.to_ascii_lowercase();
+    if status == 401 {
+        return "Sesi Google kedaluwarsa (401). Putuskan lalu hubungkan ulang Google Calendar."
+            .to_string();
+    }
+    if status == 403
+        && (low.contains("insufficient")
+            || low.contains("permission")
+            || low.contains("scope"))
+    {
+        return "Izin Google Calendar kurang (403). Putuskan di Settings lalu hubungkan ulang & centang akses Google Calendar.".to_string();
+    }
+    if status == 403
+        && (low.contains("accessnotconfigured")
+            || low.contains("not enabled")
+            || low.contains("has not been used"))
+    {
+        return "Google Calendar API belum aktif di Google Cloud Console project Anda (403)."
+            .to_string();
+    }
+    if status > 0 {
+        format!("Gagal sinkron Google ({status}): {}", raw.chars().take(90).collect::<String>())
+    } else {
+        format!("Gagal sinkron Google: {}", raw.chars().take(90).collect::<String>())
+    }
 }
 
 pub async fn sync_events(store: &StoreManager, ui: &UiSender) -> Result<usize, String> {
-    let token = match ensure_valid_access_token(store, Some(ui)).await {
+    let mut token = match ensure_valid_access_token(store, Some(ui)).await {
         Ok(t) => t,
         Err(e) => {
+            crate::backend::logfile::append(&format!("[gcal] token error: {}", e));
             ui.send(UiEvent::GcalSyncDone {
                 ok: false,
                 count: 0,
@@ -837,46 +903,146 @@ pub async fn sync_events(store: &StoreManager, ui: &UiSender) -> Result<usize, S
     };
 
     let settings = store.get_settings();
-    let calendars = fetch_calendar_list(&token, &settings.gcal_calendar_id).await;
-
-    let now_utc = Utc::now();
-    let time_min = (now_utc - ChronoDur::days(7)).to_rfc3339();
-    let time_max = (now_utc + ChronoDur::days(45)).to_rfc3339();
-    let range_qs = form_encode(&[
-        ("singleEvents", "true"),
-        ("orderBy", "startTime"),
-        ("timeMin", &time_min),
-        ("timeMax", &time_max),
-        ("maxResults", "150"),
-    ]);
-
-    let mut fetched: Vec<CalendarEvent> = Vec::new();
-    for cal in &calendars {
-        let url = format!(
-            "{}/calendars/{}/events?{}",
-            GCAL_API_BASE,
-            urlencode(&cal.id),
-            range_qs
-        );
-        let Ok(resp) = http_client().get(&url).bearer_auth(&token).send().await else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(val) = resp.json::<Value>().await else {
-            continue;
-        };
-        if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
-            for item in items {
-                if let Some(ev) = parse_google_event_item(item, &cal.id, &cal.name, &cal.color) {
-                    fetched.push(ev);
+    let calendars = match fetch_calendar_list(&token, &settings.gcal_calendar_id).await {
+        Ok(c) => c,
+        Err((401, _)) => {
+            // Force refresh once when cached access_token expired early / revoked
+            let mut p = Map::new();
+            p.insert("gcalTokenExpiresAt".to_string(), json!(0));
+            store.patch_settings(Some(ui), p);
+            token = match ensure_valid_access_token(store, Some(ui)).await {
+                Ok(t) => t,
+                Err(e) => {
+                    crate::backend::logfile::append(&format!("[gcal] refresh-on-401 failed: {}", e));
+                    ui.send(UiEvent::GcalSyncDone {
+                        ok: false,
+                        count: 0,
+                        message: e.clone(),
+                    });
+                    return Err(e);
+                }
+            };
+            match fetch_calendar_list(&token, &settings.gcal_calendar_id).await {
+                Ok(c) => c,
+                Err((st, msg)) => {
+                    let friendly = friendly_gcal_sync_error(st, &msg);
+                    crate::backend::logfile::append(&format!("[gcal] calendarList failed: {}", friendly));
+                    ui.send(UiEvent::GcalSyncDone {
+                        ok: false,
+                        count: 0,
+                        message: friendly.clone(),
+                    });
+                    return Err(friendly);
                 }
             }
         }
+        Err((st, msg)) => {
+            let friendly = friendly_gcal_sync_error(st, &msg);
+            crate::backend::logfile::append(&format!("[gcal] calendarList failed: {}", friendly));
+            ui.send(UiEvent::GcalSyncDone {
+                ok: false,
+                count: 0,
+                message: friendly.clone(),
+            });
+            return Err(friendly);
+        }
+    };
+
+    let now_utc = Utc::now();
+    let time_min = (now_utc - ChronoDur::days(30)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let time_max = (now_utc + ChronoDur::days(180)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    let mut fetched: Vec<CalendarEvent> = Vec::new();
+    let mut succeeded_cals = 0usize;
+    let mut first_err: Option<(u16, String)> = None;
+
+    for cal in &calendars {
+        let mut page_token = String::new();
+        let mut cal_ok = false;
+        for _page in 0..4 {
+            let mut pairs = vec![
+                ("singleEvents", "true"),
+                ("orderBy", "startTime"),
+                ("timeMin", &time_min),
+                ("timeMax", &time_max),
+                ("maxResults", "250"),
+            ];
+            if !page_token.is_empty() {
+                pairs.push(("pageToken", &page_token));
+            }
+            let range_qs = form_encode(&pairs);
+            let url = format!(
+                "{}/calendars/{}/events?{}",
+                GCAL_API_BASE,
+                urlencode(&cal.id),
+                range_qs
+            );
+            let resp = match http_client().get(&url).bearer_auth(&token).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some((0, e.to_string()));
+                    }
+                    break;
+                }
+            };
+            let st = resp.status().as_u16();
+            let val: Value = resp.json().await.unwrap_or(Value::Null);
+            if st >= 400 {
+                let msg = val
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("events request gagal")
+                    .to_string();
+                if first_err.is_none() {
+                    first_err = Some((st, msg));
+                }
+                break;
+            }
+            cal_ok = true;
+            if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+                for item in items {
+                    if let Some(ev) = parse_google_event_item(item, &cal.id, &cal.name, &cal.color) {
+                        fetched.push(ev);
+                    }
+                }
+            }
+            page_token = val
+                .get("nextPageToken")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if page_token.is_empty() {
+                break;
+            }
+        }
+        if cal_ok {
+            succeeded_cals += 1;
+        }
+    }
+
+    if succeeded_cals == 0 {
+        let (st, msg) = first_err.unwrap_or((0, "Tidak ada kalender yang berhasil disinkron".to_string()));
+        let friendly = friendly_gcal_sync_error(st, &msg);
+        crate::backend::logfile::append(&format!("[gcal] sync failed across {} calendars: {}", calendars.len(), friendly));
+        ui.send(UiEvent::GcalSyncDone {
+            ok: false,
+            count: 0,
+            message: friendly.clone(),
+        });
+        return Err(friendly);
     }
 
     let count = fetched.len();
+    crate::backend::logfile::append(&format!(
+        "[gcal] synced {} events across {}/{} calendars",
+        count,
+        succeeded_cals,
+        calendars.len()
+    ));
+
     let existing: Vec<CalendarEvent> =
         serde_json::from_value(store.get("calendarEvents")).unwrap_or_default();
     let merged = merge_gcal_events(&existing, fetched);

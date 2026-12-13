@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>SelaBar Shelf</title>
+<style>
+:root{color-scheme:dark;--bg:#0b0c10;--card:#15171e;--raised:#20232d;--border:rgba(255,255,255,.10);--text:#f5f6fa;--dim:rgba(245,246,250,.62);--faint:rgba(245,246,250,.40);--green:#30d158;--red:#ff5f56;--blue:#38bdf8;--r:16px}
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100vh;background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif;padding:max(18px,env(safe-area-inset-top)) 16px max(34px,env(safe-area-inset-bottom))}
+main{max-width:520px;margin:0 auto}
+.top{display:flex;align-items:center;gap:12px;margin-bottom:22px}
+.logo{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,#38bdf8,#6366f1);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:18px;color:#0b0c10;flex:none}
+.top h1{font-size:18px;font-weight:650;letter-spacing:-.2px}
+.top p{font-size:13px;color:var(--dim)}
+section+section{margin-top:24px}
+h2{font-size:16px;font-weight:600;margin-bottom:4px}
+.lead{font-size:13px;color:var(--dim);margin-bottom:12px}
+.pick{width:100%;min-height:54px;border:0;border-radius:var(--r);background:#f5f6fa;color:#0b0c10;font:650 15px/1.2 inherit;display:flex;align-items:center;justify-content:center;gap:8px;cursor:pointer;padding:12px 18px}
+.pick:active{background:#dcdde4}
+.list{list-style:none;display:flex;flex-direction:column;gap:8px;margin-top:10px}
+.row{display:grid;grid-template-columns:46px minmax(0,1fr) auto;align-items:center;gap:12px;padding:10px 12px;border-radius:var(--r);background:var(--card);border:1px solid var(--border)}
+.thumb{width:46px;height:46px;border-radius:11px;background:var(--raised);display:flex;align-items:center;justify-content:center;overflow:hidden;font-size:12px;font-weight:700;color:var(--blue)}
+.thumb img{width:100%;height:100%;object-fit:cover}
+.name{font-size:14.5px;font-weight:600;overflow-wrap:anywhere}
+.sub{font-size:12.5px;color:var(--dim);margin-top:1px}
+.dl{padding:8px 14px;border-radius:20px;background:var(--raised);color:var(--text);text-decoration:none;font-size:13px;font-weight:600;white-space:nowrap}
+.dl:active{background:#2d313e}
+.bar{height:4px;border-radius:2px;background:var(--raised);margin-top:6px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--blue);transition:width .15s}
+.done .thumb{background:rgba(48,209,88,.18);color:var(--green)}
+.err .thumb{background:rgba(255,95,86,.18);color:var(--red)}
+.box{margin-top:34px;padding:28px 20px;border-radius:22px;background:var(--card);border:1px solid var(--border);text-align:center}
+.code{margin:16px 0 8px;font-size:44px;font-weight:750;letter-spacing:8px;padding-left:8px;font-variant-numeric:tabular-nums}
+.empty{padding:20px;border-radius:var(--r);border:1px dashed rgba(255,255,255,.18);color:var(--dim);font-size:13.5px;text-align:center}
+.hide{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <div class="top">
+    <div class="logo">S</div>
+    <div>
+      <h1>SelaBar Shelf</h1>
+      <p id="hdrSub">Menghubungkan ke laptop...</p>
+    </div>
+  </div>
+
+  <div id="waitView" class="box hide">
+    <h2 id="waitTitle">Menunggu Izin di Laptop</h2>
+    <p class="lead" id="waitDesc">Cocokkan kode 4 angka ini lalu klik <b>Izinkan</b> di SelaBar.</p>
+    <div class="code" id="pairCode">----</div>
+  </div>
+
+  <div id="mainView" class="hide">
+    <section>
+      <h2>Kirim ke Laptop</h2>
+      <p class="lead">File otomatis masuk ke Shelf SelaBar di laptopmu.</p>
+      <input id="fileInp" type="file" multiple class="hide">
+      <button id="pickBtn" class="pick" type="button">Pilih File / Foto dari HP</button>
+      <ul id="uploadList" class="list"></ul>
+    </section>
+
+    <section>
+      <h2>File di Shelf Laptop</h2>
+      <p class="lead">Tap Unduh untuk simpan ke HP.</p>
+      <div id="emptyShelf" class="empty">Belum ada file di Shelf laptop.</div>
+      <ul id="shelfList" class="list"></ul>
+    </section>
+  </div>
+</main>
+<script>
+const token = location.pathname.split('/').filter(Boolean).pop() || '';
+const waitView = document.getElementById('waitView');
+const mainView = document.getElementById('mainView');
+const pairCode = document.getElementById('pairCode');
+const waitTitle = document.getElementById('waitTitle');
+const waitDesc = document.getElementById('waitDesc');
+const hdrSub = document.getElementById('hdrSub');
+const fileInp = document.getElementById('fileInp');
+const pickBtn = document.getElementById('pickBtn');
+const uploadList = document.getElementById('uploadList');
+const shelfList = document.getElementById('shelfList');
+const emptyShelf = document.getElementById('emptyShelf');
+let pollTimer = null;
+
+function fmtSize(b){
+  if(b < 1024) return b + ' B';
+  if(b < 1048576) return (b/1024).toFixed(1) + ' KB';
+  if(b < 1073741824) return (b/1048576).toFixed(1) + ' MB';
+  return (b/1073741824).toFixed(2) + ' GB';
+}
+
+function uaLabel(){
+  const u = navigator.userAgent || '';
+  if(/Android/i.test(u)) return 'Android';
+  if(/iPhone|iPad/i.test(u)) return 'iPhone';
+  return 'Perangkat HP';
+}
+
+async function initPair(){
+  try{
+    const res = await fetch('/api/pair?token=' + encodeURIComponent(token), {
+      method: 'POST',
+      headers: {'X-Device-Name': uaLabel()}
+    });
+    if(!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    renderState(data);
+    pollTimer = setInterval(pollStatus, 1800);
+  }catch(e){
+    hdrSub.textContent = 'Koneksi terputus';
+    waitView.classList.remove('hide');
+    mainView.classList.add('hide');
+    waitTitle.textContent = 'Tidak Terhubung';
+    waitDesc.textContent = 'Sesi SelaBar tidak aktif atau di Wi-Fi berbeda.';
+    pairCode.textContent = '';
+  }
+}
+
+async function pollStatus(){
+  try{
+    const res = await fetch('/api/status?token=' + encodeURIComponent(token));
+    if(!res.ok) return;
+    const data = await res.json();
+    renderState(data);
+  }catch(_){}
+}
+
+let lastFilesSig = '';
+function renderState(data){
+  pairCode.textContent = data.code || '----';
+  if(data.state === 'allowed'){
+    hdrSub.textContent = 'Terhubung ke ' + (data.hostName || 'Laptop');
+    waitView.classList.add('hide');
+    mainView.classList.remove('hide');
+    renderFiles(data.files || []);
+  }else if(data.state === 'denied' || data.state === 'removed'){
+    hdrSub.textContent = 'Akses ditolak';
+    waitView.classList.remove('hide');
+    mainView.classList.add('hide');
+    waitTitle.textContent = data.state === 'denied' ? 'Permintaan Ditolak' : 'Koneksi Diputus';
+    waitDesc.textContent = 'Tutup halaman ini atau mulai ulang sesi di SelaBar.';
+    pairCode.textContent = '';
+    if(pollTimer){clearInterval(pollTimer); pollTimer = null;}
+  }else{
+    hdrSub.textContent = 'Meminta izin laptop...';
+    waitView.classList.remove('hide');
+    mainView.classList.add('hide');
+    waitTitle.textContent = 'Menunggu Izin di Laptop';
+    waitDesc.innerHTML = 'Cocokkan kode 4 angka ini lalu klik <b>Izinkan</b> di SelaBar.';
+  }
+}
+
+function renderFiles(files){
+  const sig = JSON.stringify(files);
+  if(sig === lastFilesSig) return;
+  lastFilesSig = sig;
+  shelfList.innerHTML = '';
+  emptyShelf.classList.toggle('hide', files.length > 0);
+  for(const f of files){
+    const li = document.createElement('li');
+    li.className = 'row';
+    const th = document.createElement('div');
+    th.className = 'thumb';
+    if(f.isImage){
+      const img = document.createElement('img');
+      img.src = '/api/file/' + f.idx + '?token=' + encodeURIComponent(token) + '&inline=1';
+      th.appendChild(img);
+    }else{
+      th.textContent = (f.ext || 'FILE').slice(0,4).toUpperCase();
+    }
+    const meta = document.createElement('div');
+    const nm = document.createElement('div');
+    nm.className = 'name';
+    nm.textContent = f.name;
+    const sb = document.createElement('div');
+    sb.className = 'sub';
+    sb.textContent = fmtSize(f.size || 0);
+    meta.append(nm, sb);
+    const a = document.createElement('a');
+    a.className = 'dl';
+    a.textContent = 'Unduh';
+    a.href = '/api/file/' + f.idx + '?token=' + encodeURIComponent(token);
+    a.setAttribute('download', f.name);
+    li.append(th, meta, a);
+    shelfList.appendChild(li);
+  }
+}
+
+pickBtn.addEventListener('click', () => fileInp.click());
+fileInp.addEventListener('change', async () => {
+  const list = Array.from(fileInp.files || []);
+  fileInp.value = '';
+  for(const file of list){
+    await uploadOne(file);
+  }
+  pollStatus();
+});
+
+function uploadOne(file){
+  return new Promise((resolve) => {
+    const li = document.createElement('li');
+    li.className = 'row';
+    const th = document.createElement('div');
+    th.className = 'thumb';
+    th.textContent = 'UP';
+    const meta = document.createElement('div');
+    const nm = document.createElement('div');
+    nm.className = 'name';
+    nm.textContent = file.name;
+    const sb = document.createElement('div');
+    sb.className = 'sub';
+    sb.textContent = 'Mengirim...';
+    const bar = document.createElement('div');
+    bar.className = 'bar';
+    const fill = document.createElement('i');
+    bar.appendChild(fill);
+    meta.append(nm, sb, bar);
+    const sp = document.createElement('span');
+    sp.className = 'sub';
+    sp.textContent = fmtSize(file.size);
+    li.append(th, meta, sp);
+    uploadList.prepend(li);
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/upload?token=' + encodeURIComponent(token));
+    xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+    xhr.upload.onprogress = (ev) => {
+      if(ev.lengthComputable){
+        const pct = Math.round((ev.loaded / ev.total) * 100);
+        fill.style.width = pct + '%';
+        sb.textContent = 'Mengirim ' + pct + '%';
+      }
+    };
+    xhr.onload = () => {
+      if(xhr.status >= 200 && xhr.status < 300){
+        li.classList.add('done');
+        th.textContent = 'OK';
+        sb.textContent = 'Tersimpan di Shelf Laptop';
+        bar.classList.add('hide');
+      }else{
+        li.classList.add('err');
+        th.textContent = '!';
+        sb.textContent = xhr.responseText || ('Gagal HTTP ' + xhr.status);
+        bar.classList.add('hide');
+      }
+      resolve();
+    };
+    xhr.onerror = () => {
+      li.classList.add('err');
+      th.textContent = '!';
+      sb.textContent = 'Koneksi gagal';
+      bar.classList.add('hide');
+      resolve();
+    };
+    xhr.send(file);
+  });
+}
+
+initPair();
+</script>
+</body>
+</html>

@@ -2,7 +2,7 @@
   <img src="assets/logo.png" alt="SelaBar Logo" width="96" />
 </p>
 
-<h1 align="center">SelaBar v0.3.2</h1>
+<h1 align="center">SelaBar v0.3.3</h1>
 
 <p align="center">
   <strong>Dynamic Island, Dynamic Notch &amp; Desktop AI Companion for Windows (Pure Rust + Direct2D)</strong>
@@ -37,7 +37,7 @@
 https://github.com/user-attachments/assets/525fea7c-55de-41cc-aa0b-54871dbd77cb
 
 <p align="center">
-  <a href="https://github.com/kyyyyraa/SelaBar/releases/latest"><strong>⬇ Download SelaBar v0.3.2</strong></a> &nbsp;•&nbsp;
+  <a href="https://github.com/kyyyyraa/SelaBar/releases/latest"><strong>⬇ Download SelaBar v0.3.3</strong></a> &nbsp;•&nbsp;
   <a href="https://github.com/kyyyyraa/SelaBar/stargazers"><strong>⭐ Drop a Star on GitHub</strong></a>
 </p>
 
@@ -93,12 +93,17 @@ https://github.com/user-attachments/assets/525fea7c-55de-41cc-aa0b-54871dbd77cb
 - **Global Voice & AI Shortcuts**: `Ctrl+Alt+V` (**Live Voice AI**), `Ctrl+Alt+D` (**Direct Dictation to Cursor**), `Ctrl+Alt+C` (**Mode Ask**), and `Esc` (cleanly halts voice & AI overlays).
 - **Built-in Whisper Model Downloader & Edge Neural TTS**: Download offline speech recognition runtime & models (**CPU ~190 MB** or **NVIDIA CUDA ~882 MB**) directly into `%APPDATA%\SelaBar\`, paired with natural **Edge Neural TTS** voices and automatic offline Windows TTS fallback.
 
-### 5. Interactive 3D Companion, Integrations & v0.3.2 Highlights
+### 5. Interactive 3D Companion, Multi-Display, Integrations & v0.3.3 Highlights
+- **v0.3.3 Polish & New Features**:
+  - **Multi-City Apple Weather & Saved Cities**: Compact borderless weather cluster right beside the live clock; click to browse and switch between *My Location* and saved cities with live Open-Meteo city search.
+  - **Adaptive Solo Companion Sizing & Short Localized Dates**: Compact solo Focus/Calendar notch widths with zero wasted margin and clean short Indonesian dates (`Min, 13 Des 2026`).
+  - **Frameless Shelf & Fluid Animations**: Redesigned `Clipboard | Files` shelf with frameless image/file items, top-right **Phone** share button, sliding indicators, and smooth D2D opacity/spring transitions (with Call tab removed).
+  - **Multi-Display Support + Follow Cursor**: Pin to any monitor (including negative/offset/mixed-DPI layouts) or follow active cursor monitor live in **Settings → General → System**.
+  - **Assistant & Customization Refinements**: Collapsible `SOUL` & `MEMORY` cards, color-coded editable multiline memory entries, Routing Priority above provider tabs, **2-Finger Tab Swipe** toggle, and compact minimalist Local Neural TTS scan + folder picker.
 - **OpenBot Desktop 2-Way Integration**: Connect directly to **OpenBot** with automatic bot & multi-bot channel detection (authentic Bloub avatars), route SelaBar Chat/Ask to your chosen OpenBot agent, and expose a local **DPAPI-secured MCP Bridge** so OpenBot agents can read and manage SelaBar schedule, todos, shelf files, and notifications.
 - **Google Calendar (Gmail OAuth 2.0 · 2-Way Sync)**: Connect from **Settings → Integrations** by clicking the **Gmail / Google Calendar** tile (or **OpenBot** tile) — clean logo-first UI that expands only when clicked, plus a **Generate & Copy Login Link** flow and built-in **AI Onboarding Helper** (just ask SelaBar AI to help connect Google Calendar or OpenBot!).
 - **Notch Agent Hooks & Interactive Option Cards**: Individually toggle approval & interactive option-picker hooks for **Claude Code, Codex CLI, OpenCode, Antigravity (`agy`), and ZCode** right inside the notch, plus a dedicated **Assistant** tab for `SOUL.md`, long-term **Memory**, and AI API keys.
-- **v0.3.2 Fixes & Polish**: Frameless Calendar + Event Detail View, Always-on-Top & 3-finger Show Desktop (`Win+D`) recovery, smarter Image Q&A tool discipline (built-in knowledge first, no unrequested browser/folder actions), OLE Shelf drag-out, and native AI CLI quota rings (**Claude / Codex / Antigravity**).
-- **Official Installer & Auto-Updater**: Install cleanly via `SelaBar-v0.3.2-Setup.exe` (registered in *Windows Settings → Apps*, Start Menu & Desktop shortcuts) with automatic GitHub Releases update checking.
+- **Official Installer & Auto-Updater**: Install cleanly via `SelaBar-v0.3.3-Setup.exe` (registered in *Windows Settings → Apps*, Start Menu & Desktop shortcuts) with automatic GitHub Releases update checking.
 
 ### 6. Multi-Provider AI (Auto-Fallback), Approval Card & Security
 - Supports **Google Gemini (AI Studio API Key)**, **OpenAI-Compatible** endpoints, and **Local / Custom Routers** (e.g. Ollama) with automatic provider fallback on errors/rate limits and configurable **Auto / Manual** tool access control.
@@ -108,8 +113,8 @@ https://github.com/user-attachments/assets/525fea7c-55de-41cc-aa0b-54871dbd77cb
 
 ## Download & Quick Start
 
-1. **Recommended (Installer)**: Download **`SelaBar-v0.3.2-Setup.exe`** from [GitHub Releases](https://github.com/kyyyyraa/SelaBar/releases/latest) and run it — installs to `%LOCALAPPDATA%\Programs\SelaBar`, adds Start Menu & Desktop shortcuts, and registers cleanly under *Windows Settings → Apps*.
-2. **Portable Option**: Download **`SelaBar-v0.3.2-win64-portable.zip`** or **`SelaBar.exe`** directly.
+1. **Recommended (Installer)**: Download **`SelaBar-v0.3.3-Setup.exe`** from [GitHub Releases](https://github.com/kyyyyraa/SelaBar/releases/latest) and run it — installs to `%LOCALAPPDATA%\Programs\SelaBar`, adds Start Menu & Desktop shortcuts, and registers cleanly under *Windows Settings → Apps*.
+2. **Portable Option**: Download **`SelaBar-v0.3.3-win64-portable.zip`** or **`SelaBar.exe`** directly.
 3. *(Optional)* Open **Settings → Integrations** and click the **OpenBot** or **Google Calendar** logo to connect 2-way integrations (or ask SelaBar AI *"bantu konek Google Calendar / OpenBot"*).
 4. *(Optional)* To enable offline local voice input (Whisper), press `Ctrl+Alt+V`, click **Download**, and choose **CPU (~190 MB)** or **CUDA (~882 MB)**.
 5. Open **Settings → Assistant** to configure your Google Gemini API key, OpenAI-compatible endpoint, or local router URL, `SOUL.md`, Memory, and tool access mode (**Auto / Manual**).
@@ -135,7 +140,7 @@ Prerequisites: Stable Rust toolchain + Windows 10/11 SDK (`rc.exe`).
 # Run unit tests
 cargo test -- --skip resolves_whisper_cuda_and_model_locally
 
-# Build release binary (embeds icon.ico & v0.3.2 metadata)
+# Build release binary (embeds icon.ico & v0.3.3 metadata)
 cargo build --release --bin SelaBar
 
 # Package release artifacts into dist\

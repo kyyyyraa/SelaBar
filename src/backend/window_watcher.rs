@@ -237,10 +237,20 @@ impl WindowWatcher {
                 let mut need_z_sync = false;
                 if hide {
                     if !is_hidden_clone.swap(true, Ordering::Relaxed) {
+                        crate::backend::logfile::append(&format!(
+                            "[watcher] fullscreen_hide=true exe='{}'",
+                            fg.exe
+                        ));
                         unsafe { ShowWindow(hwnd.0 as HWND, SW_HIDE); }
                     }
                 } else {
                     let was_hidden = is_hidden_clone.swap(false, Ordering::Relaxed);
+                    if was_hidden {
+                        crate::backend::logfile::append(&format!(
+                            "[watcher] fullscreen_hide=false exe='{}'",
+                            fg.exe
+                        ));
+                    }
                     let raw_self = hwnd.0 as HWND;
                     let unexpected_minimized_or_hidden = hwnd.is_valid()
                         && unsafe { IsIconic(raw_self) != 0 || IsWindowVisible(raw_self) == 0 };
@@ -316,6 +326,10 @@ struct FgDetail {
     exe: String,
 }
 
+pub fn is_framed_maximized_window(is_zoomed: bool, style: u32) -> bool {
+    is_zoomed && (style & 0x00C4_0000) != 0
+}
+
 pub fn is_excluded_fullscreen_window(class_name: &str, exe_name: &str) -> bool {
     let class_excluded = matches!(
         class_name,
@@ -330,28 +344,36 @@ pub fn is_excluded_fullscreen_window(class_name: &str, exe_name: &str) -> bool {
             | "ForegroundStaging"
             | "MultitaskingViewFrame"
     ) || class_name.starts_with("MyDock")
-        || class_name.starts_with("MyFinder");
+        || class_name.starts_with("MyFinder")
+        || class_name.to_ascii_lowercase().contains("wacos");
     let exe_low = exe_name.trim().to_ascii_lowercase();
-    let exe_excluded = matches!(
-        exe_low.as_str(),
-        "explorer"
-            | "shellexperiencehost"
-            | "startmenuexperiencehost"
-            | "searchhost"
-            | "searchapp"
-            | "wallpaper32"
-            | "wallpaper64"
-            | "lively"
-            | "rainmeter"
-            | "seelen-ui"
-            | "yasb"
-            | "dock_64"
-            | "dock"
-            | "dockmod"
-            | "dockmod64"
-            | "mydockfinder"
-            | "myfinder"
-    );
+    let exe_excluded = exe_low.starts_with("wacos")
+        || matches!(
+            exe_low.as_str(),
+            "explorer"
+                | "shellexperiencehost"
+                | "startmenuexperiencehost"
+                | "searchhost"
+                | "searchapp"
+                | "wallpaper32"
+                | "wallpaper64"
+                | "lively"
+                | "rainmeter"
+                | "seelen-ui"
+                | "yasb"
+                | "dock_64"
+                | "dock"
+                | "dockmod"
+                | "dockmod64"
+                | "mydockfinder"
+                | "myfinder"
+                | "nexus"
+                | "cairodesktop"
+                | "droptop"
+                | "translucenttb"
+                | "zebar"
+                | "komorebi"
+        );
     class_excluded || exe_excluded
 }
 
@@ -418,14 +440,42 @@ unsafe fn inspect_foreground_detail(self_hwnd: HwndHandle) -> FgDetail {
     let mut rect: RECT = std::mem::zeroed();
     let mut is_fullscreen = false;
 
-    if !excluded_fullscreen && GetWindowRect(hwnd, &mut rect) != 0 {
+    if !excluded_fullscreen {
+        if let Ok(qstate) =
+            windows::Win32::UI::Shell::SHQueryUserNotificationState()
+        {
+            if qstate == windows::Win32::UI::Shell::QUNS_PRESENTATION_MODE
+                || (self_same_monitor
+                    && qstate == windows::Win32::UI::Shell::QUNS_RUNNING_D3D_FULL_SCREEN)
+            {
+                is_fullscreen = true;
+            }
+        }
+    }
+
+    // Normal maximized windows under themes that remove the Windows taskbar (e.g. WaCOS)
+    // cover the entire monitor rectangle; distinguish them via WS_CAPTION | WS_THICKFRAME + IsZoomed
+    // so only borderless / exclusive fullscreen apps hide SelaBar.
+    let framed_maximized = if !excluded_fullscreen && !is_fullscreen {
+        let win_hwnd = windows::Win32::Foundation::HWND(hwnd);
+        let zoomed = windows::Win32::UI::WindowsAndMessaging::IsZoomed(win_hwnd).as_bool();
+        let style = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+            win_hwnd,
+            windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+        ) as u32;
+        is_framed_maximized_window(zoomed, style)
+    } else {
+        false
+    };
+
+    if !excluded_fullscreen && !is_fullscreen && !framed_maximized && GetWindowRect(hwnd, &mut rect) != 0 {
         is_fullscreen = rect.left <= mi.rc_monitor.left + 2
             && rect.top <= mi.rc_monitor.top + 2
             && rect.right >= mi.rc_monitor.right - 2
             && rect.bottom >= mi.rc_monitor.bottom - 2;
     }
 
-    if !is_fullscreen && !excluded_fullscreen {
+    if !is_fullscreen && !excluded_fullscreen && !framed_maximized {
         let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         let mut origin = POINT { x: 0, y: 0 };
         if GetClientRect(hwnd, &mut cr) != 0 && ClientToScreen(hwnd, &mut origin) != 0 {
@@ -470,7 +520,21 @@ mod tests {
         assert!(is_excluded_fullscreen_window("Windows.UI.Core.CoreWindow", "startmenuexperiencehost"));
         assert!(is_excluded_fullscreen_window("SDL_app", "wallpaper64"));
         assert!(is_excluded_fullscreen_window("UnityWndClass", "lively"));
+        assert!(is_excluded_fullscreen_window("Qt6Widget", "WacOSShell"));
+        assert!(is_excluded_fullscreen_window("Chrome_WidgetWin_1", "WacOSFinder"));
+        assert!(is_excluded_fullscreen_window("WacOSBarWnd", "unknown"));
+        assert!(is_excluded_fullscreen_window("ZebarWindow", "zebar"));
         assert!(!is_excluded_fullscreen_window("Chrome_WidgetWin_1", "chrome"));
         assert!(!is_excluded_fullscreen_window("Qt5152QWindowIcon", "vlc"));
+    }
+
+    #[test]
+    fn framed_maximized_windows_are_not_treated_as_fullscreen() {
+        // WS_CAPTION (0x00C0_0000) | WS_THICKFRAME (0x0004_0000) zoomed => maximized desktop window, not fullscreen.
+        assert!(is_framed_maximized_window(true, 0x16CF_0000));
+        assert!(is_framed_maximized_window(true, 0x0004_0000));
+        // Borderless fullscreen (WS_POPUP = 0x8000_0000, no caption/thickframe) => treat as fullscreen.
+        assert!(!is_framed_maximized_window(true, 0x8000_0000));
+        assert!(!is_framed_maximized_window(false, 0x16CF_0000));
     }
 }

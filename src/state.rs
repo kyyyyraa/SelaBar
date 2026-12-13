@@ -125,6 +125,14 @@ pub struct Settings {
     #[serde(default = "default_false")]
     pub show_status: bool,
     #[serde(default = "default_true")]
+    pub show_weather: bool,
+    #[serde(default)]
+    pub weather_location: String,
+    #[serde(default)]
+    pub weather_saved_cities: Vec<String>,
+    #[serde(default = "default_true")]
+    pub two_finger_swipe: bool,
+    #[serde(default = "default_true")]
     pub ambient_video: bool,
     #[serde(default = "default_true")]
     pub album_tint: bool,
@@ -278,6 +286,10 @@ impl Default for Settings {
             show_focus: false,
             show_ai_usage: true,
             show_status: false,
+            show_weather: true,
+            weather_location: String::new(),
+            weather_saved_cities: Vec::new(),
+            two_finger_swipe: true,
             ambient_video: true,
             album_tint: true,
             start_on_boot: true,
@@ -495,6 +507,19 @@ impl Settings {
         if self.tts_voice.trim().is_empty() {
             self.tts_voice = default_tts_voice();
         }
+        let mut dedup_cities: Vec<String> = Vec::with_capacity(self.weather_saved_cities.len().min(8));
+        for c in &self.weather_saved_cities {
+            let trimmed = c.trim();
+            if !trimmed.is_empty()
+                && !dedup_cities.iter().any(|ex| ex.eq_ignore_ascii_case(trimmed))
+            {
+                dedup_cities.push(trimmed.to_string());
+                if dedup_cities.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        self.weather_saved_cities = dedup_cities;
     }
 
     pub fn active_home_card_count(&self) -> usize {
@@ -969,5 +994,22 @@ mod tests {
             "hiddenLimits": ["agy_5h"]
         }));
         assert!(s_partial.hidden_limits.is_empty());
+    }
+
+    #[test]
+    fn weather_saved_cities_and_two_finger_swipe_defaults_and_migrations() {
+        let def = Settings::default();
+        assert!(def.two_finger_swipe);
+        assert!(def.weather_saved_cities.is_empty());
+
+        let parsed = Settings::from_value(&json!({
+            "twoFingerSwipe": false,
+            "weatherSavedCities": ["  Jakarta ", "jakarta", "Bangkok", "", "  Tokyo "]
+        }));
+        assert!(!parsed.two_finger_swipe);
+        assert_eq!(
+            parsed.weather_saved_cities,
+            vec!["Jakarta".to_string(), "Bangkok".to_string(), "Tokyo".to_string()]
+        );
     }
 }

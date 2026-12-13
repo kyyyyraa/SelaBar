@@ -62,7 +62,7 @@ fn signal_existing_instance() {
         if let Ok(hwnd) = FindWindowW(PCWSTR(class_w.as_ptr()), PCWSTR::null()) {
             if !hwnd.0.is_null() {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                let _ = PostMessageW(Some(hwnd), crate::events::WM_APP_WAKE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), crate::events::WM_APP_REVEAL, WPARAM(0), LPARAM(0));
             }
         }
     }
@@ -126,6 +126,7 @@ pub fn run() {
     let ocr = WinRtOcr::new().ok().map(Arc::new);
     let voice = Arc::new(VoiceManager::new());
     let bridge = Arc::new(crate::backend::bridge_server::BridgeServerController::new());
+    let phone_share = Arc::new(crate::backend::phone_share::PhoneShareController::new());
 
     let svc = BackendServices {
         store: store.clone(),
@@ -140,6 +141,7 @@ pub fn run() {
         rt: rt.handle().clone(),
         ui: ui.clone(),
         bridge: Arc::clone(&bridge),
+        phone_share: Arc::clone(&phone_share),
     };
 
     // Start background OS watchers and hotkey daemon
@@ -265,7 +267,7 @@ pub fn run() {
         });
     }
 
-    // Startup + 5-minute background Google Calendar 2-way sync poller
+    // Startup + 1-minute background Google Calendar 2-way sync poller
     {
         let u = svc.ui.clone();
         let st = svc.store.clone();
@@ -276,7 +278,37 @@ pub fn run() {
                 if s.gcal_enabled && !st.read_gcal_refresh_token(None).is_empty() {
                     let _ = crate::backend::gcal::sync_events(&st, &u).await;
                 }
-                tokio::time::sleep(Duration::from_secs(300)).await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+    }
+
+    // Startup + 20-minute background Weather poller for Companion card
+    {
+        let u = svc.ui.clone();
+        let st = svc.store.clone();
+        svc.rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            loop {
+                let s = st.get_settings();
+                if s.show_weather {
+                    let snap = match crate::backend::web::fetch_weather_snapshot(
+                        &s.weather_location,
+                        s.is_id(),
+                    )
+                    .await
+                    {
+                        Ok(w) => w,
+                        Err(err) => crate::events::WeatherSnapshot {
+                            city: s.weather_location.clone(),
+                            error: err,
+                            auto_detected: s.weather_location.trim().is_empty(),
+                            ..Default::default()
+                        },
+                    };
+                    u.send(UiEvent::WeatherUpdated(snap));
+                }
+                tokio::time::sleep(Duration::from_secs(20 * 60)).await;
             }
         });
     }
@@ -320,7 +352,7 @@ pub fn run() {
             ww_ready.start_polling(hwnd, st_ready, ui_ready);
 
             std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(250));
                 if !hwnd.is_valid() {
                     break;
                 }
@@ -343,6 +375,7 @@ pub fn run() {
 
     svc.pipe.deny_all();
     svc.approval.deny_all();
+    svc.phone_share.stop(&svc.ui);
     drop(drop_target_holder);
     unsafe {
         OleUninitialize();
