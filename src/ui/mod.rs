@@ -137,6 +137,8 @@ pub struct NotchApp {
     pointer_x: f32,
     pointer_y: f32,
     music_glow_alpha: f32,
+    last_capture_at_ms: i64,
+    suppress_clip_image_until_ms: u64,
     idle_since_ms: Option<u64>,
     idle_trimmed: bool,
     pending_cache_trim: bool,
@@ -275,6 +277,8 @@ impl NotchApp {
             pointer_x: -1000.0,
             pointer_y: -1000.0,
             music_glow_alpha: 0.0,
+            last_capture_at_ms: 0,
+            suppress_clip_image_until_ms: 0,
             idle_since_ms: None,
             idle_trimmed: false,
             pending_cache_trim: false,
@@ -319,6 +323,7 @@ impl NotchApp {
         }
         self.pending_open_settings = true;
         self.settings_window_open = true;
+        self.refresh_saved_weather_cities(false);
         self.is_open = false;
         self.close_after_ms = None;
         self.hits.focused_input = None;
@@ -587,7 +592,6 @@ impl NotchApp {
                     self.focus_running,
                     self.focus_remaining_sec,
                     self.focus_total_sec,
-                    self.home_state.weather_expanded,
                 )
             }
             ActiveTab::Desk => target_desk_size(d2d, &self.todos, &self.home_state),
@@ -873,6 +877,9 @@ impl UiApp for NotchApp {
                 kind,
                 at_ms,
             } => {
+                if !image_bmp_data_url.is_empty() && now_ms < self.suppress_clip_image_until_ms {
+                    return false;
+                }
                 let detected_meeting = if image_bmp_data_url.is_empty() && !text.is_empty() {
                     system::detect_meeting_link(&text)
                 } else {
@@ -972,6 +979,7 @@ impl UiApp for NotchApp {
 
             UiEvent::ScreenshotNew(path) => {
                 if self.settings.catch_screenshots {
+                    self.last_capture_at_ms = now_unix_ms();
                     let mut next = self.shelf.clone();
                     if !next.contains(&path) {
                         next.insert(0, path.clone());
@@ -2049,17 +2057,18 @@ impl UiApp for NotchApp {
                 results,
                 error: _,
             } => {
-                self.home_state.weather_search_busy = false;
+                self.settings_state.weather_search_busy = false;
                 if self
-                    .home_state
-                    .weather_search_inp
+                    .settings_state
+                    .weather_loc_inp
                     .text
                     .trim()
                     .eq_ignore_ascii_case(&query)
                 {
-                    self.home_state.weather_search_results = results;
+                    self.settings_state.weather_search_results = results;
                 }
-                needs_redraw = self.is_open && self.active_tab == ActiveTab::Glance;
+                needs_redraw = self.settings_window_open
+                    || (self.is_open && self.active_tab == ActiveTab::Settings);
             }
             UiEvent::PhoneShareUpdated(s) => {
                 let newly_asking = !s.asking.is_empty() && self.phone_share.asking.is_empty();
@@ -2107,7 +2116,6 @@ impl UiApp for NotchApp {
                 if self.is_open && !self.pinned && !self.popup.is_active() && !self.files_drag_over {
                     self.is_open = false;
                     self.home_state.weather_expanded = false;
-                    self.home_state.weather_show_hourly = false;
                     self.close_after_ms = None;
                     changed = true;
                 }
@@ -2570,6 +2578,55 @@ impl UiApp for NotchApp {
                 input,
             );
             d2d.pop_layer();
+            if let Some(del_path) = pact.deleted_screenshot_path {
+                let mut next_shelf = self.shelf.clone();
+                let mut next_pins = self.pins.clone();
+                let mut next_clips = self.clips.clone();
+                let (s_chg, p_chg, c_chg) = purge_deleted_screenshot_state(
+                    &mut next_shelf,
+                    &mut next_pins,
+                    &mut next_clips,
+                    &del_path,
+                    self.last_capture_at_ms,
+                    now_unix_ms(),
+                );
+                self.files_state.file_info_cache.remove(&del_path);
+                if s_chg {
+                    if let Ok(v) = serde_json::to_value(next_shelf) {
+                        self.svc.store.set(Some(&self.svc.ui), "shelf", v);
+                    }
+                }
+                if p_chg {
+                    if let Ok(v) = serde_json::to_value(next_pins) {
+                        self.svc.store.set(Some(&self.svc.ui), "pins", v);
+                    }
+                }
+                if c_chg {
+                    if let Ok(v) = serde_json::to_value(next_clips) {
+                        self.svc.store.set(Some(&self.svc.ui), "clipboardHistory", v);
+                    }
+                }
+                self.suppress_clip_image_until_ms = input.now_ms + 3_000;
+                std::thread::spawn(|| {
+                    crate::backend::clipboard::clear_clipboard_if_image();
+                });
+            }
+            if let Some((old_path, new_path)) = pact.renamed_screenshot {
+                self.files_state.file_info_cache.remove(&old_path);
+                let mut next_shelf = self.shelf.clone();
+                let mut s_chg = false;
+                for item in &mut next_shelf {
+                    if item.eq_ignore_ascii_case(&old_path) {
+                        *item = new_path.clone();
+                        s_chg = true;
+                    }
+                }
+                if s_chg {
+                    if let Ok(v) = serde_json::to_value(next_shelf) {
+                        self.svc.store.set(Some(&self.svc.ui), "shelf", v);
+                    }
+                }
+            }
             if pact.restart_focus {
                 self.focus_total_sec = (self.settings.focus_minutes.max(1) as u32) * 60;
                 self.focus_remaining_sec = self.focus_total_sec;
@@ -2841,7 +2898,6 @@ impl UiApp for NotchApp {
 
             match self.active_tab {
                 ActiveTab::Glance => {
-                    let was_weather_open = self.home_state.weather_expanded;
                     let act = draw_glance(
                         d2d,
                         &mut self.hits,
@@ -2858,7 +2914,6 @@ impl UiApp for NotchApp {
                         &self.battery,
                         &self.ai_limits,
                         self.weather.as_ref(),
-                        &self.weather_cache,
                         self.focus_running,
                         self.focus_remaining_sec,
                         self.focus_total_sec,
@@ -2872,9 +2927,6 @@ impl UiApp for NotchApp {
                         &self.svc.rt,
                         input,
                     );
-                    if !was_weather_open && self.home_state.weather_expanded {
-                        self.refresh_saved_weather_cities(false);
-                    }
                     if let Some(tab) = act.switch_tab {
                         if tab == ActiveTab::Settings {
                             self.request_open_settings(None);
@@ -3057,6 +3109,7 @@ impl UiApp for NotchApp {
                         accent,
                         &self.ai_limits,
                         self.weather.as_ref(),
+                        &self.weather_cache,
                         &self.hotkey_failures,
                         &mut self.settings_state,
                         &mut self.comp_renderer,
@@ -3225,11 +3278,6 @@ impl UiApp for NotchApp {
                 self.last_interaction_ms = input.now_ms;
             }
             self.home_state.weather_expanded = false;
-            self.home_state.weather_show_hourly = false;
-            self.home_state.weather_search_inp.clear();
-            self.home_state.weather_search_results.clear();
-            self.home_state.weather_search_last_q.clear();
-            self.home_state.weather_search_dirty_ms = None;
         }
 
         draw_tooltip(d2d, &self.hits, input.now_ms, canvas_w);
@@ -3433,7 +3481,9 @@ impl UiApp for NotchApp {
         let prev_sel_integ = self.settings_state.selected_integration;
         let prev_lt_path = self.settings_state.local_tts_path_open;
         let prev_mem_edit = self.settings_state.mem_editing_id.is_some();
-        let prev_cat_hov = self.settings_state.mem_cat_hovered;
+        let prev_ws_cnt = self.settings_state.weather_search_results.len();
+        let prev_ws_busy = self.settings_state.weather_search_busy;
+        let prev_saved_cnt = self.settings.weather_saved_cities.len();
         draw_settings(
             d2d,
             &mut self.settings_hits,
@@ -3443,6 +3493,7 @@ impl UiApp for NotchApp {
             accent,
             &self.ai_limits,
             self.weather.as_ref(),
+            &self.weather_cache,
             &self.hotkey_failures,
             &mut self.settings_state,
             &mut self.comp_renderer,
@@ -3474,7 +3525,10 @@ impl UiApp for NotchApp {
             || self.settings_state.selected_integration != prev_sel_integ
             || self.settings_state.local_tts_path_open != prev_lt_path
             || self.settings_state.mem_editing_id.is_some() != prev_mem_edit
-            || self.settings_state.mem_cat_hovered != prev_cat_hov;
+            || self.settings_state.weather_search_results.len() != prev_ws_cnt
+            || self.settings_state.weather_search_busy != prev_ws_busy
+            || self.settings_state.weather_search_dirty_ms.is_some()
+            || self.settings.weather_saved_cities.len() != prev_saved_cnt;
         let anim = nav_moving
             || scroll_moving
             || layout_changed
@@ -3488,6 +3542,50 @@ impl UiApp for NotchApp {
             || self.settings_state.update_downloading;
         (self.settings_hits.active_cursor(), anim)
     }
+}
+
+pub fn purge_deleted_screenshot_state(
+    shelf: &mut Vec<String>,
+    pins: &mut Vec<String>,
+    clips: &mut Vec<ClipboardEntry>,
+    deleted_path: &str,
+    capture_at_ms: i64,
+    now_epoch_ms: i64,
+) -> (bool, bool, bool) {
+    let trimmed = deleted_path.trim();
+    if trimmed.is_empty() {
+        return (false, false, false);
+    }
+    let old_shelf_len = shelf.len();
+    shelf.retain(|p| !p.trim().eq_ignore_ascii_case(trimmed));
+    let shelf_changed = shelf.len() != old_shelf_len;
+
+    let pin_key = format!("file:{}", trimmed.to_lowercase());
+    let old_pins_len = pins.len();
+    pins.retain(|k| k != &pin_key);
+    let pins_changed = pins.len() != old_pins_len;
+
+    let old_clips_len = clips.len();
+    let mut removed_one = false;
+    clips.retain(|c| {
+        if removed_one {
+            return true;
+        }
+        let is_img = c.kind == "image" || !c.image.is_empty();
+        if !is_img {
+            return true;
+        }
+        let near_cap = capture_at_ms > 0 && (c.at - capture_at_ms).abs() <= 25_000;
+        let near_now = (now_epoch_ms - c.at).abs() <= 25_000;
+        if near_cap || near_now {
+            removed_one = true;
+            false
+        } else {
+            true
+        }
+    });
+    let clips_changed = clips.len() != old_clips_len;
+    (shelf_changed, pins_changed, clips_changed)
 }
 
 pub fn should_companion_sleep(
@@ -3630,5 +3728,56 @@ mod tests {
     fn ask_mode_shell_follows_notch_or_island_mode() {
         assert!(!ask_shell_uses_island(false));
         assert!(ask_shell_uses_island(true));
+    }
+
+    #[test]
+    fn purge_deleted_screenshot_state_removes_shelf_pin_and_recent_image_clip() {
+        let cap_path = r"C:\Users\Test\Pictures\Screenshots\Shot1.png";
+        let mut shelf = vec![
+            cap_path.to_string(),
+            r"C:\Users\Test\Desktop\Notes.txt".to_string(),
+        ];
+        let mut pins = vec![
+            format!("file:{}", cap_path.to_lowercase()),
+            "file:other".to_string(),
+        ];
+        let mut clips = vec![
+            ClipboardEntry {
+                text: String::new(),
+                image: "data:image/png;base64,RECENT".to_string(),
+                kind: "image".to_string(),
+                at: 1_000_500,
+                read: false,
+            },
+            ClipboardEntry {
+                text: "keep this text".to_string(),
+                image: String::new(),
+                kind: "text".to_string(),
+                at: 1_000_600,
+                read: false,
+            },
+            ClipboardEntry {
+                text: String::new(),
+                image: "data:image/png;base64,OLD".to_string(),
+                kind: "image".to_string(),
+                at: 500_000,
+                read: false,
+            },
+        ];
+
+        let (s, p, c) = purge_deleted_screenshot_state(
+            &mut shelf,
+            &mut pins,
+            &mut clips,
+            cap_path,
+            1_000_000,
+            1_002_000,
+        );
+        assert!((s, p, c) == (true, true, true));
+        assert_eq!(shelf, vec![r"C:\Users\Test\Desktop\Notes.txt".to_string()]);
+        assert_eq!(pins, vec!["file:other".to_string()]);
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0].text, "keep this text");
+        assert_eq!(clips[1].image, "data:image/png;base64,OLD");
     }
 }

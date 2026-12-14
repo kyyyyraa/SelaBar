@@ -507,17 +507,24 @@ impl Settings {
         if self.tts_voice.trim().is_empty() {
             self.tts_voice = default_tts_voice();
         }
-        let mut dedup_cities: Vec<String> = Vec::with_capacity(self.weather_saved_cities.len().min(8));
+        let mut dedup_cities: Vec<String> = Vec::with_capacity(self.weather_saved_cities.len().min(8) + 1);
         for c in &self.weather_saved_cities {
-            let trimmed = c.trim();
-            if !trimmed.is_empty()
-                && !dedup_cities.iter().any(|ex| ex.eq_ignore_ascii_case(trimmed))
+            let cleaned = crate::backend::web::clean_city_name(c);
+            if !cleaned.is_empty()
+                && !dedup_cities.iter().any(|ex| ex.eq_ignore_ascii_case(&cleaned))
             {
-                dedup_cities.push(trimmed.to_string());
+                dedup_cities.push(cleaned);
                 if dedup_cities.len() >= 8 {
                     break;
                 }
             }
+        }
+        let loc_clean = crate::backend::web::clean_city_name(&self.weather_location);
+        if !loc_clean.is_empty()
+            && dedup_cities.len() < 8
+            && !dedup_cities.iter().any(|ex| ex.eq_ignore_ascii_case(&loc_clean))
+        {
+            dedup_cities.push(loc_clean);
         }
         self.weather_saved_cities = dedup_cities;
     }
@@ -1004,12 +1011,18 @@ mod tests {
 
         let parsed = Settings::from_value(&json!({
             "twoFingerSwipe": false,
+            "weatherLocation": "Kota Purwokerto",
             "weatherSavedCities": ["  Jakarta ", "jakarta", "Bangkok", "", "  Tokyo "]
         }));
         assert!(!parsed.two_finger_swipe);
         assert_eq!(
             parsed.weather_saved_cities,
-            vec!["Jakarta".to_string(), "Bangkok".to_string(), "Tokyo".to_string()]
+            vec![
+                "Jakarta".to_string(),
+                "Bangkok".to_string(),
+                "Tokyo".to_string(),
+                "Purwokerto".to_string()
+            ]
         );
     }
 }

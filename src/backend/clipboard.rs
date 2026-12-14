@@ -400,6 +400,27 @@ pub fn is_image_ext(path: &str) -> bool {
     )
 }
 
+pub fn clear_clipboard_if_image() -> bool {
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        let has_image = !GetClipboardData(CF_DIB as u32).is_null()
+            || !GetClipboardData(CF_DIBV5 as u32).is_null();
+        let has_text = !GetClipboardData(CF_UNICODETEXT as u32).is_null();
+        let cleared = if has_image && !has_text {
+            EmptyClipboard() != 0
+        } else {
+            false
+        };
+        CloseClipboard();
+        if cleared {
+            SELF_COPY_SEQ.store(GetClipboardSequenceNumber() as u64 + 1, Ordering::SeqCst);
+        }
+        cleared
+    }
+}
+
 pub fn read_clipboard_files() -> Vec<String> {
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {

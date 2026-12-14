@@ -1,7 +1,6 @@
 use crate::backend::{smtc, store::StoreManager, system, web::clean_city_name};
 use crate::events::{
-    AiLimitItem, BatteryState, LiveUsage, SmtcSessionInfo, UiEvent, UiSender, WeatherGeoCandidate,
-    WeatherSnapshot,
+    AiLimitItem, BatteryState, LiveUsage, SmtcSessionInfo, UiSender, WeatherSnapshot,
 };
 use crate::logic::lyrics::LyricsState;
 use crate::state::{now_unix_ms, tr, CalendarEvent, FocusLogEntry, ReminderItem, Settings, TodoItem};
@@ -16,7 +15,6 @@ use crate::ui::widgets::{
 };
 use chrono::{Datelike, Duration as ChronoDur, Local, NaiveDate, TimeZone, Timelike, Weekday};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
 use std::f32::consts::PI;
 
 pub fn greeting_localized(hour: u32, is_id: bool) -> &'static str {
@@ -88,13 +86,6 @@ pub struct HomeTabState {
     pub weather_expanded: bool,
     pub weather_anim: f32,
     pub weather_hover: f32,
-    pub weather_search_inp: TextInputState,
-    pub weather_scroll: ScrollState,
-    pub weather_show_hourly: bool,
-    pub weather_search_results: Vec<WeatherGeoCandidate>,
-    pub weather_search_busy: bool,
-    pub weather_search_dirty_ms: Option<u64>,
-    pub weather_search_last_q: String,
     pub comp_dot_pos: f32,
     pub comp_last_mode: u8,
     pub comp_mode_anim: f32,
@@ -131,13 +122,6 @@ impl Default for HomeTabState {
             weather_expanded: false,
             weather_anim: 0.0,
             weather_hover: 0.0,
-            weather_search_inp: TextInputState::default(),
-            weather_scroll: ScrollState::default(),
-            weather_show_hourly: false,
-            weather_search_results: Vec::new(),
-            weather_search_busy: false,
-            weather_search_dirty_ms: None,
-            weather_search_last_q: String::new(),
             comp_dot_pos: 0.0,
             comp_last_mode: 0,
             comp_mode_anim: 1.0,
@@ -194,7 +178,6 @@ fn build_glance_cards(
     focus_running: bool,
     focus_remaining_sec: u32,
     focus_total_sec: u32,
-    weather_expanded: bool,
 ) -> Vec<HomeCardKind> {
     let mut others: Vec<HomeCardKind> = Vec::new();
     if has_media_card && settings.show_music {
@@ -221,17 +204,7 @@ fn build_glance_cards(
         let timer_dirty = focus_running || focus_remaining_sec < focus_total_sec;
         let focus_active = settings.companion_mode == "focus"
             || (timer_dirty && settings.companion_mode != "calendar");
-        let weather_detail = weather_expanded
-            && settings.show_weather
-            && !focus_active
-            && settings.companion_mode != "calendar";
-        let comp_w = if weather_detail {
-            match others.len() {
-                0 => 324.0,
-                1 => 296.0,
-                _ => 268.0,
-            }
-        } else if focus_active {
+        let comp_w = if focus_active {
             match others.len() {
                 0 => 268.0,
                 _ => 244.0,
@@ -271,7 +244,6 @@ pub fn target_glance_size(
     focus_running: bool,
     focus_remaining_sec: u32,
     focus_total_sec: u32,
-    weather_expanded: bool,
 ) -> (f32, f32) {
     let has_song = media.map(|m| !m.title.is_empty()).unwrap_or(false);
     let has_media_card = lyrics.show_player_state(has_song);
@@ -282,22 +254,12 @@ pub fn target_glance_size(
         focus_running,
         focus_remaining_sec,
         focus_total_sec,
-        weather_expanded,
     );
     let n = cards.len();
     let sum_w: f32 = cards.iter().map(|c| c.width()).sum();
     let min_w = if n == 1 { 288.0 } else { 320.0 };
     let total_w = (24.0 + sum_w + (n.saturating_sub(1) as f32) * 10.0).max(min_w);
-    let timer_dirty = focus_running || focus_remaining_sec < focus_total_sec;
-    let focus_active = settings.companion_mode == "focus"
-        || (timer_dirty && settings.companion_mode != "calendar");
-    let weather_open_now = weather_expanded
-        && settings.show_weather
-        && settings.show_avatar
-        && !focus_active
-        && settings.companion_mode != "calendar";
-    let total_h = if weather_open_now { 248.0 } else { 188.0 };
-    (total_w, total_h)
+    (total_w, 188.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -317,7 +279,6 @@ pub fn draw_glance(
     battery: &BatteryState,
     ai_limits: &[AiLimitItem],
     weather: Option<&WeatherSnapshot>,
-    weather_cache: &HashMap<String, WeatherSnapshot>,
     focus_running: bool,
     focus_remaining_sec: u32,
     focus_total_sec: u32,
@@ -341,7 +302,6 @@ pub fn draw_glance(
         focus_running,
         focus_remaining_sec,
         focus_total_sec,
-        state.weather_expanded,
     );
 
     let single_card = cards.len() == 1;
@@ -379,7 +339,6 @@ pub fn draw_glance(
                     companion_sleeping,
                     calendar_events,
                     weather,
-                    weather_cache,
                     state,
                     comp_renderer,
                     comp_state,
@@ -511,7 +470,7 @@ fn format_event_day_rel(ev: &CalendarEvent, is_id: bool) -> String {
     ev.date.clone()
 }
 
-fn weather_card_gradient(code: i64, is_day: bool) -> (Color, Color) {
+pub fn weather_card_gradient(code: i64, is_day: bool) -> (Color, Color) {
     if !is_day {
         return (Color::rgb(24, 38, 68), Color::rgb(48, 70, 114));
     }
@@ -563,7 +522,6 @@ fn draw_companion_card(
     companion_sleeping: bool,
     calendar_events: &[CalendarEvent],
     weather: Option<&WeatherSnapshot>,
-    weather_cache: &HashMap<String, WeatherSnapshot>,
     state: &mut HomeTabState,
     comp_renderer: &mut CompanionRenderer,
     comp_state: &mut CompanionState,
@@ -1097,10 +1055,10 @@ fn draw_companion_card(
                     w.condition,
                     w.high_c.round() as i32,
                     w.low_c.round() as i32,
-                    tr(settings.is_id(), "Click to switch cities", "Klik untuk ganti kota")
+                    tr(settings.is_id(), "Click for hourly forecast", "Klik untuk prakiraan per jam")
                 ),
                 Some(w) if !w.error.is_empty() => format!("Cuaca: {} — Klik untuk detail", w.error),
-                _ => tr(settings.is_id(), "Loading weather... — Click to switch cities", "Memuat cuaca... — Klik untuk ganti kota").to_string(),
+                _ => tr(settings.is_id(), "Loading weather... — Click for hourly forecast", "Memuat cuaca... — Klik untuk prakiraan per jam").to_string(),
             };
 
             let div_x = cx + 6.0;
@@ -1185,7 +1143,6 @@ fn draw_companion_card(
 
             if wh.clicked {
                 state.weather_expanded = true;
-                state.weather_show_hourly = false;
             }
         }
 
@@ -1247,580 +1204,156 @@ fn draw_companion_card(
         let allow_opt_b_hit = state.weather_anim >= 0.45;
         let pushed_wb = d2d.push_opacity_layer(rect, w_ease.max(0.02));
 
-        // Top controls bar: Back arrow + Apple Weather Pill Search + Hourly toggle (cleanly left of 3 dots)
-        let top_y = rect.y + 9.0 + wy_off;
-        let back_r = Rect::new(rect.x + 10.0, top_y, 24.0, 24.0);
-        if allow_opt_b_hit {
-            d2d.fill_circle(back_r.center_x(), back_r.center_y(), 11.5, Color::white(0.07));
-            if draw_icon_btn(
-                d2d,
-                hits,
+        let hdr_r = Rect::new(rect.x + 12.0, rect.y + 9.0 + wy_off, (rect.w - 70.0).max(80.0), 48.0);
+        let hdr_hit = if allow_opt_b_hit {
+            hits.register(
                 "home_weather_collapse",
-                back_r,
-                IconId::ChevronLeft,
-                12.5,
-                Color::white(0.84),
-                Color::white(0.14),
-                Some(tr(is_id, "Back to clock", "Kembali ke jam")),
-                input,
-            ) {
-                state.weather_expanded = false;
-                state.weather_show_hourly = false;
-                state.weather_search_inp.clear();
-                state.weather_search_results.clear();
-                state.weather_search_last_q.clear();
-                state.weather_search_dirty_ms = None;
-            }
-        } else {
-            d2d.fill_circle(back_r.center_x(), back_r.center_y(), 11.5, Color::white(0.07));
-            d2d.draw_icon(
-                IconId::ChevronLeft,
-                back_r.inset(6.0, 6.0),
-                Color::white(0.75),
-                2.0,
-                1.0,
-            );
-        }
-
-        let right_reserve = 56.0; // space for top-right 3 companion dots
-        let tog_r = Rect::new(rect.right() - right_reserve - 24.0, top_y, 24.0, 24.0);
-        if allow_opt_b_hit {
-            d2d.fill_circle(
-                tog_r.center_x(),
-                tog_r.center_y(),
-                11.5,
-                Color::white(if state.weather_show_hourly { 0.16 } else { 0.065 }),
-            );
-            if draw_icon_btn(
-                d2d,
-                hits,
-                "home_weather_mode_tog",
-                tog_r,
-                if state.weather_show_hourly { IconId::MapPin } else { IconId::Clock },
-                12.0,
-                Color::white(if state.weather_show_hourly { 0.96 } else { 0.72 }),
-                Color::white(0.15),
-                Some(if state.weather_show_hourly {
-                    tr(is_id, "Saved cities", "Daftar kota")
-                } else {
-                    tr(is_id, "Hourly forecast", "Prakiraan per jam")
-                }),
-                input,
-            ) {
-                state.weather_show_hourly = !state.weather_show_hourly;
-            }
-        }
-
-        let search_x = back_r.right() + 6.0;
-        let search_w = (tog_r.x - search_x - 6.0).max(76.0);
-        let search_r = Rect::new(search_x, top_y, search_w, 24.0);
-        let mut s_style = TextInputStyle::capsule(24.0);
-        s_style.pad_left = 26.0;
-        s_style.pad_right = if state.weather_search_inp.text.is_empty() { 10.0 } else { 24.0 };
-        let s_act = if allow_opt_b_hit {
-            state.weather_search_inp.draw_styled(
-                d2d,
-                hits,
-                "home_weather_search",
-                search_r,
-                tr(is_id, "Search", "Cari kota"),
-                false,
-                Some(TextStyle::default().size(11.0).color(Color::white(0.92)).vcenter().nowrap()),
-                &s_style,
+                hdr_r,
+                CursorKind::Pointer,
+                Some(tr(is_id, "Back to clock", "Kembali ke jam").to_string()),
                 input,
             )
         } else {
-            d2d.fill_rounded_rect(search_r, 12.0, Color::white(0.05));
-            crate::ui::widgets::TextInputAction::default()
+            crate::ui::widgets::HitResult::default()
         };
         d2d.draw_icon(
-            IconId::Search,
-            Rect::new(search_r.x + 8.5, search_r.center_y() - 6.0, 12.0, 12.0),
-            Color::white(0.48),
-            1.9,
+            IconId::ChevronLeft,
+            Rect::new(hdr_r.x - 2.0, rect.y + 11.5 + wy_off, 13.0, 13.0),
+            Color::white(if hdr_hit.hovered { 0.96 } else { 0.62 }),
+            2.1,
             1.0,
         );
-        if allow_opt_b_hit && !state.weather_search_inp.text.is_empty() {
-            let clr_r = Rect::new(search_r.right() - 20.0, search_r.center_y() - 8.0, 16.0, 16.0);
-            if draw_icon_btn(
-                d2d,
-                hits,
-                "home_weather_search_clr",
-                clr_r,
-                IconId::Close,
-                9.5,
-                Color::white(0.55),
-                Color::white(0.12),
-                Some(tr(is_id, "Clear search", "Hapus pencarian")),
-                input,
-            ) {
-                state.weather_search_inp.clear();
-                state.weather_search_results.clear();
-                state.weather_search_last_q.clear();
-                state.weather_search_dirty_ms = None;
-            }
+
+        let city_txt = weather
+            .map(|w| clean_city_name(&w.city))
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| tr(is_id, "Weather", "Cuaca").to_string());
+        d2d.draw_text(
+            &city_txt,
+            Rect::new(hdr_r.x + 13.0, rect.y + 10.0 + wy_off, (hdr_r.w - 15.0).max(40.0), 16.0),
+            &TextStyle::default()
+                .size(11.5)
+                .semibold()
+                .color(Color::white(if hdr_hit.hovered { 0.98 } else { 0.88 }))
+                .vcenter()
+                .ellipsis(),
+        );
+        if let Some(w) = weather.filter(|w| w.error.is_empty()) {
+            let (wico, wtint) = weather_icon_and_tint(w.weather_code, w.is_day);
+            d2d.draw_text(
+                &format!("{}°", w.temp_c.round() as i32),
+                Rect::new(hdr_r.x + 2.0, rect.y + 27.0 + wy_off, 62.0, 28.0),
+                &TextStyle::default()
+                    .size(22.0)
+                    .bold()
+                    .color(Color::white(0.96))
+                    .vcenter()
+                    .nowrap(),
+            );
+            d2d.draw_icon(
+                wico,
+                Rect::new(rect.right() - 108.0, rect.y + 30.0 + wy_off, 14.0, 14.0),
+                wtint,
+                1.9,
+                1.0,
+            );
+            d2d.draw_text(
+                &w.condition,
+                Rect::new(rect.right() - 90.0, rect.y + 28.0 + wy_off, 78.0, 15.0),
+                &TextStyle::default()
+                    .size(10.5)
+                    .medium()
+                    .color(Color::white(0.88))
+                    .right()
+                    .vcenter()
+                    .ellipsis(),
+            );
+            d2d.draw_text(
+                &format!("H:{}° L:{}°", w.high_c.round() as i32, w.low_c.round() as i32),
+                Rect::new(rect.right() - 98.0, rect.y + 42.0 + wy_off, 86.0, 14.0),
+                &TextStyle::default()
+                    .size(9.5)
+                    .color(Color::white(0.55))
+                    .right()
+                    .vcenter()
+                    .nowrap(),
+            );
+        } else {
+            let fallback_msg = weather
+                .map(|w| w.error.as_str())
+                .filter(|e| !e.is_empty())
+                .unwrap_or_else(|| tr(is_id, "Loading weather...", "Memuat cuaca..."));
+            d2d.draw_text(
+                fallback_msg,
+                Rect::new(hdr_r.x + 2.0, rect.y + 31.0 + wy_off, rect.w - 24.0, 18.0),
+                &TextStyle::default().size(11.0).color(Color::white(0.58)).ellipsis(),
+            );
         }
 
-        if s_act.changed {
-            let q_now = state.weather_search_inp.text.trim().to_string();
-            if q_now.is_empty() {
-                state.weather_search_results.clear();
-                state.weather_search_last_q.clear();
-                state.weather_search_dirty_ms = None;
-                state.weather_search_busy = false;
-            } else {
-                state.weather_search_dirty_ms = Some(input.now_ms);
-            }
-        }
-        let q_trim = state.weather_search_inp.text.trim().to_string();
-        if q_trim.chars().count() >= 2 && !state.weather_search_busy {
-            let debounced = state
-                .weather_search_dirty_ms
-                .is_some_and(|t0| input.now_ms.saturating_sub(t0) >= 320);
-            if (s_act.submitted || debounced) && q_trim != state.weather_search_last_q {
-                state.weather_search_dirty_ms = None;
-                state.weather_search_last_q = q_trim.clone();
-                state.weather_search_busy = true;
-                let u = ui.clone();
-                let q_send = q_trim.clone();
-                rt.spawn(async move {
-                    let (results, error) = match crate::backend::web::search_weather_cities(&q_send, is_id).await {
-                        Ok(list) => (list, String::new()),
-                        Err(e) => (Vec::new(), e),
-                    };
-                    u.send(UiEvent::WeatherCitySearchResult {
-                        query: q_send,
-                        results,
-                        error,
-                    });
-                });
-            }
-        }
-
-        let body_r = Rect::new(
-            rect.x + 10.0,
-            rect.y + 39.0 + wy_off,
-            (rect.w - 20.0).max(60.0),
-            (rect.h - 46.0).max(52.0),
+        d2d.draw_line(
+            rect.x + 14.0,
+            rect.y + 61.0 + wy_off,
+            rect.right() - 14.0,
+            rect.y + 61.0 + wy_off,
+            1.0,
+            Color::white(0.08),
         );
 
-        let mut pick_candidate: Option<WeatherGeoCandidate> = None;
-        if !q_trim.is_empty() {
-            let item_h = 34.0;
-            let gap = 5.0;
-            let content_h = (state.weather_search_results.len() as f32) * (item_h + gap);
-            state.weather_scroll.update_bounds(body_r.h, content_h, input);
-            if allow_opt_b_hit {
-                state.weather_scroll.handle_wheel(body_r, false, input);
-            }
-            d2d.push_clip_rect(body_r);
-            if state.weather_search_busy && state.weather_search_results.is_empty() {
-                d2d.draw_text(
-                    tr(is_id, "Searching cities...", "Mencari kota..."),
-                    body_r,
-                    &TextStyle::default().size(11.0).color(Color::white(0.55)).center().vcenter(),
-                );
-            } else if state.weather_search_results.is_empty() {
-                let msg = if q_trim.chars().count() < 2 {
-                    tr(is_id, "Type at least 2 characters", "Ketik minimal 2 huruf")
-                } else {
-                    tr(is_id, "No matching cities found", "Kota tidak ditemukan")
-                };
-                d2d.draw_text(
-                    msg,
-                    body_r,
-                    &TextStyle::default().size(11.0).color(Color::white(0.48)).center().vcenter(),
-                );
-            } else {
-                let mut ry = body_r.y - state.weather_scroll.offset;
-                for (idx, cand) in state.weather_search_results.iter().enumerate() {
-                    let row_r = Rect::new(body_r.x, ry, body_r.w, item_h);
-                    if row_r.bottom() >= body_r.y && row_r.y <= body_r.bottom() {
-                        let ch = if allow_opt_b_hit {
-                            hits.register(
-                                format!("home_wsearch_res_{}", idx),
-                                row_r,
-                                CursorKind::Pointer,
-                                Some(tr(is_id, "Add & select city", "Tambah & pilih kota").to_string()),
-                                input,
-                            )
-                        } else {
-                            crate::ui::widgets::HitResult::default()
-                        };
-                        d2d.fill_rounded_rect(
-                            row_r,
-                            10.0,
-                            Color::white(if ch.hovered { 0.12 } else { 0.06 }),
-                        );
-                        d2d.stroke_rounded_rect(
-                            row_r,
-                            10.0,
-                            1.0,
-                            Color::white(if ch.hovered { 0.22 } else { 0.08 }),
-                        );
-                        let sub = [cand.admin.as_str(), cand.country.as_str()]
-                            .into_iter()
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        d2d.draw_text(
-                            &cand.name,
-                            Rect::new(row_r.x + 10.0, row_r.y + 3.0, row_r.w - 38.0, 15.0),
-                            &TextStyle::default()
-                                .size(11.5)
-                                .semibold()
-                                .color(Color::white(0.95))
-                                .vcenter()
-                                .ellipsis(),
-                        );
-                        d2d.draw_text(
-                            &sub,
-                            Rect::new(row_r.x + 10.0, row_r.y + 18.0, row_r.w - 38.0, 12.0),
-                            &TextStyle::default()
-                                .size(9.2)
-                                .color(Color::white(0.52))
-                                .vcenter()
-                                .ellipsis(),
-                        );
-                        d2d.draw_icon(
-                            IconId::Plus,
-                            Rect::new(row_r.right() - 24.0, row_r.center_y() - 6.0, 12.0, 12.0),
-                            Color::white(if ch.hovered { 0.96 } else { 0.56 }),
-                            2.0,
-                            1.0,
-                        );
-                        if ch.clicked {
-                            pick_candidate = Some(cand.clone());
-                        }
-                    }
-                    ry += item_h + gap;
+        let strip_r = Rect::new(rect.x + 12.0, rect.y + 65.0 + wy_off, rect.w - 24.0, rect.h - 73.0);
+        if let Some(w) = weather.filter(|w| !w.hourly.is_empty()) {
+            let max_cols = if rect.w >= 285.0 { 6 } else { 5 };
+            let count = w.hourly.len().min(max_cols).max(1);
+            let col_w = strip_r.w / count as f32;
+            for (idx, pt) in w.hourly.iter().take(count).enumerate() {
+                let stagger = (1.0 - w_ease) * (idx as f32 * 2.5);
+                let col_x = strip_r.x + idx as f32 * col_w;
+                let col_r = Rect::new(col_x, strip_r.y + stagger, col_w, strip_r.h);
+                if idx == 0 {
+                    d2d.fill_rounded_rect(col_r.inset(2.0, 1.0), 9.0, Color::white(0.055));
                 }
-            }
-            d2d.pop_clip_rect();
-            if s_act.submitted && pick_candidate.is_none() {
-                if let Some(first) = state.weather_search_results.first() {
-                    pick_candidate = Some(first.clone());
-                }
-            }
-        } else if state.weather_show_hourly {
-            if let Some(w) = weather.filter(|w| w.error.is_empty()) {
-                let (wico, wtint) = weather_icon_and_tint(w.weather_code, w.is_day);
                 d2d.draw_text(
-                    &clean_city_name(&w.city),
-                    Rect::new(body_r.x + 2.0, body_r.y, body_r.w - 86.0, 18.0),
-                    &TextStyle::default().size(12.5).semibold().color(Color::white(0.94)).vcenter().ellipsis(),
+                    &pt.hour_label,
+                    Rect::new(col_x, col_r.y + 4.0, col_w, 13.0),
+                    &TextStyle::default()
+                        .size(9.5)
+                        .medium()
+                        .color(Color::white(if idx == 0 { 0.88 } else { 0.54 }))
+                        .center()
+                        .vcenter(),
                 );
-                d2d.draw_text(
-                    &format!("{}°", w.temp_c.round() as i32),
-                    Rect::new(body_r.x + 2.0, body_r.y + 18.0, 64.0, 26.0),
-                    &TextStyle::default().size(22.0).bold().color(Color::white(0.96)).vcenter(),
-                );
+                let (h_ico, h_tint) = weather_icon_and_tint(pt.weather_code, pt.is_day);
                 d2d.draw_icon(
-                    wico,
-                    Rect::new(body_r.right() - 96.0, body_r.y + 4.0, 14.0, 14.0),
-                    wtint,
-                    1.9,
+                    h_ico,
+                    Rect::new(col_r.center_x() - 7.0, col_r.y + 22.0, 14.0, 14.0),
+                    h_tint,
+                    1.85,
                     1.0,
                 );
                 d2d.draw_text(
-                    &w.condition,
-                    Rect::new(body_r.right() - 78.0, body_r.y + 2.0, 76.0, 16.0),
-                    &TextStyle::default().size(10.5).medium().color(Color::white(0.88)).right().vcenter().ellipsis(),
-                );
-                d2d.draw_text(
-                    &format!("H:{}° L:{}°", w.high_c.round() as i32, w.low_c.round() as i32),
-                    Rect::new(body_r.right() - 88.0, body_r.y + 18.0, 86.0, 14.0),
-                    &TextStyle::default().size(9.5).color(Color::white(0.55)).right().vcenter(),
-                );
-                d2d.draw_line(
-                    body_r.x + 2.0,
-                    body_r.y + 47.0,
-                    body_r.right() - 2.0,
-                    body_r.y + 47.0,
-                    1.0,
-                    Color::white(0.08),
-                );
-                let strip_r = Rect::new(body_r.x, body_r.y + 52.0, body_r.w, (body_r.h - 54.0).max(52.0));
-                if !w.hourly.is_empty() {
-                    let max_cols = if rect.w >= 280.0 { 6 } else { 5 };
-                    let count = w.hourly.len().min(max_cols).max(1);
-                    let col_w = strip_r.w / count as f32;
-                    for (idx, pt) in w.hourly.iter().take(count).enumerate() {
-                        let col_x = strip_r.x + idx as f32 * col_w;
-                        let col_r = Rect::new(col_x, strip_r.y, col_w, strip_r.h);
-                        if idx == 0 {
-                            d2d.fill_rounded_rect(col_r.inset(2.0, 1.0), 9.0, Color::white(0.055));
-                        }
-                        d2d.draw_text(
-                            &pt.hour_label,
-                            Rect::new(col_x, col_r.y + 6.0, col_w, 14.0),
-                            &TextStyle::default()
-                                .size(9.5)
-                                .medium()
-                                .color(Color::white(if idx == 0 { 0.90 } else { 0.56 }))
-                                .center()
-                                .vcenter(),
-                        );
-                        let (h_ico, h_tint) = weather_icon_and_tint(pt.weather_code, pt.is_day);
-                        d2d.draw_icon(
-                            h_ico,
-                            Rect::new(col_r.center_x() - 7.5, col_r.center_y() - 7.5, 15.0, 15.0),
-                            h_tint,
-                            1.85,
-                            1.0,
-                        );
-                        d2d.draw_text(
-                            &format!("{}°", pt.temp_c.round() as i32),
-                            Rect::new(col_x, col_r.bottom() - 20.0, col_w, 15.0),
-                            &TextStyle::default()
-                                .size(11.0)
-                                .semibold()
-                                .color(Color::white(0.95))
-                                .center()
-                                .vcenter(),
-                        );
-                    }
-                }
-            } else {
-                d2d.draw_text(
-                    tr(is_id, "Hourly forecast unavailable", "Prakiraan per jam belum tersedia"),
-                    body_r,
-                    &TextStyle::default().size(11.0).color(Color::white(0.45)).center().vcenter(),
+                    &format!("{}°", pt.temp_c.round() as i32),
+                    Rect::new(col_x, col_r.bottom() - 18.0, col_w, 14.0),
+                    &TextStyle::default()
+                        .size(10.5)
+                        .semibold()
+                        .color(Color::white(0.94))
+                        .center()
+                        .vcenter(),
                 );
             }
         } else {
-            // Default Foto 1 Apple Weather Saved Cities list
-            let mut city_rows: Vec<(String, String, Option<WeatherSnapshot>, bool)> = Vec::new();
-            let active_loc = settings.weather_location.trim();
-            let my_snap = weather_cache
-                .get("")
-                .cloned()
-                .or_else(|| weather.filter(|w| w.auto_detected && w.error.is_empty()).cloned());
-            city_rows.push((
-                String::new(),
-                tr(is_id, "My Location", "Lokasi Saya").to_string(),
-                my_snap,
-                active_loc.is_empty(),
-            ));
-            for c in &settings.weather_saved_cities {
-                let c_clean = clean_city_name(c);
-                let ck = c.trim().to_lowercase();
-                let snap = weather_cache.get(&ck).cloned().or_else(|| {
-                    weather
-                        .filter(|w| {
-                            w.error.is_empty()
-                                && clean_city_name(&w.city).eq_ignore_ascii_case(&c_clean)
-                        })
-                        .cloned()
-                });
-                let is_sel = !active_loc.is_empty() && active_loc.eq_ignore_ascii_case(c);
-                city_rows.push((c.clone(), c_clean, snap, is_sel));
-            }
-
-            let card_h_item = 56.0;
-            let gap = 6.0;
-            let total_content_h = (city_rows.len() as f32) * (card_h_item + gap);
-            state.weather_scroll.update_bounds(body_r.h, total_content_h, input);
-            if allow_opt_b_hit {
-                state.weather_scroll.handle_wheel(body_r, false, input);
-            }
-            d2d.push_clip_rect(body_r);
-
-            let mut cy = body_r.y - state.weather_scroll.offset;
-            let mut next_loc_patch: Option<String> = None;
-            let mut remove_city_idx: Option<usize> = None;
-            let mut open_hourly = false;
-
-            for (idx, (raw_key, title, snap_opt, is_active)) in city_rows.iter().enumerate() {
-                let cr = Rect::new(body_r.x, cy, body_r.w, card_h_item);
-                if cr.bottom() >= body_r.y && cr.y <= body_r.bottom() {
-                    let (top_c, bot_c) = snap_opt
-                        .as_ref()
-                        .filter(|w| w.error.is_empty())
-                        .map(|w| weather_card_gradient(w.weather_code, w.is_day))
-                        .unwrap_or((Color::rgb(52, 68, 92), Color::rgb(82, 98, 122)));
-                    d2d.fill_linear_rounded_rect(
-                        cr,
-                        12.0,
-                        (cr.x, cr.y),
-                        (cr.right(), cr.bottom()),
-                        &[(0.0, top_c), (1.0, bot_c)],
-                    );
-                    let hovered = allow_opt_b_hit && cr.contains(input.mouse_x, input.mouse_y);
-                    if *is_active {
-                        d2d.stroke_rounded_rect(cr, 12.0, 2.0, Color::rgb(37, 150, 255));
-                    } else if hovered {
-                        d2d.stroke_rounded_rect(cr, 12.0, 1.1, Color::white(0.32));
-                    } else {
-                        d2d.stroke_rounded_rect(cr, 12.0, 1.0, Color::white(0.10));
-                    }
-
-                    let mut del_clicked = false;
-                    if idx > 0 && hovered && allow_opt_b_hit {
-                        let dr = Rect::new(cr.right() - 20.0, cr.y + 4.0, 16.0, 16.0);
-                        d2d.fill_circle(dr.center_x(), dr.center_y(), 7.5, Color::rgba(0, 0, 0, 0.42));
-                        if draw_icon_btn(
-                            d2d,
-                            hits,
-                            &format!("home_wcity_del_{}", idx),
-                            dr,
-                            IconId::Close,
-                            9.0,
-                            Color::white(0.88),
-                            Color::rgba(239, 68, 68, 0.55),
-                            Some(tr(is_id, "Remove city", "Hapus kota")),
-                            input,
-                        ) {
-                            del_clicked = true;
-                            remove_city_idx = Some(idx - 1);
-                        }
-                    }
-
-                    let body_hit = if allow_opt_b_hit && !del_clicked {
-                        hits.register(
-                            format!("home_wcity_{}", idx),
-                            cr,
-                            CursorKind::Pointer,
-                            Some(if *is_active {
-                                tr(is_id, "Click for hourly forecast", "Klik untuk prakiraan per jam").to_string()
-                            } else {
-                                tr(is_id, "Switch active city", "Pilih kota ini").to_string()
-                            }),
-                            input,
-                        )
-                    } else {
-                        crate::ui::widgets::HitResult::default()
-                    };
-
-                    let left_w = (cr.w - 74.0).max(80.0);
-                    d2d.draw_text(
-                        title,
-                        Rect::new(cr.x + 12.0, cr.y + 6.0, left_w, 16.0),
-                        &TextStyle::default()
-                            .size(12.5)
-                            .bold()
-                            .color(Color::white(0.98))
-                            .vcenter()
-                            .ellipsis(),
-                    );
-                    if idx == 0 {
-                        let sub_city = snap_opt
-                            .as_ref()
-                            .filter(|w| w.error.is_empty() && !w.city.is_empty())
-                            .map(|w| clean_city_name(&w.city))
-                            .unwrap_or_else(|| tr(is_id, "Detecting...", "Mendeteksi...").to_string());
-                        d2d.draw_text(
-                            &sub_city,
-                            Rect::new(cr.x + 12.0, cr.y + 22.0, left_w, 13.0),
-                            &TextStyle::default()
-                                .size(9.8)
-                                .medium()
-                                .color(Color::white(0.86))
-                                .vcenter()
-                                .ellipsis(),
-                        );
-                    }
-                    let cond_txt = snap_opt
-                        .as_ref()
-                        .filter(|w| w.error.is_empty())
-                        .map(|w| w.condition.as_str())
-                        .unwrap_or_else(|| tr(is_id, "Updating...", "Memuat..."));
-                    d2d.draw_text(
-                        cond_txt,
-                        Rect::new(cr.x + 12.0, cr.bottom() - 18.0, left_w, 13.0),
-                        &TextStyle::default()
-                            .size(9.8)
-                            .color(Color::white(0.84))
-                            .vcenter()
-                            .ellipsis(),
-                    );
-
-                    let t_str = snap_opt
-                        .as_ref()
-                        .filter(|w| w.error.is_empty())
-                        .map(|w| format!("{}°", w.temp_c.round() as i32))
-                        .unwrap_or_else(|| "--°".to_string());
-                    d2d.draw_text(
-                        &t_str,
-                        Rect::new(cr.right() - 68.0, cr.y + 4.0, 56.0, cr.h - 8.0),
-                        &TextStyle::default()
-                            .size(25.0)
-                            .color(Color::white(0.98))
-                            .right()
-                            .vcenter()
-                            .nowrap(),
-                    );
-
-                    if body_hit.clicked && !del_clicked {
-                        if *is_active {
-                            open_hourly = true;
-                        } else {
-                            next_loc_patch = Some(raw_key.clone());
-                        }
-                    }
-                }
-                cy += card_h_item + gap;
-            }
-            d2d.pop_clip_rect();
-
-            if let Some(rm_i) = remove_city_idx {
-                let mut next_cities = settings.weather_saved_cities.clone();
-                if rm_i < next_cities.len() {
-                    let removed = next_cities.remove(rm_i);
-                    let mut m = Map::new();
-                    m.insert("weatherSavedCities".to_string(), Value::from(next_cities));
-                    if settings.weather_location.trim().eq_ignore_ascii_case(&removed) {
-                        m.insert("weatherLocation".to_string(), Value::String(String::new()));
-                    }
-                    store.patch_settings(Some(ui), m);
-                }
-            } else if let Some(loc_key) = next_loc_patch {
-                let cache_key = loc_key.trim().to_lowercase();
-                if let Some(cached) = weather_cache.get(&cache_key).cloned() {
-                    ui.send(UiEvent::WeatherUpdated(cached));
-                }
-                let mut m = Map::new();
-                m.insert("weatherLocation".to_string(), Value::String(loc_key));
-                store.patch_settings(Some(ui), m);
-            } else if open_hourly {
-                state.weather_show_hourly = true;
-            }
+            d2d.draw_text(
+                tr(is_id, "Hourly forecast unavailable", "Prakiraan per jam belum tersedia"),
+                strip_r,
+                &TextStyle::default()
+                    .size(10.5)
+                    .color(Color::white(0.42))
+                    .center()
+                    .vcenter(),
+            );
         }
-
-        if let Some(cand) = pick_candidate {
-            let mut next_cities = settings.weather_saved_cities.clone();
-            if !next_cities.iter().any(|c| c.eq_ignore_ascii_case(&cand.name)) {
-                next_cities.push(cand.name.clone());
-                if next_cities.len() > 8 {
-                    next_cities.truncate(8);
-                }
-            }
-            let mut m = Map::new();
-            m.insert("weatherSavedCities".to_string(), Value::from(next_cities));
-            m.insert("weatherLocation".to_string(), Value::String(cand.name.clone()));
-            store.patch_settings(Some(ui), m);
-            state.weather_search_inp.clear();
-            state.weather_search_results.clear();
-            state.weather_search_last_q.clear();
-            state.weather_search_dirty_ms = None;
-            let u = ui.clone();
-            let c_name = cand.name.clone();
-            let lat = cand.lat;
-            let lon = cand.lon;
-            rt.spawn(async move {
-                if let Ok(snap) =
-                    crate::backend::web::fetch_weather_snapshot_by_coords(lat, lon, c_name.clone(), false, is_id)
-                        .await
-                {
-                    u.send(UiEvent::WeatherCitySnapshot {
-                        key: c_name.to_lowercase(),
-                        snapshot: snap.clone(),
-                    });
-                    u.send(UiEvent::WeatherUpdated(snap));
-                }
-            });
+        if hdr_hit.clicked {
+            state.weather_expanded = false;
         }
-
         if pushed_wb {
             d2d.pop_layer();
         }

@@ -177,6 +177,8 @@ pub struct PopupAction {
     pub open_calendar: bool,
     pub show_toast_clipboard: bool,
     pub ask_ai_image_path: Option<String>,
+    pub deleted_screenshot_path: Option<String>,
+    pub renamed_screenshot: Option<(String, String)>,
 }
 
 pub fn notif_primary_action_label(
@@ -2959,8 +2961,10 @@ pub fn draw_popup(
                 );
                 if ia.submitted {
                     if let Ok(new_path) = screenshot::rename_screenshot(path, &state.rename_input.text) {
-                        *path = new_path;
+                        let old_path = path.clone();
+                        *path = new_path.clone();
                         *status_msg = "Nama diubah".to_string();
+                        act.renamed_screenshot = Some((old_path, new_path));
                     }
                     *renaming = false;
                 } else if ia.escaped {
@@ -3121,6 +3125,7 @@ pub fn draw_popup(
                 input,
             ) {
                 let _ = screenshot::discard_screenshot(path);
+                act.deleted_screenshot_path = Some(path.clone());
                 act.dismiss = true;
             }
         }

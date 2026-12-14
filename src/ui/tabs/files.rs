@@ -1210,8 +1210,39 @@ fn draw_file_cards(
     } else {
         String::new()
     };
+    let mut dead_shelf_paths: Vec<String> = Vec::new();
+    for p in shelf {
+        if !state.file_info_cache.contains_key(p) {
+            if state.file_info_cache.len() >= 96 {
+                state.file_info_cache.clear();
+            }
+            state
+                .file_info_cache
+                .insert(p.clone(), system::describe_file(p));
+        }
+        if state.file_info_cache.get(p).and_then(|o| o.as_ref()).is_none() {
+            dead_shelf_paths.push(p.clone());
+        }
+    }
+    if !dead_shelf_paths.is_empty() {
+        let kept_shelf: Vec<String> = shelf
+            .iter()
+            .filter(|p| !dead_shelf_paths.iter().any(|d| d.eq_ignore_ascii_case(p)))
+            .cloned()
+            .collect();
+        for d in &dead_shelf_paths {
+            state.file_info_cache.remove(d);
+        }
+        if let Ok(v) = serde_json::to_value(kept_shelf) {
+            store.set(Some(ui), "shelf", v);
+        }
+    }
+
     let mut paths: Vec<(String, bool, bool)> = Vec::new();
     for p in shelf {
+        if dead_shelf_paths.iter().any(|d| d.eq_ignore_ascii_case(p)) {
+            continue;
+        }
         if q.is_empty() || p.to_lowercase().contains(&q) {
             let pinned = pins.iter().any(|k| k == &file_pin_key(p));
             paths.push((p.clone(), true, pinned));
