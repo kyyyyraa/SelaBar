@@ -9,6 +9,7 @@ pub mod popups;
 pub mod settings_window;
 pub mod tabs;
 pub mod top_bar;
+pub mod tutorial;
 pub mod widgets;
 pub mod window;
 
@@ -208,6 +209,8 @@ pub struct NotchApp {
     teleprompter_state: TeleprompterState,
     notifs_state: NotifsTabState,
     settings_state: SettingsTabState,
+    tutorial_state: tutorial::TutorialState,
+    tutorial_auto_checked: bool,
     popup_state: PopupUiState,
 }
 
@@ -370,6 +373,8 @@ impl NotchApp {
             teleprompter_state: TeleprompterState::default(),
             notifs_state: NotifsTabState::default(),
             settings_state: SettingsTabState::default(),
+            tutorial_state: tutorial::TutorialState::default(),
+            tutorial_auto_checked: false,
             popup_state: PopupUiState::default(),
         }
     }
@@ -679,6 +684,23 @@ impl NotchApp {
     }
 
     fn tick_1s(&mut self, now_ms: u64) {
+        // Automatically show the What's New / Tutorial modal once on fresh install or every new version update
+        if !self.tutorial_auto_checked
+            && now_ms >= 3_900
+            && !self.settings.dnd
+            && !self.is_voice_busy()
+            && !self.is_assistant_overlay_active()
+            && !matches!(self.popup, PopupState::Welcome { .. } | PopupState::Approval { .. })
+        {
+            self.tutorial_auto_checked = true;
+            if tutorial::should_show_tutorial(&self.settings.last_seen_version) {
+                let is_update = !self.settings.last_seen_version.trim().is_empty();
+                self.tutorial_state.show(is_update, now_ms);
+                self.pending_open_settings = true;
+                self.settings_window_open = true;
+            }
+        }
+
         if let Some(m) = self.media.as_ref() {
             self.lyrics.update_active_index(&m.artist, &m.title);
         }
@@ -2610,6 +2632,7 @@ impl UiApp for NotchApp {
             || self.hardware_moment.is_some() != had_moment
             || (self.focus_running && self.focus_remaining_sec != had_focus_sec)
             || self.close_after_ms.is_some()
+            || self.pending_open_settings
             || !self.pending_approvals.is_empty()
             || (self.settings.notch_style == "glass"
                 && self.liquid_glass.needs_idle_refresh(now_ms))
@@ -4031,6 +4054,15 @@ impl UiApp for NotchApp {
     fn on_settings_window_closed(&mut self) {
         self.settings_window_open = false;
         self.settings_hits.focused_input = None;
+        if self.tutorial_state.open {
+            self.tutorial_state.close();
+            let mut m = Map::new();
+            m.insert(
+                "lastSeenVersion".to_string(),
+                Value::String(tutorial::CURRENT_VERSION.to_string()),
+            );
+            self.svc.store.patch_settings(Some(&self.svc.ui), m);
+        }
         self.settings_state.voice_dropdown_open = false;
         self.settings_state.realtime_voice_dropdown_open = false;
         if self.settings_state.recording_hotkey.is_some() {
@@ -4105,6 +4137,33 @@ impl UiApp for NotchApp {
             &self.svc.rt,
             input,
         );
+        if self.settings_state.open_tutorial_requested {
+            self.settings_state.open_tutorial_requested = false;
+            self.tutorial_state.show(false, input.now_ms);
+        }
+        if self.tutorial_state.open {
+            let tut_act = tutorial::draw_tutorial_modal(
+                d2d,
+                &mut self.settings_hits,
+                full_rect,
+                self.settings.is_id(),
+                &mut self.tutorial_state,
+                &mut self.comp_renderer,
+                input,
+            );
+            if tut_act.dismiss || tut_act.jump_to.is_some() {
+                self.tutorial_state.close();
+                let mut m = Map::new();
+                m.insert(
+                    "lastSeenVersion".to_string(),
+                    Value::String(tutorial::CURRENT_VERSION.to_string()),
+                );
+                self.svc.store.patch_settings(Some(&self.svc.ui), m);
+                if let Some(target) = tut_act.jump_to {
+                    tutorial::apply_jump_to_settings(&mut self.settings_state, target, input.now_ms);
+                }
+            }
+        }
         draw_tooltip(d2d, &self.settings_hits, input.now_ms, canvas_w);
         self.settings_hits.end(input);
 
@@ -4139,6 +4198,7 @@ impl UiApp for NotchApp {
         let anim = nav_moving
             || scroll_moving
             || layout_changed
+            || self.tutorial_state.open
             || self.settings_state.is_animating()
             || self.settings_hits.any_switch_animating()
             || self.settings_state.mic_testing

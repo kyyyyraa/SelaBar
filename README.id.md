@@ -2,7 +2,7 @@
   <img src="assets/logo.png" alt="SelaBar Logo" width="96" />
 </p>
 
-<h1 align="center">SelaBar v0.4.0</h1>
+<h1 align="center">SelaBar v0.4.1</h1>
 
 <p align="center">
   <strong>Dynamic Island, Dynamic Notch &amp; Desktop AI Companion untuk Windows (Pure Rust + Direct2D)</strong>
@@ -37,7 +37,7 @@
 https://github.com/user-attachments/assets/525fea7c-55de-41cc-aa0b-54871dbd77cb
 
 <p align="center">
-  <a href="https://github.com/kyyyyraa/SelaBar/releases/latest"><strong>⬇ Unduh SelaBar v0.4.0</strong></a> &nbsp;•&nbsp;
+  <a href="https://github.com/kyyyyraa/SelaBar/releases/latest"><strong>⬇ Unduh SelaBar v0.4.1</strong></a> &nbsp;•&nbsp;
   <a href="CHANGELOG.md"><strong>📋 Changelog</strong></a> &nbsp;•&nbsp;
   <a href="https://github.com/kyyyyraa/SelaBar/stargazers"><strong>⭐ Kasih Star di GitHub</strong></a>
 </p>
@@ -79,6 +79,7 @@ https://github.com/user-attachments/assets/525fea7c-55de-41cc-aa0b-54871dbd77cb
   - **Calendar & Sinkronisasi Google Calendar 2-Arah (OAuth 2.0)**: Tampilan kalender bulanan *frameless* dengan kontras tanggal yang jelas, titik warna tiap kalender, **Hari Libur Nasional & Cuti Bersama Indonesia (2025–2027)** offline, dan **Detail Event** saat diklik (avatar peserta, lokasi, **Google Maps**, *Open in Google Calendar*, serta tombol **Join Meeting** 1-klik). Terhubung via Desktop PKCE OAuth (lengkap dengan tombol **Generate & Salin Link**) dengan auto-sync 5 menit dan tambah/edit/hapus jadwal 2-arah.
   - **Chat AI (`Alt+C`) — Multi-Sesi & Pemulihan Konteks (`↻ Lanjut`)**: Selector sesi & channel OpenBot dengan animasi **liquid morph**, tambah/ganti sesi (`+ Baru`, `/new`), tombol **Stop**, serta pemulihan konteks otomatis (**↻ Lanjut** / `"lanjutin"`).
   - **Teleprompter (BARU di v0.4.0)**: Tab teleprompter tepat di bawah webcam dengan fade atas-bawah, garis panduan mata, scrub scroll wheel, editor naskah multiline (tersimpan otomatis), serta **pil kontrol melayang di bawah notch** (Mulai/Jeda, Ulang, Kecepatan `−`/`+`, Ukuran Teks `A-`/`A+`, Edit, dan **Mode Suara**). Aktifkan **Mode Suara** agar teks bergulir halus *hanya saat kamu berbicara* (bandpass vokal 175–3800 Hz + atomic peak-hold + jeda `680ms`) dan otomatis melepas mikrofon saat dijeda/ditutup.
+- **Modal Tutorial & What's New Interaktif (BARU di v0.4.1)**: Otomatis tampil saat install baru dan setiap update versi baru dengan 7 preview animasi fitur, tombol lewati kapan saja (`Lewati` / `Esc`), serta **`Atur di Pengaturan →`** yang langsung membuka tab Pengaturan terkait. Bisa dibuka ulang kapan saja di **Settings → General → App Updates → `Tutorial`**.
 - **Notifications (+ Klik Kanan DND)**: Pusat riwayat notifikasi Windows dengan tombol salin **OTP** 1-klik, balas cepat, notifikasi update aplikasi, dan mode *Do Not Disturb*.
 
 ### 2. New Mode Ask (`Ctrl+Alt+C`): Kalkulator Instan, Translate & Spotlight Launcher

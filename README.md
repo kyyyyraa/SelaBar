@@ -2,7 +2,7 @@
   <img src="assets/logo.png" alt="SelaBar Logo" width="96" />
 </p>
 
-<h1 align="center">SelaBar v0.4.0</h1>
+<h1 align="center">SelaBar v0.4.1</h1>
 
 <p align="center">
   <strong>Dynamic Island, Dynamic Notch &amp; Desktop AI Companion for Windows (Pure Rust + Direct2D)</strong>
@@ -37,7 +37,7 @@
 https://github.com/user-attachments/assets/525fea7c-55de-41cc-aa0b-54871dbd77cb
 
 <p align="center">
-  <a href="https://github.com/kyyyyraa/SelaBar/releases/latest"><strong>⬇ Download SelaBar v0.4.0</strong></a> &nbsp;•&nbsp;
+  <a href="https://github.com/kyyyyraa/SelaBar/releases/latest"><strong>⬇ Download SelaBar v0.4.1</strong></a> &nbsp;•&nbsp;
   <a href="CHANGELOG.md"><strong>📋 Changelog</strong></a> &nbsp;•&nbsp;
   <a href="https://github.com/kyyyyraa/SelaBar/stargazers"><strong>⭐ Drop a Star on GitHub</strong></a>
 </p>
@@ -79,6 +79,7 @@ https://github.com/user-attachments/assets/525fea7c-55de-41cc-aa0b-54871dbd77cb
   - **Calendar & Google Calendar 2-Way Sync (OAuth 2.0)**: Frameless monthly calendar grid with crisp date cells, multi-color event dots, Indonesian National Holidays (`2025–2027`), and click-to-open **Event Detail View** (attendee avatars, location, **Google Maps**, *Open in Google Calendar*, and 1-click **Join Meeting**). Connects directly via Desktop PKCE OAuth (including **Generate & Copy Login Link** for multi-browser setups) with 5-minute background sync and 2-way create/update/delete.
   - **Chat AI (`Alt+C`) — Multi-Session & Context Recovery (`↻ Lanjut`)**: Liquid-morph session & OpenBot target selector (`+ Baru`, `/new`), clean abort (**Stop**), and interrupted task recovery without losing context.
   - **Teleprompter (NEW in v0.4.0)**: Built-in notch teleprompter right beneath your webcam with top/bottom fade masks, eye-line reading guide, mouse-wheel scrubbing, multiline script editor (auto-saved), and a **floating bottom control pill** (Start/Pause, Rewind, Speed `−`/`+`, Font Size `A-`/`A+`, Edit, and **Voice Mode**). Enable **Voice Mode** to scroll smoothly *only while you speak* (175–3800 Hz bandpass + atomic peak-hold + `680ms` pause hold) and release the mic automatically when paused or closed.
+- **Interactive Tutorial & What's New Modal (NEW in v0.4.1)**: Automatically opens on fresh install and after every version update with 7 animated mini-demos, skip anytime (`Lewati` / `Esc`), and direct **`Atur di Pengaturan →`** deep-links straight to the right Settings tab. Reopen anytime under **Settings → General → App Updates → `Tutorial`**.
 - **Notifications (+ Right-Click DND)**: Windows notification hub with 1-click **OTP copy**, inline quick replies, update notices, and *Do Not Disturb* toggle.
 
 ### 2. New Mode Ask (`Ctrl+Alt+C`): Instant Calculator, Translate & Spotlight Launcher

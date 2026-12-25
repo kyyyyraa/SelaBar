@@ -978,6 +978,7 @@ pub struct SettingsTabState {
     pub fast_decider_inp: TextInputState,
     pub realtime_model_inp: TextInputState,
     pub realtime_voice_dropdown_open: bool,
+    pub open_tutorial_requested: bool,
 }
 
 impl Default for SettingsTabState {
@@ -1100,6 +1101,7 @@ impl Default for SettingsTabState {
             fast_decider_inp: TextInputState::default(),
             realtime_model_inp: TextInputState::default(),
             realtime_voice_dropdown_open: false,
+            open_tutorial_requested: false,
         }
     }
 }
@@ -7353,8 +7355,8 @@ pub fn draw_settings(
             } else {
                 "Connected to github.com/kyyyyraa/SelaBar"
             };
-            let btns_w = 216.0;
-            let text_w = (uw - btns_w - 8.0).max(110.0);
+            let btns_w = 290.0;
+            let text_w = (uw - btns_w - 8.0).max(100.0);
             let head_r = Rect::new(ux, y + 6.0, text_w, 20.0);
             let head_h = hits.register(
                 "set_upd_repo_head",
@@ -7391,6 +7393,18 @@ pub fn draw_settings(
                     .vcenter()
                     .ellipsis(),
             );
+            if draw_pill_btn(
+                d2d,
+                hits,
+                "set_upd_tutorial_btn",
+                Rect::new(ux + uw - 290.0, y + 14.0, 68.0, 24.0),
+                "Tutorial",
+                false,
+                None,
+                input,
+            ) {
+                state.open_tutorial_requested = true;
+            }
             if draw_pill_btn(
                 d2d,
                 hits,

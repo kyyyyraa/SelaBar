@@ -343,6 +343,8 @@ pub struct Settings {
     pub teleprompter_font_size: f32,
     #[serde(default = "default_false")]
     pub teleprompter_voice_mode: bool,
+    #[serde(default)]
+    pub last_seen_version: String,
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
 }
@@ -453,6 +455,7 @@ impl Default for Settings {
             teleprompter_speed: default_teleprompter_speed(),
             teleprompter_font_size: default_teleprompter_font_size(),
             teleprompter_voice_mode: false,
+            last_seen_version: String::new(),
             extra: HashMap::new(),
         }
     }

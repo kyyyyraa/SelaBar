@@ -2,6 +2,15 @@
 
 All notable changes to **SelaBar** are documented in this file.
 
+## [0.4.1] - 2026-12-25
+
+### Added
+- **Interactive Tutorial & What's New Modal**:
+  - Automatically appears on fresh install (`lastSeenVersion` empty) and after every new version update (`lastSeenVersion != CURRENT_VERSION`), with full skip support (`Lewati`, `×`, `Esc`, `Mulai Pakai`) and keyboard navigation (`←`/`→`).
+  - Features 7 animated preview slides inside a gradient stage + dark footer covering **Dive Mode**, **Realtime Live Voice & Hybrid**, **Teleprompter + Mode Suara**, **Musik Full-Bleed HD & Badge Sumber**, **Focus Satelit Liquid Metaball**, **Cuaca Volumetrik & Kalender**, and **OpenBot, Google Calendar & Cari**.
+  - Includes a direct **`Atur di Pengaturan →`** button on every slide that closes the modal, persists `lastSeenVersion`, and jumps straight to the matching Settings tab.
+  - Can be reopened anytime from **Settings → General → App Updates → `Tutorial`**.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added
