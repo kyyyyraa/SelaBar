@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 const ENDPOINT: &str = "https://lrclib.net";
-const UA: &str = "SelaBar/0.3.3 (lyrics)";
+const UA: &str = concat!("SelaBar/", env!("CARGO_PKG_VERSION"), " (lyrics)");
 const CACHE_CAP: usize = 25;
 
 #[derive(Clone)]
@@ -614,6 +614,176 @@ pub async fn fetch_lyrics(
     res
 }
 
+fn art_cache() -> &'static Mutex<HashMap<String, Option<(Vec<u8>, Option<(u8, u8, u8)>)>>> {
+    static CELL: OnceLock<Mutex<HashMap<String, Option<(Vec<u8>, Option<(u8, u8, u8)>)>>>> =
+        OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn compute_art_tint(bytes: &[u8]) -> Option<(u8, u8, u8)> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let small = img.resize_exact(12, 12, image::imageops::FilterType::Triangle);
+    let rgba = small.to_rgba8();
+    let (mut sr, mut sg, mut sb, mut cnt) = (0u64, 0u64, 0u64, 0u64);
+    for p in rgba.pixels() {
+        if p[3] > 32 {
+            sr += p[0] as u64;
+            sg += p[1] as u64;
+            sb += p[2] as u64;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        return None;
+    }
+    Some((
+        (sr / cnt).min(255) as u8,
+        (sg / cnt).min(255) as u8,
+        (sb / cnt).min(255) as u8,
+    ))
+}
+
+fn norm_tokens(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .filter(|w| w.len() >= 2)
+        .map(str::to_string)
+        .collect()
+}
+
+fn token_overlap_ratio(a: &[String], b: &[String]) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let hits = a.iter().filter(|t| b.iter().any(|u| u == *t || u.contains(t.as_str()) || t.contains(u.as_str()))).count();
+    hits as f32 / a.len().max(1) as f32
+}
+
+/// Picks the best matching studio album cover URL (`800x800bb.jpg`) from an iTunes Search JSON array,
+/// rejecting mismatched artists/tracks so random YouTube videos never get wrong artwork.
+pub fn pick_best_itunes_artwork(results: &[Value], q_title: &str, q_artist: &str) -> Option<String> {
+    let qt = norm_tokens(q_title);
+    let qa = norm_tokens(q_artist);
+    if qt.is_empty() {
+        return None;
+    }
+    let mut best: Option<(f32, String)> = None;
+    for item in results {
+        let track = item.get("trackName").and_then(|v| v.as_str()).unwrap_or("");
+        let artist = item.get("artistName").and_then(|v| v.as_str()).unwrap_or("");
+        let art_url = item
+            .get("artworkUrl100")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if art_url.is_empty() {
+            continue;
+        }
+        let tt = norm_tokens(track);
+        let ta = norm_tokens(artist);
+        let title_score = token_overlap_ratio(&qt, &tt);
+        if title_score < 0.65 {
+            continue;
+        }
+        let artist_score = if qa.is_empty() {
+            0.5
+        } else {
+            token_overlap_ratio(&qa, &ta).max(token_overlap_ratio(&ta, &qa))
+        };
+        if !qa.is_empty() && artist_score < 0.50 {
+            continue;
+        }
+        let total = title_score * 2.0 + artist_score * 2.2;
+        if best.as_ref().is_none_or(|(s, _)| total > *s) {
+            let hd_url = art_url
+                .replace("100x100bb.", "800x800bb.")
+                .replace("100x100.", "800x800.");
+            best = Some((total, hd_url));
+        }
+    }
+    best.map(|(_, u)| u)
+}
+
+/// Asynchronously fetches studio-quality `800x800` album artwork for the current track via iTunes Search.
+/// Bounded in-memory cache guarantees zero repeat requests for the same song.
+pub async fn fetch_hd_artwork(
+    track_key: String,
+    raw_title: &str,
+    raw_artist: &str,
+) -> Option<(Vec<u8>, Option<(u8, u8, u8)>)> {
+    if let Ok(guard) = art_cache().lock() {
+        if let Some(cached) = guard.get(&track_key) {
+            return cached.clone();
+        }
+    }
+
+    let cleaned_t = clean_title(raw_title);
+    let (split_a, split_t) = split_artist(&cleaned_t);
+    let artist = if !split_a.is_empty() {
+        clean_artist(&split_a)
+    } else {
+        clean_artist(raw_artist)
+    };
+    let title = if !split_a.is_empty() {
+        split_t
+    } else {
+        cleaned_t
+    };
+
+    if title.trim().len() < 2 {
+        return None;
+    }
+    let term = if artist.is_empty() {
+        title.clone()
+    } else {
+        format!("{} {}", artist, title)
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(4))
+        .user_agent(UA)
+        .build()
+        .ok()?;
+
+    let mut result: Option<(Vec<u8>, Option<(u8, u8, u8)>)> = None;
+    let search_url = format!(
+        "https://itunes.apple.com/search?term={}&media=music&entity=song&limit=6",
+        urlencode(&term)
+    );
+    if let Ok(resp) = client.get(&search_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(json) = resp.json::<Value>().await {
+                if let Some(arr) = json.get("results").and_then(|v| v.as_array()) {
+                    if let Some(hd_url) = pick_best_itunes_artwork(arr, &title, &artist) {
+                        if let Ok(img_resp) = client.get(&hd_url).send().await {
+                            if img_resp.status().is_success() {
+                                if let Ok(bytes) = img_resp.bytes().await {
+                                    let vec = bytes.to_vec();
+                                    if vec.len() >= 6_000 && vec.len() <= 3 * 1024 * 1024 {
+                                        let tint = compute_art_tint(&vec);
+                                        result = Some((vec, tint));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(mut guard) = art_cache().lock() {
+        if guard.len() >= 20 {
+            guard.clear();
+        }
+        guard.insert(track_key, result.clone());
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,5 +854,27 @@ mod tests {
         let picked = pick_from_search(&[turkish, indonesian], 351.0, "Zaman", "Alkateri - Topic")
             .expect("must match Alkateri track");
         assert_eq!(picked["artistName"], "Alkateri");
+    }
+
+    #[test]
+    fn picks_hd_itunes_artwork_for_matching_track_and_rejects_mismatch() {
+        let wrong = serde_json::json!({
+            "trackName": "Stuck With U",
+            "artistName": "Ariana Grande",
+            "artworkUrl100": "https://example.com/wrong/100x100bb.jpg"
+        });
+        let right = serde_json::json!({
+            "trackName": "Stuck",
+            "artistName": "LANY",
+            "artworkUrl100": "https://example.com/lany/100x100bb.jpg"
+        });
+        assert_eq!(
+            pick_best_itunes_artwork(&[wrong.clone(), right], "Stuck", "LANY"),
+            Some("https://example.com/lany/800x800bb.jpg".to_string())
+        );
+        assert_eq!(
+            pick_best_itunes_artwork(&[wrong], "Random Vlog #12", "Some Creator"),
+            None
+        );
     }
 }

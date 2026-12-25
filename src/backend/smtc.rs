@@ -141,6 +141,168 @@ fn extract_thumbnail(
     None
 }
 
+fn enumerate_visible_window_titles() -> Vec<String> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, IsWindowVisible,
+    };
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd) != 0 {
+            let mut buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if len > 0 {
+                let s = String::from_utf16_lossy(&buf[..len as usize]);
+                if !s.trim().is_empty() {
+                    let out = &mut *(lparam as *mut Vec<String>);
+                    if out.len() < 48 {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        1
+    }
+
+    let mut titles: Vec<String> = Vec::with_capacity(16);
+    unsafe {
+        EnumWindows(Some(enum_proc), (&mut titles as *mut Vec<String>) as LPARAM);
+    }
+    titles
+}
+
+fn is_browser_app_id(app_low: &str) -> bool {
+    app_low.is_empty()
+        || [
+            "chrome", "msedge", "edge", "firefox", "zen", "phi", "brave", "opera", "vivaldi",
+            "arc", "chromium", "waterfox", "floorp", "thorium", "dia", "browser", "proxy",
+        ]
+        .iter()
+        .any(|b| app_low.contains(b))
+}
+
+fn classify_window_title(t_low: &str) -> Option<&'static str> {
+    if t_low.contains("youtube music") || t_low.contains("music.youtube") {
+        return Some("youtube_music");
+    }
+    if t_low.contains("spotify") {
+        return Some("spotify");
+    }
+    if t_low.contains("soundcloud") {
+        return Some("soundcloud");
+    }
+    if t_low.contains("apple music") {
+        return Some("apple_music");
+    }
+    if t_low.contains("- youtube")
+        || t_low.contains("| youtube")
+        || t_low.contains("youtube -")
+        || t_low.ends_with("youtube")
+        || t_low == "youtube"
+    {
+        return Some("youtube");
+    }
+    None
+}
+
+/// Identifies the originating music service (`"spotify"`, `"youtube_music"`, `"youtube"`,
+/// `"apple_music"`, `"soundcloud"`, `"browser"`, or `""`) from SMTC AUMID, track metadata,
+/// and visible browser window titles.
+pub fn detect_media_source_service(
+    app_id: &str,
+    title: &str,
+    artist: &str,
+    _album: &str,
+    window_titles: &[String],
+) -> String {
+    let app_low = app_id.trim().to_ascii_lowercase();
+    if app_low.contains("spotify") {
+        return "spotify".to_string();
+    }
+    if app_low.contains("youtube music")
+        || app_low.contains("youtube-music")
+        || app_low.contains("youtubemusic")
+        || app_low.contains("ytmdesktop")
+        || app_low.contains("music.youtube")
+    {
+        return "youtube_music".to_string();
+    }
+    if app_low.contains("applemusic")
+        || app_low.contains("apple.music")
+        || app_low.contains("itunes")
+        || app_low.contains("cider")
+    {
+        return "apple_music".to_string();
+    }
+    if app_low.contains("soundcloud") {
+        return "soundcloud".to_string();
+    }
+    if app_low.contains("youtube") {
+        return "youtube".to_string();
+    }
+
+    let browser = is_browser_app_id(&app_low);
+    let title_low = title.trim().to_lowercase();
+    let artist_low = artist.trim().to_lowercase();
+    let title_probe: String = title_low.chars().take(16).collect();
+    let artist_probe: String = artist_low.chars().take(16).collect();
+
+    // Pass 1: exact window title matching current track or artist
+    for wt in window_titles {
+        let wt_low = wt.to_lowercase();
+        let matches_track = (title_probe.chars().count() >= 4 && wt_low.contains(&title_probe))
+            || (artist_probe.chars().count() >= 4 && wt_low.contains(&artist_probe));
+        if matches_track {
+            if let Some(svc) = classify_window_title(&wt_low) {
+                return svc.to_string();
+            }
+        }
+    }
+
+    // Pass 2: metadata heuristics for background browser tabs
+    if browser {
+        if artist_low.ends_with(" - topic") {
+            return "youtube_music".to_string();
+        }
+        if title_low.contains("official lyric")
+            || title_low.contains("official video")
+            || title_low.contains("official music video")
+            || title_low.contains("official mv")
+            || title_low.contains("lyric video")
+            || title_low.contains("music video")
+            || title_low.contains("[mv]")
+            || title_low.contains("(mv)")
+        {
+            return "youtube".to_string();
+        }
+
+        // Pass 3: any visible browser window showing a recognized service
+        let mut fallback_svc: Option<&'static str> = None;
+        let rank = |s: &str| match s {
+            "youtube_music" => 5,
+            "spotify" => 4,
+            "soundcloud" => 3,
+            "apple_music" => 2,
+            "youtube" => 1,
+            _ => 0,
+        };
+        for wt in window_titles {
+            let wt_low = wt.to_lowercase();
+            if let Some(svc) = classify_window_title(&wt_low) {
+                if fallback_svc.is_none_or(|cur| rank(svc) > rank(cur)) {
+                    fallback_svc = Some(svc);
+                }
+            }
+        }
+        if let Some(svc) = fallback_svc {
+            return svc.to_string();
+        }
+        return "browser".to_string();
+    }
+
+    String::new()
+}
+
 fn foreground_title() -> String {
     #[link(name = "user32")]
     extern "system" {
@@ -411,6 +573,18 @@ impl SmtcWatcher {
                     last_sig = current_sig;
                     art_tries = 0;
                     let info_opt = meta_opt.map(|(mut info, props)| {
+                        let win_titles = if is_browser_app_id(&info.source_app_id.to_ascii_lowercase()) {
+                            enumerate_visible_window_titles()
+                        } else {
+                            Vec::new()
+                        };
+                        info.source_service = detect_media_source_service(
+                            &info.source_app_id,
+                            &info.title,
+                            &info.artist,
+                            &info.album,
+                            &win_titles,
+                        );
                         if let Some((b, m, t)) = extract_thumbnail(&props) {
                             info.thumbnail_bytes = Some(b);
                             info.thumbnail_mime = Some(m);
@@ -428,6 +602,19 @@ impl SmtcWatcher {
                     if let Some((mut info, props)) = meta_opt {
                         if let Some((b, m, t)) = extract_thumbnail(&props) {
                             art_pending = false;
+                            let win_titles =
+                                if is_browser_app_id(&info.source_app_id.to_ascii_lowercase()) {
+                                    enumerate_visible_window_titles()
+                                } else {
+                                    Vec::new()
+                                };
+                            info.source_service = detect_media_source_service(
+                                &info.source_app_id,
+                                &info.title,
+                                &info.artist,
+                                &info.album,
+                                &win_titles,
+                            );
                             info.thumbnail_bytes = Some(b);
                             info.thumbnail_mime = Some(m);
                             info.accent_tint = t;
@@ -511,6 +698,7 @@ fn read_session_metadata(
     Some((
         SmtcSessionInfo {
             source_app_id: app_id,
+            source_service: String::new(),
             title,
             artist,
             album,
@@ -532,6 +720,18 @@ pub fn get_current_session_info() -> Option<SmtcSessionInfo> {
     let manager_op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?;
     let manager = manager_op.get().ok()?;
     let (mut info, props) = read_session_metadata(&manager)?;
+    let win_titles = if is_browser_app_id(&info.source_app_id.to_ascii_lowercase()) {
+        enumerate_visible_window_titles()
+    } else {
+        Vec::new()
+    };
+    info.source_service = detect_media_source_service(
+        &info.source_app_id,
+        &info.title,
+        &info.artist,
+        &info.album,
+        &win_titles,
+    );
     if let Some((b, m, t)) = extract_thumbnail(&props) {
         info.thumbnail_bytes = Some(b);
         info.thumbnail_mime = Some(m);
@@ -863,5 +1063,73 @@ mod tests {
         assert!(!should_debounce_media_key(1_000, 1_380, 380));
         assert!(!should_debounce_media_key(1_000, 2_000, 380));
         assert!(should_debounce_media_key(2_000, 1_900, 380));
+    }
+
+    #[test]
+    fn detects_media_source_service_for_desktop_and_browser_players() {
+        assert_eq!(
+            detect_media_source_service("Spotify.exe", "Lupine", "Silje Mork", "", &[]),
+            "spotify"
+        );
+        assert_eq!(
+            detect_media_source_service(
+                "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+                "Track",
+                "Artist",
+                "",
+                &[]
+            ),
+            "spotify"
+        );
+        assert_eq!(
+            detect_media_source_service(
+                "chrome.exe",
+                "Terima Kasih [Official Lyric Video]",
+                "The Jeblogs",
+                "",
+                &[]
+            ),
+            "youtube"
+        );
+        assert_eq!(
+            detect_media_source_service(
+                "phi.exe",
+                "Midnight Rain",
+                "Taylor Swift",
+                "Midnights",
+                &["Midnight Rain - YouTube Music - Phi".to_string()]
+            ),
+            "youtube_music"
+        );
+        assert_eq!(
+            detect_media_source_service(
+                "msedge.exe",
+                "Chill Beats",
+                "Lofi - Topic",
+                "",
+                &[]
+            ),
+            "youtube_music"
+        );
+        assert_eq!(
+            detect_media_source_service(
+                "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App",
+                "Song",
+                "Artist",
+                "",
+                &[]
+            ),
+            "apple_music"
+        );
+        assert_eq!(
+            detect_media_source_service(
+                "zen.exe",
+                "Ambient Mix",
+                "Artist",
+                "",
+                &["Stream Ambient Mix | SoundCloud - Zen Browser".to_string()]
+            ),
+            "soundcloud"
+        );
     }
 }

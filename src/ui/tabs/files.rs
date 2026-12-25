@@ -287,6 +287,10 @@ pub struct FilesTabState {
     pub copy_flash_idx: Option<usize>,
     pub copy_flash_until_ms: u64,
     pub phone_link_copied_until_ms: u64,
+    pub phone_arrived_path: Option<String>,
+    pub phone_arrived_name: String,
+    pub phone_arrived_at_ms: u64,
+    pub phone_arrived_until_ms: u64,
     pub drag_candidate: Option<(String, f32, f32)>,
     pub suppress_click_path: Option<String>,
     pub pending_drag_out: Option<String>,
@@ -316,6 +320,10 @@ impl Default for FilesTabState {
             copy_flash_idx: None,
             copy_flash_until_ms: 0,
             phone_link_copied_until_ms: 0,
+            phone_arrived_path: None,
+            phone_arrived_name: String::new(),
+            phone_arrived_at_ms: 0,
+            phone_arrived_until_ms: 0,
             drag_candidate: None,
             suppress_click_path: None,
             pending_drag_out: None,
@@ -336,6 +344,10 @@ impl FilesTabState {
             || self.view_anim < 0.995
             || (self.search_anim > 0.005 && self.search_anim < 0.995)
             || self.item_hover.values().any(|&v| v > 0.01 && v < 0.99)
+    }
+
+    pub fn has_active_arrival(&self, now_ms: u64) -> bool {
+        now_ms < self.phone_arrived_until_ms
     }
 }
 
@@ -1357,16 +1369,73 @@ fn draw_file_cards(
                 input,
             );
 
+            // Spring drop-in & emerald arrival highlight for newly uploaded phone files
+            let is_phone_arrived = state
+                .phone_arrived_path
+                .as_deref()
+                .map(|p| p == path.as_str())
+                .unwrap_or(false)
+                && input.now_ms < state.phone_arrived_until_ms;
+            let (arrive_y, arrive_fade, arrive_el) = if is_phone_arrived {
+                let el = input.now_ms.saturating_sub(state.phone_arrived_at_ms) as f32 / 1000.0;
+                let rem = state.phone_arrived_until_ms.saturating_sub(input.now_ms) as f32 / 1000.0;
+                let fade = (rem / 0.55).clamp(0.0, 1.0);
+                let bounce_t = (el / 0.52).clamp(0.0, 1.0);
+                let y_off = if bounce_t < 1.0 {
+                    -18.0 * (1.0 - bounce_t).powi(2) * (bounce_t * std::f32::consts::PI * 1.8).cos()
+                } else {
+                    0.0
+                };
+                (y_off, fade, el)
+            } else {
+                (0.0, 0.0, 99.0)
+            };
+
             // 100% FRAMELESS artwork directly on the notch surface (matches Photo 2!)
             let thumb_r = Rect::new(
                 slot.center_x() - 30.0,
-                strip.y + 8.0 - 2.5 * hov,
+                strip.y + 8.0 - 2.5 * hov + arrive_y,
                 60.0,
                 60.0,
             );
+            if is_phone_arrived {
+                let emerald = Color::rgb(52, 211, 153);
+                // Expanding arrival shockwave ring (0..780ms)
+                let wave_t = (arrive_el / 0.78).clamp(0.0, 1.0);
+                if wave_t < 1.0 {
+                    let expand = 16.0 * (1.0 - (1.0 - wave_t).powi(3));
+                    let ring_r = Rect::new(
+                        thumb_r.x - expand * 0.5,
+                        thumb_r.y - expand * 0.5,
+                        thumb_r.w + expand,
+                        thumb_r.h + expand,
+                    );
+                    d2d.stroke_rounded_rect(
+                        ring_r,
+                        13.0 + expand * 0.35,
+                        1.8,
+                        emerald.with_alpha((1.0 - wave_t) * 0.72),
+                    );
+                }
+                d2d.fill_radial_glow(
+                    thumb_r.center_x(),
+                    thumb_r.center_y(),
+                    44.0,
+                    44.0,
+                    emerald.with_alpha(0.24 * arrive_fade),
+                    emerald.with_alpha(0.0),
+                );
+            }
             if let Some(t) = thumb {
                 d2d.draw_image(t, thumb_r, 13.0, 0.96 + 0.04 * hov, true);
-                if *is_pinned {
+                if is_phone_arrived {
+                    d2d.stroke_rounded_rect(
+                        thumb_r,
+                        13.0,
+                        1.8,
+                        Color::rgba(52, 211, 153, 0.90 * arrive_fade),
+                    );
+                } else if *is_pinned {
                     d2d.stroke_rounded_rect(thumb_r, 13.0, 1.3, Color::rgba(56, 189, 248, 0.72));
                 }
             } else {
@@ -1380,6 +1449,35 @@ fn draw_file_cards(
                     Rect::new(slot.center_x() - 28.0, thumb_r.y + 2.0, 56.0, 56.0),
                     ext,
                     is_dir,
+                );
+                if is_phone_arrived {
+                    d2d.stroke_rounded_rect(
+                        thumb_r,
+                        13.0,
+                        1.8,
+                        Color::rgba(52, 211, 153, 0.90 * arrive_fade),
+                    );
+                }
+            }
+
+            if is_phone_arrived && arrive_fade > 0.04 {
+                let badge_r = Rect::new(
+                    thumb_r.center_x() - 26.0,
+                    thumb_r.bottom() - 15.0,
+                    52.0,
+                    15.0,
+                );
+                d2d.fill_rounded_rect(badge_r, 7.5, Color::rgba(16, 185, 129, 0.94 * arrive_fade));
+                d2d.draw_text(
+                    tr(is_id, "New ✓", "Masuk ✓"),
+                    badge_r,
+                    &TextStyle::default()
+                        .size(8.5)
+                        .bold()
+                        .color(Color::rgba(255, 255, 255, 0.98 * arrive_fade))
+                        .center()
+                        .vcenter()
+                        .nowrap(),
                 );
             }
 
@@ -1746,7 +1844,80 @@ fn draw_phone_share(
             }
             cy += 38.0;
         }
-        if snap.connected.len() == 1 {
+        let arrived_active = input.now_ms < state.phone_arrived_until_ms
+            && !state.phone_arrived_name.is_empty();
+        if arrived_active {
+            let el_s = input.now_ms.saturating_sub(state.phone_arrived_at_ms) as f32 / 1000.0;
+            let rem_s = state.phone_arrived_until_ms.saturating_sub(input.now_ms) as f32 / 1000.0;
+            let fade = (rem_s / 0.45).clamp(0.0, 1.0);
+            let slide_y = (1.0 - (el_s / 0.28).clamp(0.0, 1.0)).powi(2) * -8.0;
+            let emerald = Color::rgb(52, 211, 153);
+            let toast_r = Rect::new(rx, cy + 2.0 + slide_y, rw, 30.0);
+            d2d.fill_rounded_rect(toast_r, 9.0, emerald.with_alpha(0.15 * fade));
+            d2d.stroke_rounded_rect(toast_r, 9.0, 1.0, emerald.with_alpha(0.45 * fade));
+
+            let icx = toast_r.x + 15.0;
+            let icy = toast_r.center_y();
+            let ring_t = (el_s / 0.72).clamp(0.0, 1.0);
+            if ring_t < 1.0 {
+                d2d.stroke_circle(
+                    icx,
+                    icy,
+                    7.0 + 9.0 * ring_t,
+                    1.2,
+                    emerald.with_alpha((1.0 - ring_t) * 0.65),
+                );
+            }
+            d2d.fill_circle(icx, icy, 7.5, emerald.with_alpha(0.24 * fade));
+            d2d.draw_icon(
+                IconId::Check,
+                Rect::new(icx - 4.8, icy - 4.8, 9.6, 9.6),
+                emerald.with_alpha(fade),
+                2.2,
+                1.0,
+            );
+            let msg = if is_id {
+                format!("{} masuk ke Shelf", state.phone_arrived_name)
+            } else {
+                format!("{} saved to Shelf", state.phone_arrived_name)
+            };
+            let view_w = 56.0;
+            d2d.draw_text(
+                &msg,
+                Rect::new(
+                    toast_r.x + 28.0,
+                    toast_r.y,
+                    (toast_r.w - view_w - 36.0).max(60.0),
+                    toast_r.h,
+                ),
+                &TextStyle::default()
+                    .size(10.5)
+                    .semibold()
+                    .color(Color::rgba(209, 250, 229, 0.96 * fade))
+                    .vcenter()
+                    .nowrap()
+                    .ellipsis(),
+            );
+            let view_r = Rect::new(
+                toast_r.right() - view_w - 6.0,
+                toast_r.center_y() - 9.5,
+                view_w,
+                19.0,
+            );
+            if draw_pill_btn(
+                d2d,
+                hits,
+                "phone_arrived_view",
+                view_r,
+                tr(is_id, "View", "Lihat"),
+                true,
+                Some(emerald),
+                input,
+            ) {
+                state.phone_open = false;
+                state.scroll.target = 0.0;
+            }
+        } else if snap.connected.len() == 1 {
             d2d.draw_text(
                 tr(
                     is_id,

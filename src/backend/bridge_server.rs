@@ -1132,6 +1132,10 @@ mod tests {
             ui,
             bridge: Arc::clone(&bridge),
             phone_share: Arc::new(crate::backend::phone_share::PhoneShareController::new()),
+            screen_ring: Arc::new(crate::backend::screen_ring::ScreenRingService::new()),
+            dexter: Arc::new(crate::backend::dexter::DexterManager::new()),
+            guide_overlay: Arc::new(crate::ui::guide_overlay::GuideOverlayController::new()),
+            realtime_live: Arc::new(crate::voice::realtime_live::RealtimeLiveController::new()),
         };
 
         rt.block_on(async move {

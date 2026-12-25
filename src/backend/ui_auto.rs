@@ -313,7 +313,7 @@ unsafe fn send_mouse_wheel_in_bounds(hwnd: isize, bounds: RECT, wheel_delta: i32
                 mouseData: wheel_delta as u32,
                 dwFlags: MOUSEEVENTF_WHEEL,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: SELABAR_SYNTHETIC_INPUT_TAG,
             },
         },
     };
@@ -2097,5 +2097,1104 @@ mod tests {
             format_interactive_tag("Jakarta", "[checked]"),
             "\"Jakarta\" [checked]"
         );
+    }
+
+    #[test]
+    fn element_table_format_and_find_and_hash() {
+        let e1 = super::ElementEntry {
+            id: 1,
+            role: "Button".to_string(),
+            name: "Export".to_string(),
+            rect: (100, 200, 80, 30),
+            cx: 140,
+            cy: 215,
+            norm_x: 842,
+            norm_y: 120,
+            enabled: true,
+            is_password: false,
+            ..Default::default()
+        };
+        let e2 = super::ElementEntry {
+            id: 2,
+            role: "Edit".to_string(),
+            name: "Password".to_string(),
+            rect: (100, 260, 200, 30),
+            cx: 200,
+            cy: 275,
+            norm_x: 200,
+            norm_y: 300,
+            enabled: true,
+            is_password: true,
+            ..Default::default()
+        };
+        let mut t1 = super::ElementTable {
+            hwnd: 1234,
+            pid: 5678,
+            window_title: "Demo App".to_string(),
+            screen_w: 1920,
+            screen_h: 1080,
+            elements: vec![e1.clone(), e2.clone()],
+            hash: 0,
+        };
+        t1.hash = super::compute_element_table_hash(&t1.elements);
+
+        let llm = t1.format_for_llm(4000);
+        assert!(llm.contains("#1 [Button] \"Export\" @ 842 120"), "got:\n{llm}");
+        assert!(llm.contains("#2 [Edit] [pw]"), "password must be tagged [pw], got:\n{llm}");
+        assert!(!llm.contains("secret"), "never expose password value");
+
+        assert_eq!(t1.find_by_id(1).map(|e| e.name.as_str()), Some("Export"));
+        assert!(t1.find_by_id(99).is_none());
+
+        // Truncation respects max_chars.
+        let short = t1.format_for_llm(40);
+        assert!(short.chars().count() <= 45);
+
+        // Hash stability: identical inputs produce identical hash; changing enabled/name changes hash.
+        let h_same = super::compute_element_table_hash(&[e1.clone(), e2.clone()]);
+        assert_eq!(t1.hash, h_same);
+        let mut e1_disabled = e1;
+        e1_disabled.enabled = false;
+        let h_diff = super::compute_element_table_hash(&[e1_disabled, e2]);
+        assert_ne!(t1.hash, h_diff);
+    }
+
+    #[test]
+    fn password_masking_sanitizes_values() {
+        let pw = super::ElementEntry {
+            id: 5,
+            role: "Edit".to_string(),
+            name: "super_secret_value".to_string(),
+            norm_x: 500,
+            norm_y: 500,
+            enabled: true,
+            is_password: true,
+            ..Default::default()
+        };
+        let table = super::ElementTable {
+            window_title: "Login".to_string(),
+            elements: vec![pw],
+            ..Default::default()
+        };
+        let out = table.format_for_llm(2000);
+        assert!(out.contains("[pw]"));
+        assert!(!out.contains("super_secret_value"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Perception Engine: Element Table (batched CacheRequest), Background Mode,
+// and Drive Mode User-Yield Guard.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct ElementEntry {
+    pub id: u32,
+    pub role: String,
+    pub name: String,
+    pub automation_id: String,
+    pub help_text: String,
+    pub rect: (i32, i32, i32, i32), // (x, y, w, h)
+    pub cx: i32,
+    pub cy: i32,
+    pub norm_x: u16, // 0..1000
+    pub norm_y: u16, // 0..1000
+    pub enabled: bool,
+    pub is_password: bool,
+    pub is_dialog: bool,
+    pub hwnd: isize,
+    pub pid: u32,
+    pub runtime_id: Vec<i32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ElementTable {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub window_title: String,
+    pub screen_w: i32,
+    pub screen_h: i32,
+    pub elements: Vec<ElementEntry>,
+    pub hash: u64,
+}
+
+impl ElementTable {
+    pub fn format_for_llm(&self, max_chars: usize) -> String {
+        let mut out = String::new();
+        let header = format!(
+            "Window: {} (hwnd={} pid={} count={})\n",
+            self.window_title,
+            self.hwnd,
+            self.pid,
+            self.elements.len()
+        );
+        if header.chars().count() <= max_chars {
+            out.push_str(&header);
+        } else {
+            return out;
+        }
+
+        for el in &self.elements {
+            let line = if el.is_password {
+                format!(
+                    "#{} [{}] [pw] @ {} {}{}\n",
+                    el.id,
+                    el.role,
+                    el.norm_x,
+                    el.norm_y,
+                    if el.enabled { "" } else { " [disabled]" }
+                )
+            } else {
+                let clean_name: String = el
+                    .name
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(80)
+                    .collect();
+                let dlg = if el.is_dialog { " [dialog]" } else { "" };
+                let dis = if el.enabled { "" } else { " [disabled]" };
+                format!(
+                    "#{} [{}] \"{}\" @ {} {}{}{}\n",
+                    el.id, el.role, clean_name, el.norm_x, el.norm_y, dlg, dis
+                )
+            };
+            if out.chars().count() + line.chars().count() > max_chars {
+                break;
+            }
+            out.push_str(&line);
+        }
+        out
+    }
+
+    pub fn find_by_id(&self, id: u32) -> Option<&ElementEntry> {
+        self.elements.iter().find(|e| e.id == id)
+    }
+}
+
+pub fn compute_element_table_hash(elements: &[ElementEntry]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+    };
+    for e in elements {
+        mix(&e.id.to_le_bytes());
+        mix(e.role.as_bytes());
+        mix(&[0]);
+        if e.is_password {
+            mix(b"[pw]");
+        } else {
+            mix(e.name.as_bytes());
+        }
+        mix(&[0]);
+        mix(&e.rect.0.to_le_bytes());
+        mix(&e.rect.1.to_le_bytes());
+        mix(&e.rect.2.to_le_bytes());
+        mix(&e.rect.3.to_le_bytes());
+        mix(&[u8::from(e.enabled)]);
+    }
+    h
+}
+
+static LAST_ELEMENT_TABLE: OnceLock<Mutex<ElementTable>> = OnceLock::new();
+
+fn store_element_table(table: &ElementTable) {
+    let slot = LAST_ELEMENT_TABLE.get_or_init(|| Mutex::new(ElementTable::default()));
+    if let Ok(mut g) = slot.lock() {
+        *g = table.clone();
+    }
+}
+
+pub fn cached_element_table() -> Option<ElementTable> {
+    let slot = LAST_ELEMENT_TABLE.get_or_init(|| Mutex::new(ElementTable::default()));
+    slot.lock()
+        .ok()
+        .filter(|t| t.hwnd != 0 || !t.elements.is_empty())
+        .map(|t| t.clone())
+}
+
+fn role_name_for_control_type(ct: i32) -> &'static str {
+    if ct == UIA_ButtonControlTypeId.0 {
+        "Button"
+    } else if ct == UIA_EditControlTypeId.0 {
+        "Edit"
+    } else if ct == UIA_HyperlinkControlTypeId.0 {
+        "Link"
+    } else if ct == UIA_MenuItemControlTypeId.0 {
+        "MenuItem"
+    } else if ct == UIA_TabItemControlTypeId.0 {
+        "Tab"
+    } else if ct == UIA_ListItemControlTypeId.0 {
+        "ListItem"
+    } else if ct == UIA_TreeItemControlTypeId.0 {
+        "TreeItem"
+    } else if ct == UIA_DataItemControlTypeId.0 {
+        "DataItem"
+    } else if ct == UIA_CheckBoxControlTypeId.0 {
+        "CheckBox"
+    } else if ct == UIA_RadioButtonControlTypeId.0 {
+        "Radio"
+    } else if ct == UIA_ComboBoxControlTypeId.0 {
+        "ComboBox"
+    } else if ct == UIA_SliderControlTypeId.0 {
+        "Slider"
+    } else if ct == UIA_SplitButtonControlTypeId.0 {
+        "SplitButton"
+    } else if ct == UIA_TextControlTypeId.0 {
+        "Text"
+    } else if ct == UIA_GroupControlTypeId.0 {
+        "Group"
+    } else {
+        "Control"
+    }
+}
+
+fn rect_contains_point(r: (i32, i32, i32, i32), px: i32, py: i32) -> bool {
+    px >= r.0 && px <= r.0 + r.2 && py >= r.1 && py <= r.1 + r.3
+}
+
+fn norm_coord(val: i32, max_val: i32) -> u16 {
+    if max_val <= 0 {
+        return 0;
+    }
+    ((val.clamp(0, max_val) as i64 * 1000) / max_val as i64).clamp(0, 1000) as u16
+}
+
+fn pick_target_hwnd(target_hwnd: Option<isize>) -> isize {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        if let Some(h) = target_hwnd {
+            if h != 0 {
+                return h;
+            }
+        }
+        let self_pid = std::process::id();
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            if pid != 0 && pid != self_pid {
+                return fg.0 as isize;
+            }
+        }
+        let windows = enum_visible_windows();
+        for w in windows {
+            if w.stem != "selabar" && w.stem != "desknotch" {
+                return w.hwnd;
+            }
+        }
+        0
+    }
+}
+
+/// Captures a compact, numbered UIA element table using ONE batched `IUIAutomationCacheRequest`.
+/// Never calls `ValuePattern` on password fields or their descendants.
+pub fn capture_element_table(target_hwnd: Option<isize>, max_items: usize) -> ElementTable {
+    use windows::Win32::UI::Accessibility::{
+        UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
+        UIA_HelpTextPropertyId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
+        UIA_IsPasswordPropertyId, UIA_NamePropertyId, UIA_ProcessIdPropertyId,
+        UIA_WindowIsModalPropertyId,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId, SM_CXSCREEN, SM_CYSCREEN,
+    };
+
+    let hwnd = pick_target_hwnd(target_hwnd);
+    let (screen_w, screen_h) = unsafe {
+        (
+            GetSystemMetrics(SM_CXSCREEN).max(1),
+            GetSystemMetrics(SM_CYSCREEN).max(1),
+        )
+    };
+    if hwnd == 0 || max_items == 0 {
+        return ElementTable {
+            screen_w,
+            screen_h,
+            ..Default::default()
+        };
+    }
+
+    let (pid, window_title) = unsafe {
+        let h = HWND(hwnd as *mut _);
+        let mut p = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut p));
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(h, &mut buf).max(0) as usize;
+        (p, String::from_utf16_lossy(&buf[..len]))
+    };
+
+    let elements = std::thread::spawn(move || unsafe {
+        let init_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let out = (|| -> Vec<ElementEntry> {
+            let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(
+                &CUIAutomation,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) else {
+                return Vec::new();
+            };
+            let Ok(root) = uia.ElementFromHandle(HWND(hwnd as *mut _)) else {
+                return Vec::new();
+            };
+            let Ok(cache) = uia.CreateCacheRequest() else {
+                return Vec::new();
+            };
+            for prop in [
+                UIA_BoundingRectanglePropertyId,
+                UIA_ProcessIdPropertyId,
+                UIA_ControlTypePropertyId,
+                UIA_NamePropertyId,
+                UIA_IsEnabledPropertyId,
+                UIA_AutomationIdPropertyId,
+                UIA_HelpTextPropertyId,
+                UIA_IsPasswordPropertyId,
+                UIA_ClassNamePropertyId,
+                UIA_IsDialogPropertyId,
+                UIA_WindowIsModalPropertyId,
+            ] {
+                let _ = cache.AddProperty(prop);
+            }
+
+            let types = [
+                (UIA_ButtonControlTypeId.0, "Button"),
+                (UIA_HyperlinkControlTypeId.0, "Link"),
+                (UIA_EditControlTypeId.0, "Edit"),
+                (UIA_MenuItemControlTypeId.0, "MenuItem"),
+                (UIA_TabItemControlTypeId.0, "Tab"),
+                (UIA_ListItemControlTypeId.0, "ListItem"),
+                (UIA_TreeItemControlTypeId.0, "TreeItem"),
+                (UIA_DataItemControlTypeId.0, "DataItem"),
+                (UIA_CheckBoxControlTypeId.0, "CheckBox"),
+                (UIA_RadioButtonControlTypeId.0, "Radio"),
+                (UIA_ComboBoxControlTypeId.0, "ComboBox"),
+                (UIA_SliderControlTypeId.0, "Slider"),
+                (UIA_SplitButtonControlTypeId.0, "SplitButton"),
+            ];
+            let Some(cond) = build_or_control_type_condition(&uia, &types) else {
+                return Vec::new();
+            };
+            let Ok(arr) = root.FindAllBuildCache(TreeScope_Descendants, &cond, &cache) else {
+                return Vec::new();
+            };
+
+            let count = arr.Length().unwrap_or(0).min((max_items * 6) as i32);
+            let mut password_rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+            let mut collected: Vec<ElementEntry> = Vec::with_capacity(max_items.min(256));
+            let mut next_id: u32 = 1;
+
+            for i in 0..count {
+                if collected.len() >= max_items {
+                    break;
+                }
+                let Ok(el) = arr.GetElement(i) else { continue };
+                let Ok(br) = el.CachedBoundingRectangle() else { continue };
+                let bw = br.right - br.left;
+                let bh = br.bottom - br.top;
+                if bw < 6 || bh < 6 {
+                    continue;
+                }
+                let rect = (br.left, br.top, bw, bh);
+                let cx = br.left + bw / 2;
+                let cy = br.top + bh / 2;
+
+                let is_pw_self = el
+                    .CachedIsPassword()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                if is_pw_self {
+                    password_rects.push(rect);
+                }
+                let is_password = is_pw_self
+                    || password_rects
+                        .iter()
+                        .any(|pr| rect_contains_point(*pr, cx, cy));
+
+                let ct = el.CachedControlType().map(|c| c.0).unwrap_or(0);
+                let role = role_name_for_control_type(ct).to_string();
+                let enabled = el.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+                let el_pid = el.CachedProcessId().unwrap_or(pid as i32) as u32;
+                let automation_id = el
+                    .CachedAutomationId()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let help_text = el
+                    .CachedHelpText()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let raw_name = el
+                    .CachedName()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let name = if is_password {
+                    String::new()
+                } else {
+                    raw_name
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(120)
+                        .collect()
+                };
+                if !is_password && name.is_empty() && automation_id.is_empty() && help_text.is_empty()
+                {
+                    continue;
+                }
+                let is_dialog = el
+                    .GetCachedPropertyValue(UIA_IsDialogPropertyId)
+                    .ok()
+                    .and_then(|v| {
+                        let ptr = &v.Anonymous.Anonymous;
+                        let inner = &**ptr;
+                        if inner.vt == windows::Win32::System::Variant::VT_BOOL {
+                            Some(inner.Anonymous.boolVal.as_bool())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(false)
+                    || el
+                        .GetCachedPropertyValue(UIA_WindowIsModalPropertyId)
+                        .ok()
+                        .and_then(|v| {
+                            let ptr = &v.Anonymous.Anonymous;
+                            let inner = &**ptr;
+                            if inner.vt == windows::Win32::System::Variant::VT_BOOL {
+                                Some(inner.Anonymous.boolVal.as_bool())
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(false);
+
+                let runtime_id = if is_password {
+                    Vec::new()
+                } else {
+                    read_runtime_id(&el)
+                };
+
+                collected.push(ElementEntry {
+                    id: next_id,
+                    role,
+                    name,
+                    automation_id,
+                    help_text,
+                    rect,
+                    cx,
+                    cy,
+                    norm_x: norm_coord(cx, screen_w),
+                    norm_y: norm_coord(cy, screen_h),
+                    enabled,
+                    is_password,
+                    is_dialog,
+                    hwnd,
+                    pid: el_pid,
+                    runtime_id,
+                });
+                next_id += 1;
+            }
+            collected
+        })();
+        if init_ok {
+            CoUninitialize();
+        }
+        out
+    })
+    .join()
+    .unwrap_or_default();
+
+    let hash = compute_element_table_hash(&elements);
+    let table = ElementTable {
+        hwnd,
+        pid,
+        window_title,
+        screen_w,
+        screen_h,
+        elements,
+        hash,
+    };
+    store_element_table(&table);
+    table
+}
+
+// ---------------------------------------------------------------------------
+// Background Mode actions (never steal cursor or foreground focus)
+// ---------------------------------------------------------------------------
+
+fn verify_hwnd_pid(hwnd: isize, expected_pid: u32) -> Result<HWND, String> {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    if hwnd == 0 {
+        return Err("hwnd target tidak valid (0).".to_string());
+    }
+    let h = HWND(hwnd as *mut _);
+    if expected_pid != 0 {
+        unsafe {
+            let mut actual_pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut actual_pid));
+            if actual_pid != expected_pid {
+                return Err(format!(
+                    "Target PID berubah (diharapkan {}, aktual {}). Aksi dibatalkan demi keamanan.",
+                    expected_pid, actual_pid
+                ));
+            }
+        }
+    }
+    Ok(h)
+}
+
+unsafe fn find_element_in_hwnd_bg(
+    uia: &IUIAutomation,
+    elem: &ElementEntry,
+) -> Option<IUIAutomationElement> {
+    use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
+    use windows::Win32::System::Variant::{VARIANT, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_I4};
+    use windows::Win32::UI::Accessibility::UIA_RuntimeIdPropertyId;
+
+    let root = uia.ElementFromHandle(HWND(elem.hwnd as *mut _)).ok()?;
+    if !elem.runtime_id.is_empty() {
+        let len = elem.runtime_id.len() as u32;
+        let psa = SafeArrayCreateVector(VT_I4, 0, len);
+        if !psa.is_null() {
+            for (idx, val) in elem.runtime_id.iter().enumerate() {
+                let i = idx as i32;
+                let mut v = *val;
+                let _ = SafeArrayPutElement(psa, &i, &mut v as *mut i32 as *mut _);
+            }
+            let mut var = VARIANT::default();
+            var.Anonymous.Anonymous = core::mem::ManuallyDrop::new(VARIANT_0_0 {
+                vt: windows::Win32::System::Variant::VARENUM(VT_ARRAY.0 | VT_I4.0),
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: VARIANT_0_0_0 { parray: psa },
+            });
+            if let Ok(cond) = uia.CreatePropertyCondition(UIA_RuntimeIdPropertyId, &var) {
+                if let Ok(found) = root.FindFirst(TreeScope_Descendants, &cond) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+
+    // Fallback: match by name & approximate center within the same hwnd only.
+    if !elem.name.is_empty() {
+        let true_cond = uia.CreateTrueCondition().ok()?;
+        let arr = root.FindAll(TreeScope_Descendants, &true_cond).ok()?;
+        let count = arr.Length().unwrap_or(0).min(800);
+        for i in 0..count {
+            let Ok(cand) = arr.GetElement(i) else { continue };
+            let Ok(nm) = cand.CurrentName() else { continue };
+            if nm.to_string().trim().eq_ignore_ascii_case(elem.name.trim()) {
+                if let Ok(br) = cand.CurrentBoundingRectangle() {
+                    let cx = (br.left + br.right) / 2;
+                    let cy = (br.top + br.bottom) / 2;
+                    if (cx - elem.cx).abs() <= 24 && (cy - elem.cy).abs() <= 24 {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn run_with_bg_element<F>(elem: &ElementEntry, f: F) -> Result<String, String>
+where
+    F: FnOnce(&IUIAutomationElement) -> Result<String, String> + Send + 'static,
+{
+    let _ = verify_hwnd_pid(elem.hwnd, elem.pid)?;
+    let elem_clone = elem.clone();
+    std::thread::spawn(move || unsafe {
+        let init_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let res = (|| -> Result<String, String> {
+            let uia = CoCreateInstance::<_, IUIAutomation>(
+                &CUIAutomation,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+            .map_err(|e| format!("UIA init gagal: {:?}", e))?;
+            let el = find_element_in_hwnd_bg(&uia, &elem_clone)
+                .ok_or_else(|| "Elemen tidak ditemukan lagi di jendela target.".to_string())?;
+            f(&el)
+        })();
+        if init_ok {
+            CoUninitialize();
+        }
+        res
+    })
+    .join()
+    .unwrap_or_else(|_| Err("Worker UIA background terhenti.".to_string()))
+}
+
+pub fn bg_press_element(elem: &ElementEntry) -> Result<String, String> {
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationExpandCollapsePattern, ExpandCollapseState_Collapsed,
+        UIA_ExpandCollapsePatternId,
+    };
+
+    let res = run_with_bg_element(elem, |el| unsafe {
+        if let Ok(inv) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+            if inv.Invoke().is_ok() {
+                return Ok("Element invoked via InvokePattern.".to_string());
+            }
+        }
+        if let Ok(tog) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+            if tog.Toggle().is_ok() {
+                return Ok("Element toggled via TogglePattern.".to_string());
+            }
+        }
+        if let Ok(sel) =
+            el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+        {
+            if sel.Select().is_ok() {
+                return Ok("Element selected via SelectionItemPattern.".to_string());
+            }
+        }
+        if let Ok(ec) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+            UIA_ExpandCollapsePatternId,
+        ) {
+            let st = ec.CurrentExpandCollapseState().ok();
+            let op_ok = if st == Some(ExpandCollapseState_Collapsed) {
+                ec.Expand().is_ok()
+            } else {
+                ec.Collapse().is_ok()
+            };
+            if op_ok {
+                return Ok("Element toggled via ExpandCollapsePattern.".to_string());
+            }
+        }
+        if let Ok(acc) = el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+            UIA_LegacyIAccessiblePatternId,
+        ) {
+            if acc.DoDefaultAction().is_ok() {
+                return Ok("Element activated via LegacyIAccessible::DoDefaultAction.".to_string());
+            }
+        }
+        Err("No supported UIA press pattern.".to_string())
+    });
+
+    if res.is_ok() {
+        return res;
+    }
+    bg_click_xy(elem.hwnd, elem.pid, elem.cx, elem.cy, false)
+}
+
+pub fn bg_type_element(elem: &ElementEntry, text: &str) -> Result<String, String> {
+    let text_owned = text.to_string();
+    let res = run_with_bg_element(elem, move |el| unsafe {
+        if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+            let bstr = windows_core::BSTR::from(text_owned.as_str());
+            if vp.SetValue(&bstr).is_ok() {
+                return Ok("Text set via ValuePattern.".to_string());
+            }
+        }
+        Err("ValuePattern not supported on target element.".to_string())
+    });
+    if res.is_ok() {
+        return res;
+    }
+    // Background fallback: post WM_CHAR directly to the verified hwnd after focusing element.
+    let h = verify_hwnd_pid(elem.hwnd, elem.pid)?;
+    let _ = bg_focus_element(elem);
+    unsafe {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CHAR};
+        for ch in text.encode_utf16() {
+            let _ = PostMessageW(Some(h), WM_CHAR, WPARAM(ch as usize), LPARAM(0));
+        }
+    }
+    Ok("Text posted via WM_CHAR.".to_string())
+}
+
+pub fn bg_focus_element(elem: &ElementEntry) -> Result<String, String> {
+    run_with_bg_element(elem, |el| unsafe {
+        el.SetFocus()
+            .map(|_| "Element focused via UIA SetFocus.".to_string())
+            .map_err(|e| format!("SetFocus gagal: {:?}", e))
+    })
+}
+
+fn pack_lparam_xy(x: i32, y: i32) -> windows::Win32::Foundation::LPARAM {
+    let lo = (x as i16 as u16) as u32;
+    let hi = ((y as i16 as u16) as u32) << 16;
+    windows::Win32::Foundation::LPARAM((lo | hi) as isize)
+}
+
+pub fn bg_click_xy(
+    hwnd: isize,
+    expected_pid: u32,
+    sx: i32,
+    sy: i32,
+    right_click: bool,
+) -> Result<String, String> {
+    use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    };
+
+    let h = verify_hwnd_pid(hwnd, expected_pid)?;
+    unsafe {
+        let mut pt = POINT { x: sx, y: sy };
+        let _ = ScreenToClient(h, &mut pt);
+        let lp = pack_lparam_xy(pt.x, pt.y);
+        if right_click {
+            let _ = PostMessageW(Some(h), WM_RBUTTONDOWN, WPARAM(0x0002), lp);
+            let _ = PostMessageW(Some(h), WM_RBUTTONUP, WPARAM(0), lp);
+            Ok(format!("Background right-click posted at ({}, {}).", pt.x, pt.y))
+        } else {
+            let _ = PostMessageW(Some(h), WM_LBUTTONDOWN, WPARAM(0x0001), lp);
+            let _ = PostMessageW(Some(h), WM_LBUTTONUP, WPARAM(0), lp);
+            Ok(format!("Background click posted at ({}, {}).", pt.x, pt.y))
+        }
+    }
+}
+
+pub fn bg_double_click_xy(
+    hwnd: isize,
+    expected_pid: u32,
+    sx: i32,
+    sy: i32,
+) -> Result<String, String> {
+    use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    };
+
+    let h = verify_hwnd_pid(hwnd, expected_pid)?;
+    unsafe {
+        let mut pt = POINT { x: sx, y: sy };
+        let _ = ScreenToClient(h, &mut pt);
+        let lp = pack_lparam_xy(pt.x, pt.y);
+        let _ = PostMessageW(Some(h), WM_LBUTTONDOWN, WPARAM(0x0001), lp);
+        let _ = PostMessageW(Some(h), WM_LBUTTONUP, WPARAM(0), lp);
+        let _ = PostMessageW(Some(h), WM_LBUTTONDBLCLK, WPARAM(0x0001), lp);
+        let _ = PostMessageW(Some(h), WM_LBUTTONUP, WPARAM(0), lp);
+        Ok(format!("Background double-click posted at ({}, {}).", pt.x, pt.y))
+    }
+}
+
+pub fn bg_scroll_xy(
+    hwnd: isize,
+    expected_pid: u32,
+    sx: i32,
+    sy: i32,
+    wheel_delta: i32,
+) -> Result<String, String> {
+    use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_MOUSEWHEEL};
+
+    let h = verify_hwnd_pid(hwnd, expected_pid)?;
+    unsafe {
+        let delta_hi = ((wheel_delta as i16 as u16) as usize) << 16;
+        let lp = pack_lparam_xy(sx, sy);
+        let _ = PostMessageW(Some(h), WM_MOUSEWHEEL, WPARAM(delta_hi), lp);
+        Ok(format!("Background scroll delta={} posted at ({}, {}).", wheel_delta, sx, sy))
+    }
+}
+
+fn vk_from_key_name(key: &str) -> Option<u32> {
+    match key.trim().to_lowercase().as_str() {
+        "enter" | "return" => Some(0x0D),
+        "tab" => Some(0x09),
+        "esc" | "escape" => Some(0x1B),
+        "space" => Some(0x20),
+        "backspace" | "back" => Some(0x08),
+        "delete" | "del" => Some(0x2E),
+        "up" => Some(0x26),
+        "down" => Some(0x28),
+        "left" => Some(0x25),
+        "right" => Some(0x27),
+        "home" => Some(0x24),
+        "end" => Some(0x23),
+        "pgup" | "pageup" => Some(0x21),
+        "pgdn" | "pagedown" => Some(0x22),
+        "f1" => Some(0x70),
+        "f2" => Some(0x71),
+        "f3" => Some(0x72),
+        "f4" => Some(0x73),
+        "f5" => Some(0x74),
+        "f6" => Some(0x75),
+        "f7" => Some(0x76),
+        "f8" => Some(0x77),
+        "f9" => Some(0x78),
+        "f10" => Some(0x79),
+        "f11" => Some(0x7A),
+        "f12" => Some(0x7B),
+        other if other.len() == 1 => {
+            let c = other.as_bytes()[0].to_ascii_uppercase();
+            if c.is_ascii_alphanumeric() {
+                Some(c as u32)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn bg_send_key(hwnd: isize, expected_pid: u32, key_spec: &str) -> Result<String, String> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP};
+
+    let spec = key_spec.trim();
+    if spec.is_empty() {
+        return Err("key_spec kosong.".to_string());
+    }
+    let low = spec.to_lowercase();
+    if low.contains('+')
+        && (low.contains("ctrl") || low.contains("alt") || low.contains("shift") || low.contains("win"))
+    {
+        return Err(format!(
+            "Kombinasi modifier '{}' memerlukan mode Drive (Background Mode tidak dapat mengirim chord modifier via PostMessageW).",
+            spec
+        ));
+    }
+
+    let h = verify_hwnd_pid(hwnd, expected_pid)?;
+    if let Some(vk) = vk_from_key_name(spec) {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_KEYDOWN, WPARAM(vk as usize), LPARAM(0));
+            let _ = PostMessageW(
+                Some(h),
+                WM_KEYUP,
+                WPARAM(vk as usize),
+                LPARAM(0xC000_0001u32 as isize),
+            );
+        }
+        Ok(format!("Background key '{}' posted.", spec))
+    } else if spec.chars().count() == 1 {
+        let ch = spec.chars().next().unwrap();
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_CHAR, WPARAM(ch as usize), LPARAM(0));
+        }
+        Ok(format!("Background char '{}' posted.", ch))
+    } else {
+        Err(format!("Tombol '{}' tidak dikenali untuk Background Mode.", spec))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drive Mode User-Yield Guard, Calm Pre-Click, Editable Check & Paced Typing
+// (ported from DeskDive control/motion.rs & desktop/win32.rs, Apache-2.0/MIT)
+// ---------------------------------------------------------------------------
+
+/// Unique tag stamped in `SendInput` `dwExtraInfo` for all synthetic SelaBar events.
+pub const SELABAR_SYNTHETIC_INPUT_TAG: usize = 0x5345_4C41;
+
+/// Verifies whether the focused control inside `hwnd` is genuinely editable before typing
+/// (`GetGUIThreadInfo` + menu/modal/enabled checks + `Scintilla` / `Edit` / `RichEdit` readonly flags).
+/// Returns `None` when uncertain (e.g. Chromium/Electron custom text inputs).
+pub fn is_focused_control_editable(hwnd_raw: isize) -> Option<bool> {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetGUIThreadInfo, GetWindowLongW, SendMessageTimeoutW, GUITHREADINFO,
+        GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GWL_STYLE,
+        SMTO_ABORTIFHUNG,
+    };
+
+    if hwnd_raw == 0 {
+        return None;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        let mut gui = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(0, &mut gui).is_err()
+            || gui.hwndActive != hwnd
+            || gui.hwndFocus.0.is_null()
+        {
+            return None;
+        }
+        let focus = gui.hwndFocus;
+        let blocked = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE;
+        if (gui.flags.0 & blocked.0) != 0 || !IsWindowEnabled(focus).as_bool() {
+            return Some(false);
+        }
+        let mut cbuf = [0u16; 128];
+        let clen = GetClassNameW(focus, &mut cbuf);
+        if clen <= 0 {
+            return None;
+        }
+        let class = String::from_utf16_lossy(&cbuf[..clen as usize]).to_ascii_lowercase();
+        if class == "scintilla" {
+            const SCI_GETREADONLY: u32 = 2140;
+            let mut readonly = 0usize;
+            let ok = SendMessageTimeoutW(
+                focus,
+                SCI_GETREADONLY,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                50,
+                Some(&mut readonly),
+            );
+            return (ok.0 != 0).then_some(readonly == 0);
+        }
+        if class == "edit" || class.starts_with("richedit") {
+            const ES_READONLY: i32 = 0x0800;
+            let style = GetWindowLongW(focus, GWL_STYLE);
+            return Some((style & ES_READONLY) == 0);
+        }
+        // Browsers/custom canvases often manage editable focus inside a single HWND.
+        None
+    }
+}
+
+/// DeskDive-style `Calm` pre-click guard: waits `duration_ms` (e.g. 120–300ms) while watching
+/// the physical cursor and mouse buttons. Returns `false` immediately if the user moves
+/// >= `max_drift_px` (e.g. 6px) or holds a mouse button or presses a non-Return key.
+pub fn calm_guard_before_click(duration_ms: u64, max_drift_px: i32) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_SPACE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetPhysicalCursorPos;
+
+    if duration_ms == 0 {
+        return true;
+    }
+    let _px = crate::backend::screen_ring::PhysicalPixels::enter();
+    unsafe {
+        let mut start_pt = POINT::default();
+        let has_pt = GetPhysicalCursorPos(&mut start_pt).is_ok();
+        let deadline = std::time::Instant::now() + Duration::from_millis(duration_ms);
+        let threshold = max_drift_px.max(1);
+
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(16));
+            if GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0
+                || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0
+                || GetAsyncKeyState(VK_MBUTTON.0 as i32) < 0
+                || GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0
+                || GetAsyncKeyState(VK_SPACE.0 as i32) < 0
+            {
+                return false;
+            }
+            if has_pt {
+                let mut cur = POINT::default();
+                if GetPhysicalCursorPos(&mut cur).is_ok()
+                    && ((cur.x - start_pt.x).abs() >= threshold
+                        || (cur.y - start_pt.y).abs() >= threshold)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Sends short text directly via `KEYEVENTF_UNICODE` (`VK_PACKET`) with a 15ms gap between
+/// characters so Windows 11 Notepad / Electron inputs never drop or duplicate characters
+/// (verified fix from DeskDive `src/desktop/win32.rs`).
+pub fn type_text_paced(text: &str) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+        KEYEVENTF_UNICODE, VIRTUAL_KEY,
+    };
+
+    const CHAR_GAP: Duration = Duration::from_millis(15);
+    for (idx, ch) in text.chars().enumerate() {
+        if idx > 0 {
+            std::thread::sleep(CHAR_GAP);
+        }
+        let mut units = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut units);
+        let mut batch = Vec::with_capacity(encoded.len() * 2);
+        for &u in encoded.iter() {
+            batch.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: u,
+                        dwFlags: KEYEVENTF_UNICODE,
+                        time: 0,
+                        dwExtraInfo: SELABAR_SYNTHETIC_INPUT_TAG,
+                    },
+                },
+            });
+            batch.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: u,
+                        dwFlags: KEYBD_EVENT_FLAGS(KEYEVENTF_UNICODE.0 | KEYEVENTF_KEYUP.0),
+                        time: 0,
+                        dwExtraInfo: SELABAR_SYNTHETIC_INPUT_TAG,
+                    },
+                },
+            });
+        }
+        let sent = unsafe { SendInput(&batch, std::mem::size_of::<INPUT>() as i32) };
+        if sent != batch.len() as u32 {
+            return Err("SendInput type_text_paced gagal".to_string());
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DriveYieldGuard {
+    cursor_x: i32,
+    cursor_y: i32,
+    last_input_tick: u32,
+}
+
+impl DriveYieldGuard {
+    pub fn capture() -> Self {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        use windows::Win32::UI::WindowsAndMessaging::GetPhysicalCursorPos;
+        let _px = crate::backend::screen_ring::PhysicalPixels::enter();
+        unsafe {
+            let mut pt = POINT::default();
+            let _ = GetPhysicalCursorPos(&mut pt);
+            let mut lii = LASTINPUTINFO {
+                cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+                dwTime: 0,
+            };
+            let _ = GetLastInputInfo(&mut lii);
+            Self {
+                cursor_x: pt.x,
+                cursor_y: pt.y,
+                last_input_tick: lii.dwTime,
+            }
+        }
+    }
+
+    pub fn user_interfered(&self) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        use windows::Win32::UI::WindowsAndMessaging::GetPhysicalCursorPos;
+        let _px = crate::backend::screen_ring::PhysicalPixels::enter();
+        unsafe {
+            let mut pt = POINT::default();
+            if GetPhysicalCursorPos(&mut pt).is_ok() {
+                let dx = (pt.x - self.cursor_x).abs();
+                let dy = (pt.y - self.cursor_y).abs();
+                if dx > 12 || dy > 12 {
+                    return true;
+                }
+            }
+            let mut lii = LASTINPUTINFO {
+                cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+                dwTime: 0,
+            };
+            if GetLastInputInfo(&mut lii).as_bool() && lii.dwTime != self.last_input_tick {
+                return true;
+            }
+            false
+        }
     }
 }

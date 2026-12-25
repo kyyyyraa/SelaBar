@@ -1,6 +1,5 @@
 use crate::backend::store::StoreManager;
 use crate::events::{HwndHandle, UiEvent, UiSender};
-use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -55,31 +54,162 @@ const INVALID_HANDLE_VALUE: isize = -1;
 const SW_HIDE: i32 = 0;
 const SW_SHOWNOACTIVATE: i32 = 4;
 
-const TUCK_BROWSERS: [&str; 23] = [
+const TUCK_BROWSERS: &[&str] = &[
     "chrome",
+    "chrome_beta",
+    "chrome_dev",
+    "chrome_canary",
     "msedge",
+    "msedgebeta",
+    "msedgedev",
+    "msedgecanary",
     "brave",
+    "brave_beta",
+    "brave_nightly",
     "firefox",
+    "firefoxdeveloperedition",
+    "firefoxnightly",
     "opera",
     "opera_gx",
     "vivaldi",
     "arc",
+    "phi",
+    "phibrowser",
+    "phi-browser",
     "zen",
     "zenbrowser",
+    "zen-browser",
     "ardia",
+    "ardiabrowser",
+    "ardia-browser",
     "dia",
     "helium",
     "comet",
     "thorium",
     "chromium",
+    "ungoogled-chromium",
+    "supermium",
     "floorp",
     "librewolf",
     "waterfox",
+    "mullvadbrowser",
+    "tor",
     "yandex",
     "sidekick",
     "maxthon",
     "duckduckgo",
+    "orion",
+    "midori",
+    "min",
+    "falkon",
+    "wavebox",
+    "sigmaos",
+    "centbrowser",
+    "whale",
+    "naverwhale",
+    "coccoc",
+    "ecosia",
+    "palemoon",
+    "basilisk",
+    "seamonkey",
+    "ghostbrowser",
+    "srwareiron",
+    "iron",
+    "quark",
+    "ucbrowser",
+    "qqbrowser",
+    "sogouexplorer",
 ];
+
+const NON_BROWSER_ELECTRON_EXES: &[&str] = &[
+    "code",
+    "code - insiders",
+    "cursor",
+    "windsurf",
+    "antigravity",
+    "agy",
+    "discord",
+    "spotify",
+    "slack",
+    "obsidian",
+    "notion",
+    "figma",
+    "postman",
+    "whatsapp",
+    "telegram",
+    "ms-teams",
+    "teams",
+    "claude",
+    "chatgpt",
+    "zed",
+    "windowsterminal",
+    "wt",
+    "explorer",
+    "selabar",
+    "desknotch",
+    "capcut",
+    "obs64",
+    "steam",
+    "steamwebhelper",
+];
+
+/// Universal browser detector for Shrink-Over-Browser mode:
+/// matches known desktop browsers (including Phi, Ardia, Zen, Arc, Dia, Helium, Comet, Floorp, etc.),
+/// Gecko/Phi window classes (`MozillaWindowClass`, `PhiClientShell`), process names containing
+/// `"browser"`, and Chromium windows with browser title branding — while never misclassifying
+/// non-browser Electron apps like VS Code, Antigravity, Discord, or Spotify.
+pub fn is_browser_window(exe_name: &str, class_name: &str, title: &str) -> bool {
+    let exe = exe_name.trim().to_ascii_lowercase();
+    let cls = class_name.trim();
+    let cls_low = cls.to_ascii_lowercase();
+    let title_low = title.trim().to_ascii_lowercase();
+
+    if exe.is_empty() && cls.is_empty() && title_low.is_empty() {
+        return false;
+    }
+    if is_exam_app(&exe) || NON_BROWSER_ELECTRON_EXES.contains(&exe.as_str()) {
+        return false;
+    }
+    if TUCK_BROWSERS.contains(&exe.as_str()) {
+        return true;
+    }
+    if exe.contains("browser") {
+        return true;
+    }
+    if cls_low == "mozillawindowclass" || cls_low.contains("phiclientshell") {
+        return true;
+    }
+    if cls_low.starts_with("chrome_widgetwin_") || cls_low.starts_with("electron") {
+        const TITLE_HINTS: &[&str] = &[
+            " - phi browser",
+            " - phi",
+            "phi browser",
+            " - ardia",
+            "ardia browser",
+            " - zen browser",
+            " - zen",
+            " - google chrome",
+            " - microsoft edge",
+            " - brave",
+            " - vivaldi",
+            " - opera",
+            " - arc",
+            " - dia",
+            " - helium",
+            " - comet",
+            " - chromium",
+            " - thorium",
+            " - floorp",
+            " - waterfox",
+            " - librewolf",
+            " - browser",
+        ];
+        if TITLE_HINTS.iter().any(|h| title_low.ends_with(h) || title_low == h.trim_start_matches(" - ")) {
+            return true;
+        }
+    }
+    false
+}
 
 const EXAM_APPS: [&str; 2] = ["safeexambrowser", "safeexambrowser.client"];
 
@@ -205,7 +335,6 @@ impl WindowWatcher {
     pub fn start_polling(&self, hwnd: HwndHandle, store: StoreManager, ui: UiSender) {
         let is_tucked_clone = Arc::clone(&self.is_tucked);
         let is_hidden_clone = Arc::clone(&self.is_fullscreen_hidden);
-        let browsers: HashSet<&'static str> = TUCK_BROWSERS.iter().cloned().collect();
 
         std::thread::spawn(move || {
             let mut cached_exam_open = false;
@@ -278,7 +407,7 @@ impl WindowWatcher {
                     };
                 }
 
-                let is_browser = browsers.contains(fg.exe.as_str());
+                let is_browser = is_browser_window(&fg.exe, &fg.class_name, &fg.title);
                 let should_tuck = !hide && (exam_open || (tuck_browsers && is_browser));
                 let was_tucked = is_tucked_clone.load(Ordering::Relaxed);
 
@@ -324,6 +453,8 @@ struct FgDetail {
     hwnd_raw: isize,
     fullscreen: bool,
     exe: String,
+    class_name: String,
+    title: String,
 }
 
 pub fn is_framed_maximized_window(is_zoomed: bool, style: u32) -> bool {
@@ -384,6 +515,8 @@ unsafe fn inspect_foreground_detail(self_hwnd: HwndHandle) -> FgDetail {
             hwnd_raw: 0,
             fullscreen: false,
             exe: String::new(),
+            class_name: String::new(),
+            title: String::new(),
         };
     }
     let hwnd_raw = hwnd as isize;
@@ -392,6 +525,8 @@ unsafe fn inspect_foreground_detail(self_hwnd: HwndHandle) -> FgDetail {
             hwnd_raw,
             fullscreen: false,
             exe: "self".to_string(),
+            class_name: String::new(),
+            title: String::new(),
         };
     }
 
@@ -410,6 +545,8 @@ unsafe fn inspect_foreground_detail(self_hwnd: HwndHandle) -> FgDetail {
             hwnd_raw,
             fullscreen: false,
             exe: "self".to_string(),
+            class_name,
+            title,
         };
     }
 
@@ -429,6 +566,8 @@ unsafe fn inspect_foreground_detail(self_hwnd: HwndHandle) -> FgDetail {
             hwnd_raw,
             fullscreen: false,
             exe: String::new(),
+            class_name,
+            title,
         };
     }
 
@@ -498,6 +637,8 @@ unsafe fn inspect_foreground_detail(self_hwnd: HwndHandle) -> FgDetail {
             hwnd_raw,
             fullscreen: is_fullscreen,
             exe: EXAM_APPS[0].to_string(),
+            class_name,
+            title,
         };
     }
 
@@ -505,6 +646,8 @@ unsafe fn inspect_foreground_detail(self_hwnd: HwndHandle) -> FgDetail {
         hwnd_raw,
         fullscreen: is_fullscreen,
         exe: exe_name,
+        class_name,
+        title,
     }
 }
 
@@ -536,5 +679,27 @@ mod tests {
         // Borderless fullscreen (WS_POPUP = 0x8000_0000, no caption/thickframe) => treat as fullscreen.
         assert!(!is_framed_maximized_window(true, 0x8000_0000));
         assert!(!is_framed_maximized_window(false, 0x16CF_0000));
+    }
+
+    #[test]
+    fn universal_browser_detection_covers_phi_ardia_zen_and_rejects_electron_apps() {
+        assert!(is_browser_window("phi", "PhiClientShell", "Phi Browser"));
+        assert!(is_browser_window("Phi", "Chrome_WidgetWin_1", "YouTube - Phi Browser"));
+        assert!(is_browser_window("unknown", "PhiClientShell", "New Tab"));
+        assert!(is_browser_window("ardia", "Chrome_WidgetWin_1", "Home - Ardia"));
+        assert!(is_browser_window("zen", "MozillaWindowClass", "GitHub - Zen Browser"));
+        assert!(is_browser_window("customfork", "MozillaWindowClass", "Docs"));
+        assert!(is_browser_window("mynewbrowser", "Chrome_WidgetWin_1", "Start"));
+        assert!(is_browser_window("chrome", "Chrome_WidgetWin_1", "Google"));
+        assert!(is_browser_window("msedge", "Chrome_WidgetWin_1", "Microsoft Edge"));
+        assert!(is_browser_window("brave", "Chrome_WidgetWin_1", "Brave"));
+        assert!(is_browser_window("customapp", "Chrome_WidgetWin_1", "News - Comet"));
+
+        // Non-browser Electron/desktop apps must NEVER trigger shrink-over-browser
+        assert!(!is_browser_window("antigravity", "Chrome_WidgetWin_1", "pet widget"));
+        assert!(!is_browser_window("code", "Chrome_WidgetWin_1", "main.rs - Visual Studio Code"));
+        assert!(!is_browser_window("discord", "Chrome_WidgetWin_1", "Discord"));
+        assert!(!is_browser_window("spotify", "Chrome_WidgetWin_1", "Spotify"));
+        assert!(!is_browser_window("safeexambrowser", "Chrome_WidgetWin_1", "Safe Exam Browser"));
     }
 }

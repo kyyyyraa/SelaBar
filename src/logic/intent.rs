@@ -1,6 +1,259 @@
 use chrono::{Duration as ChronoDur, Local, TimeZone};
 use regex::Regex;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum InstantDesktopAction {
+    Scroll { dir: String, pages: f32 },
+    NextTab,
+    PrevTab,
+    NewTab,
+    CloseTab,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    NavBack,
+    NavForward,
+    Reload,
+    FindInPage,
+    MaximizeWindow,
+    MinimizeWindow,
+    RestoreWindow,
+    RepeatLast { scale: f32 },
+    StopAll,
+}
+
+static LAST_INSTANT_ACTION: OnceLock<Mutex<Option<InstantDesktopAction>>> = OnceLock::new();
+
+pub fn remember_instant_action(act: &InstantDesktopAction) {
+    if matches!(
+        act,
+        InstantDesktopAction::RepeatLast { .. } | InstantDesktopAction::StopAll
+    ) {
+        return;
+    }
+    let slot = LAST_INSTANT_ACTION.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = slot.lock() {
+        *g = Some(act.clone());
+    }
+}
+
+pub fn last_instant_action() -> Option<InstantDesktopAction> {
+    let slot = LAST_INSTANT_ACTION.get_or_init(|| Mutex::new(None));
+    slot.lock().ok().and_then(|g| g.clone())
+}
+
+fn parse_scroll_pages(s: &str) -> f32 {
+    if s.contains("setengah") || s.contains("half") || s.contains("sedikit") || s.contains("dikit") || s.contains("slightly") {
+        return 0.5;
+    }
+    if s.contains("seperempat") || s.contains("quarter") {
+        return 0.25;
+    }
+    if s.contains("dua halaman") || s.contains("2 halaman") || s.contains("two pages") || s.contains("2 pages") {
+        return 2.0;
+    }
+    if s.contains("tiga halaman") || s.contains("3 halaman") || s.contains("three pages") || s.contains("3 pages") {
+        return 3.0;
+    }
+    static PAGES_RE: OnceLock<Regex> = OnceLock::new();
+    let re = PAGES_RE.get_or_init(|| {
+        Regex::new(r"(\d+(?:[.,]\d+)?)\s*(?:halaman|pages?|hal)\b").unwrap()
+    });
+    if let Some(cap) = re.captures(s) {
+        if let Ok(v) = cap[1].replace(',', ".").parse::<f32>() {
+            if v > 0.0 && v <= 10.0 {
+                return v;
+            }
+        }
+    }
+    1.0
+}
+
+/// Parses fast zero-LLM desktop navigation/viewport commands in Indonesian or English.
+pub fn parse_instant_desktop_action(raw: &str) -> Option<InstantDesktopAction> {
+    let mut s = raw
+        .trim()
+        .to_lowercase()
+        .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | ';' | ':'))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if s.is_empty() {
+        return None;
+    }
+
+    // Strip light leading/trailing politeness fillers.
+    for lead in ["tolong ", "coba ", "please ", "pls "] {
+        if let Some(rest) = s.strip_prefix(lead) {
+            s = rest.trim().to_string();
+            break;
+        }
+    }
+    for trail in [" dong", " ya", " yah", " aja", " saja", " deh", " please", " pls"] {
+        if let Some(rest) = s.strip_suffix(trail) {
+            s = rest.trim().to_string();
+            break;
+        }
+    }
+    if s.is_empty() {
+        return None;
+    }
+
+    // Stop / cancel — strict short exact matches so normal questions never falsely trigger.
+    if matches!(
+        s.as_str(),
+        "berhenti"
+            | "stop"
+            | "batalkan"
+            | "cancel"
+            | "stop all"
+            | "berhenti semua"
+            | "batal"
+            | "stop dulu"
+            | "berhenti dulu"
+    ) {
+        return Some(InstantDesktopAction::StopAll);
+    }
+
+    // Repeat last action (with optional scale).
+    if matches!(
+        s.as_str(),
+        "lagi" | "again" | "ulangi" | "ulang" | "repeat" | "one more" | "sekali lagi"
+    ) {
+        return Some(InstantDesktopAction::RepeatLast { scale: 1.0 });
+    }
+    if matches!(
+        s.as_str(),
+        "sedikit lagi" | "dikit lagi" | "a little more" | "slightly more" | "bit more"
+    ) {
+        return Some(InstantDesktopAction::RepeatLast { scale: 0.5 });
+    }
+
+    // Tabs.
+    if matches!(
+        s.as_str(),
+        "tab berikutnya" | "next tab" | "tab selanjutnya" | "tab selanjutnya lagi" | "tab kanan"
+    ) {
+        return Some(InstantDesktopAction::NextTab);
+    }
+    if matches!(
+        s.as_str(),
+        "tab sebelumnya" | "prev tab" | "previous tab" | "tab kiri"
+    ) {
+        return Some(InstantDesktopAction::PrevTab);
+    }
+    if matches!(
+        s.as_str(),
+        "tab baru" | "new tab" | "buka tab baru" | "open new tab" | "tambah tab"
+    ) {
+        return Some(InstantDesktopAction::NewTab);
+    }
+    if matches!(s.as_str(), "tutup tab" | "close tab" | "tutup tab ini") {
+        return Some(InstantDesktopAction::CloseTab);
+    }
+
+    // Window maximize / minimize / restore.
+    if matches!(
+        s.as_str(),
+        "maximize"
+            | "maximize window"
+            | "full screen"
+            | "fullscreen"
+            | "layar penuh"
+            | "perbesar jendela"
+            | "besarkan jendela"
+            | "maksimalkan"
+            | "maksimalkan jendela"
+    ) {
+        return Some(InstantDesktopAction::MaximizeWindow);
+    }
+    if matches!(
+        s.as_str(),
+        "minimize" | "minimize window" | "minimalkan" | "perkecil jendela" | "sembunyikan jendela"
+    ) {
+        return Some(InstantDesktopAction::MinimizeWindow);
+    }
+    if matches!(
+        s.as_str(),
+        "restore" | "restore window" | "kembalikan ukuran jendela" | "unmaximize"
+    ) {
+        return Some(InstantDesktopAction::RestoreWindow);
+    }
+
+    // Zoom.
+    if matches!(
+        s.as_str(),
+        "zoom in" | "perbesar" | "perbesar layar" | "perbesar halaman" | "zoom besar"
+    ) {
+        return Some(InstantDesktopAction::ZoomIn);
+    }
+    if matches!(
+        s.as_str(),
+        "zoom out" | "perkecil" | "perkecil layar" | "perkecil halaman" | "zoom kecil"
+    ) {
+        return Some(InstantDesktopAction::ZoomOut);
+    }
+    if matches!(
+        s.as_str(),
+        "zoom reset" | "reset zoom" | "ukuran normal" | "normal zoom" | "zoom 100" | "zoom 100%"
+    ) {
+        return Some(InstantDesktopAction::ZoomReset);
+    }
+
+    // Navigation / reload / find.
+    if matches!(s.as_str(), "kembali" | "back" | "halaman sebelumnya" | "go back") {
+        return Some(InstantDesktopAction::NavBack);
+    }
+    if matches!(s.as_str(), "maju" | "forward" | "halaman berikutnya" | "go forward") {
+        return Some(InstantDesktopAction::NavForward);
+    }
+    if matches!(
+        s.as_str(),
+        "refresh" | "reload" | "muat ulang" | "reload halaman" | "refresh halaman"
+    ) {
+        return Some(InstantDesktopAction::Reload);
+    }
+    if matches!(
+        s.as_str(),
+        "cari di halaman" | "find in page" | "cari teks di halaman"
+    ) {
+        return Some(InstantDesktopAction::FindInPage);
+    }
+
+    // Scroll commands (avoid matching questions like "bagaimana cara scroll ke bawah").
+    let looks_question = s.starts_with("apa ")
+        || s.starts_with("apakah ")
+        || s.starts_with("kenapa ")
+        || s.starts_with("mengapa ")
+        || s.starts_with("bagaimana ")
+        || s.starts_with("gimana ")
+        || s.starts_with("how ")
+        || s.starts_with("why ")
+        || s.starts_with("what ");
+    if !looks_question && (s.starts_with("scroll") || s.starts_with("gulir")) {
+        let dir = if s.contains("bawah") || s.contains("down") {
+            Some("down")
+        } else if s.contains("atas") || s.contains("up") {
+            Some("up")
+        } else if s.contains("kiri") || s.contains("left") {
+            Some("left")
+        } else if s.contains("kanan") || s.contains("right") {
+            Some("right")
+        } else {
+            None
+        };
+        if let Some(d) = dir {
+            let pages = parse_scroll_pages(&s);
+            return Some(InstantDesktopAction::Scroll {
+                dir: d.to_string(),
+                pages,
+            });
+        }
+    }
+
+    None
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TimeRef {
@@ -44,6 +297,10 @@ pub const APPS: &[AppDef] = &[
     AppDef { key: "chrome", label: "Chrome", aliases: &["chrome", "google chrome", "google", "krom", "krome", "crome"] },
     AppDef { key: "edge", label: "Edge", aliases: &["edge", "microsoft edge", "ms edge", "bing"] },
     AppDef { key: "firefox", label: "Firefox", aliases: &["firefox", "mozilla firefox", "mozilla", "mozila"] },
+    AppDef { key: "phi", label: "Phi Browser", aliases: &["phi", "phi browser", "phibrowser"] },
+    AppDef { key: "zen", label: "Zen Browser", aliases: &["zen", "zen browser", "zenbrowser"] },
+    AppDef { key: "brave", label: "Brave", aliases: &["brave", "brave browser"] },
+    AppDef { key: "arc", label: "Arc", aliases: &["arc", "arc browser"] },
     AppDef { key: "notepad", label: "Notepad", aliases: &["notepad", "note pad", "noteped", "ngepad", "nottet", "nattet"] },
     AppDef { key: "word", label: "Word", aliases: &["word", "ms word", "microsoft word"] },
     AppDef { key: "excel", label: "Excel", aliases: &["excel", "ms excel", "microsoft excel", "ekcel", "exsel"] },
@@ -68,6 +325,8 @@ pub const APPS: &[AppDef] = &[
     AppDef { key: "teams", label: "Teams", aliases: &["teams", "ms teams", "microsoft teams"] },
     AppDef { key: "gmail", label: "Gmail", aliases: &["gmail", "g mail", "google mail"] },
     AppDef { key: "github", label: "GitHub", aliases: &["github", "git hub", "git"] },
+    AppDef { key: "antigravity", label: "Antigravity", aliases: &["antigravity", "anti gravity", "anti-gravity", "antigraviti", "anti grafity", "antigravity ide"] },
+    AppDef { key: "zapfast", label: "ZapFast", aliases: &["zapfast", "zap fast", "zap-fast", "zepfast", "zafast", "zapfas"] },
 ];
 
 pub fn web_url_for(site: &str) -> Option<&'static str> {
@@ -95,8 +354,12 @@ pub fn app_search_terms(key: &str) -> Vec<String> {
     let k = key.trim().to_lowercase();
     let mut terms: Vec<String> = match k.as_str() {
         "chrome" => vec!["google chrome", "chrome"],
-        "edge" => vec!["microsoft edge", "edge"],
+        "edge" => vec!["microsoft edge", "edge", "msedge"],
         "firefox" => vec!["firefox", "mozilla firefox"],
+        "phi" | "phibrowser" => vec!["phi", "phi browser", "phibrowser"],
+        "zen" => vec!["zen", "zen browser", "zenbrowser"],
+        "brave" => vec!["brave", "brave browser"],
+        "arc" => vec!["arc", "arc browser"],
         "notepad" => vec!["notepad"],
         "word" => vec!["word", "microsoft word"],
         "excel" => vec!["excel", "microsoft excel"],
@@ -123,6 +386,12 @@ pub fn app_search_terms(key: &str) -> Vec<String> {
         "github" => vec!["github"],
         "zcode" => vec!["zcode", "z code", "dev.zcode.app"],
         "amd" => vec!["amd", "amd software", "radeon"],
+        "antigravity" | "anti gravity" | "anti-gravity" | "antigraviti" | "anti grafity" => {
+            vec!["antigravity", "antigravity ide"]
+        }
+        "zapfast" | "zap fast" | "zap-fast" | "zepfast" | "zafast" | "zapfas" => {
+            vec!["zapfast"]
+        }
         _ => vec![],
     }
     .into_iter()
@@ -132,6 +401,88 @@ pub fn app_search_terms(key: &str) -> Vec<String> {
         terms.push(k);
     }
     terms
+}
+
+/// Normalizes an app/window query by stripping filler words like "browser", "app", "aplikasi"
+/// and combining with known `app_search_terms` so `"phi browser"` matches both `"phi"` and `"phi browser"`.
+pub fn normalize_app_query(raw: &str) -> Vec<String> {
+    let low = raw
+        .trim()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if low.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |s: String| {
+        let t = s.trim().to_string();
+        if !t.is_empty() && !out.contains(&t) {
+            out.push(t);
+        }
+    };
+    push_unique(low.clone());
+    let stripped: String = low
+        .split_whitespace()
+        .filter(|w| {
+            !matches!(
+                *w,
+                "browser" | "app" | "aplikasi" | "program" | "peramban" | "jendela" | "window"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !stripped.is_empty() {
+        push_unique(stripped.clone());
+        let collapsed: String = stripped.chars().filter(|c| c.is_alphanumeric()).collect();
+        if collapsed.len() >= 2 && collapsed != stripped {
+            push_unique(collapsed.clone());
+            for t in app_search_terms(&collapsed) {
+                push_unique(t);
+            }
+        }
+        for t in app_search_terms(&stripped) {
+            push_unique(t);
+        }
+    }
+    let low_collapsed: String = low.chars().filter(|c| c.is_alphanumeric()).collect();
+    if low_collapsed.len() >= 2 && low_collapsed != low {
+        push_unique(low_collapsed.clone());
+        for t in app_search_terms(&low_collapsed) {
+            push_unique(t);
+        }
+    }
+    for t in app_search_terms(&low) {
+        push_unique(t);
+    }
+    out
+}
+
+/// Safe bounded fuzzy matcher on normalized alphanumeric lowercase app/process names.
+/// Catches 1-2 character speech/STT typos (e.g. `"zepfast"` -> `"zapfast"`,
+/// `"antigraviti"` -> `"antigravity"`) without false positives on short/unrelated names.
+pub(crate) fn fuzzy_app_name_match(query_norm: &str, candidate_norm: &str) -> Option<usize> {
+    if query_norm.is_empty() || candidate_norm.is_empty() {
+        return None;
+    }
+    if query_norm == candidate_norm {
+        return Some(0);
+    }
+    let ql = query_norm.chars().count();
+    let cl = candidate_norm.chars().count();
+    let min_l = ql.min(cl);
+    let max_l = ql.max(cl);
+    if min_l < 4 || max_l - min_l > 2 {
+        return None;
+    }
+    let max_dist = if min_l >= 7 { 2 } else { 1 };
+    let d = lev(query_norm, candidate_norm);
+    if d <= max_dist && (max_l - d) * 100 >= max_l * 72 {
+        Some(d)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -269,7 +620,7 @@ const NONQUERY: &[&str] = &[
 const TAB_SITE_BLOCK: &[&str] = &[
     "tab", "browser", "file", "dokumen", "pintu", "jendela", "aplikasi", "app",
 ];
-const BROWSER_WORDS: &[&str] = &["chrome", "browser", "edge", "firefox", "brave", "opera"];
+const BROWSER_WORDS: &[&str] = &["chrome", "browser", "edge", "firefox", "brave", "opera", "phi", "zen"];
 
 fn unit_ms(w: &str) -> u64 {
     match w {
@@ -1241,7 +1592,12 @@ fn try_open_tab(tokens: &[Tok], low: &[String], raw: &str) -> Option<Intent> {
     }
     let mut end = n;
     let mut saw_browser = false;
-    if end >= start + 3 && low[end - 3] == "di" && low[end - 2] == "google" && low[end - 1] == "chrome" {
+    if end >= start + 3
+        && low[end - 3] == "di"
+        && ((low[end - 2] == "google" && low[end - 1] == "chrome")
+            || (low[end - 2] == "phi" && low[end - 1] == "browser")
+            || (low[end - 2] == "zen" && low[end - 1] == "browser"))
+    {
         end -= 3;
         saw_browser = true;
     } else if end >= start + 2 && low[end - 2] == "di" && BROWSER_WORDS.contains(&low[end - 1].as_str()) {
@@ -1713,5 +2069,142 @@ mod tests {
             parse_voice_or_chain("buka chrome lalu prompt halo dunia", None),
             ParsedVoiceAction::Chain { first: Intent::OpenApp { .. }, .. }
         ));
+    }
+
+    #[test]
+    fn parses_instant_desktop_actions_id_and_en() {
+        assert_eq!(
+            parse_instant_desktop_action("scroll ke bawah"),
+            Some(InstantDesktopAction::Scroll { dir: "down".into(), pages: 1.0 })
+        );
+        assert_eq!(
+            parse_instant_desktop_action("scroll down"),
+            Some(InstantDesktopAction::Scroll { dir: "down".into(), pages: 1.0 })
+        );
+        assert_eq!(
+            parse_instant_desktop_action("gulir ke bawah"),
+            Some(InstantDesktopAction::Scroll { dir: "down".into(), pages: 1.0 })
+        );
+        assert_eq!(
+            parse_instant_desktop_action("scroll bawah setengah halaman"),
+            Some(InstantDesktopAction::Scroll { dir: "down".into(), pages: 0.5 })
+        );
+        assert_eq!(
+            parse_instant_desktop_action("scroll ke atas 2 halaman"),
+            Some(InstantDesktopAction::Scroll { dir: "up".into(), pages: 2.0 })
+        );
+        assert_eq!(
+            parse_instant_desktop_action("scroll kiri"),
+            Some(InstantDesktopAction::Scroll { dir: "left".into(), pages: 1.0 })
+        );
+        assert_eq!(
+            parse_instant_desktop_action("scroll kanan"),
+            Some(InstantDesktopAction::Scroll { dir: "right".into(), pages: 1.0 })
+        );
+
+        assert_eq!(parse_instant_desktop_action("tab berikutnya"), Some(InstantDesktopAction::NextTab));
+        assert_eq!(parse_instant_desktop_action("next tab"), Some(InstantDesktopAction::NextTab));
+        assert_eq!(parse_instant_desktop_action("tab selanjutnya"), Some(InstantDesktopAction::NextTab));
+        assert_eq!(parse_instant_desktop_action("tab sebelumnya"), Some(InstantDesktopAction::PrevTab));
+        assert_eq!(parse_instant_desktop_action("previous tab"), Some(InstantDesktopAction::PrevTab));
+        assert_eq!(parse_instant_desktop_action("tab baru"), Some(InstantDesktopAction::NewTab));
+        assert_eq!(parse_instant_desktop_action("buka tab baru"), Some(InstantDesktopAction::NewTab));
+        assert_eq!(parse_instant_desktop_action("tutup tab"), Some(InstantDesktopAction::CloseTab));
+        assert_eq!(parse_instant_desktop_action("close tab"), Some(InstantDesktopAction::CloseTab));
+
+        assert_eq!(parse_instant_desktop_action("zoom in"), Some(InstantDesktopAction::ZoomIn));
+        assert_eq!(parse_instant_desktop_action("perbesar"), Some(InstantDesktopAction::ZoomIn));
+        assert_eq!(parse_instant_desktop_action("zoom out"), Some(InstantDesktopAction::ZoomOut));
+        assert_eq!(parse_instant_desktop_action("perkecil"), Some(InstantDesktopAction::ZoomOut));
+        assert_eq!(parse_instant_desktop_action("reset zoom"), Some(InstantDesktopAction::ZoomReset));
+        assert_eq!(parse_instant_desktop_action("ukuran normal"), Some(InstantDesktopAction::ZoomReset));
+
+        assert_eq!(parse_instant_desktop_action("kembali"), Some(InstantDesktopAction::NavBack));
+        assert_eq!(parse_instant_desktop_action("forward"), Some(InstantDesktopAction::NavForward));
+        assert_eq!(parse_instant_desktop_action("muat ulang"), Some(InstantDesktopAction::Reload));
+        assert_eq!(parse_instant_desktop_action("cari di halaman"), Some(InstantDesktopAction::FindInPage));
+        assert_eq!(parse_instant_desktop_action("full screen"), Some(InstantDesktopAction::MaximizeWindow));
+        assert_eq!(parse_instant_desktop_action("maximize window"), Some(InstantDesktopAction::MaximizeWindow));
+        assert_eq!(parse_instant_desktop_action("minimize"), Some(InstantDesktopAction::MinimizeWindow));
+        assert_eq!(parse_instant_desktop_action("restore window"), Some(InstantDesktopAction::RestoreWindow));
+
+        assert_eq!(
+            parse_instant_desktop_action("lagi"),
+            Some(InstantDesktopAction::RepeatLast { scale: 1.0 })
+        );
+        assert_eq!(
+            parse_instant_desktop_action("sedikit lagi"),
+            Some(InstantDesktopAction::RepeatLast { scale: 0.5 })
+        );
+        assert_eq!(
+            parse_instant_desktop_action("a little more"),
+            Some(InstantDesktopAction::RepeatLast { scale: 0.5 })
+        );
+
+        assert_eq!(parse_instant_desktop_action("Stop!"), Some(InstantDesktopAction::StopAll));
+        assert_eq!(parse_instant_desktop_action("berhenti"), Some(InstantDesktopAction::StopAll));
+        assert_eq!(parse_instant_desktop_action("batalkan"), Some(InstantDesktopAction::StopAll));
+        assert_eq!(parse_instant_desktop_action("cancel"), Some(InstantDesktopAction::StopAll));
+        assert_eq!(parse_instant_desktop_action("tolong berhenti dong"), Some(InstantDesktopAction::StopAll));
+
+        // Negative cases: normal questions/sentences must NOT falsely match.
+        assert_eq!(parse_instant_desktop_action("bagaimana cara agar tidak stop saat belajar"), None);
+        assert_eq!(parse_instant_desktop_action("apa arti kata stop dalam bahasa inggris"), None);
+        assert_eq!(parse_instant_desktop_action("kenapa youtube berhenti sendiri"), None);
+        assert_eq!(parse_instant_desktop_action("bagaimana cara scroll ke bawah di excel"), None);
+
+        // Remember / last_instant_action skips RepeatLast and StopAll.
+        let scroll = InstantDesktopAction::Scroll { dir: "down".into(), pages: 1.0 };
+        remember_instant_action(&scroll);
+        assert_eq!(last_instant_action(), Some(scroll.clone()));
+        remember_instant_action(&InstantDesktopAction::RepeatLast { scale: 0.5 });
+        assert_eq!(last_instant_action(), Some(scroll.clone()));
+        remember_instant_action(&InstantDesktopAction::StopAll);
+        assert_eq!(last_instant_action(), Some(scroll));
+    }
+
+    #[test]
+    fn phi_browser_query_normalization_and_intent_routing() {
+        let terms = normalize_app_query("Phi Browser");
+        assert!(terms.contains(&"phi".to_string()));
+        assert!(terms.contains(&"phi browser".to_string()));
+        assert!(terms.contains(&"phibrowser".to_string()));
+
+        let compact_terms = normalize_app_query("phibrowser");
+        assert!(compact_terms.contains(&"phi".to_string()));
+        assert!(compact_terms.contains(&"phi browser".to_string()));
+
+        assert_eq!(
+            parse_single("buka phi browser", None),
+            Intent::OpenApp { app: "phi".into(), label: "Phi Browser".into() }
+        );
+        assert_eq!(
+            parse_single("buka phi", None),
+            Intent::OpenApp { app: "phi".into(), label: "Phi Browser".into() }
+        );
+        assert!(matches!(
+            parse_single("buka youtube di phi browser", None),
+            Intent::OpenTab { site, .. } if site == "youtube"
+        ));
+        assert!(matches!(
+            parse_single("buka youtube di phi", None),
+            Intent::OpenTab { site, .. } if site == "youtube"
+        ));
+    }
+
+    #[test]
+    fn normalizes_and_fuzzy_matches_antigravity_and_zapfast_variants() {
+        let ag = normalize_app_query("Anti Gravity");
+        assert!(ag.contains(&"antigravity".to_string()));
+        let zf = normalize_app_query("Zap Fast");
+        assert!(zf.contains(&"zapfast".to_string()));
+
+        assert_eq!(fuzzy_app_name_match("zepfast", "zapfast"), Some(1));
+        assert_eq!(fuzzy_app_name_match("zafast", "zapfast"), Some(1));
+        assert_eq!(fuzzy_app_name_match("antigraviti", "antigravity"), Some(1));
+        assert_eq!(fuzzy_app_name_match("antigrafity", "antigravity"), Some(1));
+        // Unrelated short/distinct names must NOT match
+        assert_eq!(fuzzy_app_name_match("chrome", "code"), None);
+        assert_eq!(fuzzy_app_name_match("notepad", "spotify"), None);
     }
 }

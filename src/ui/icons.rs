@@ -28,6 +28,7 @@ pub enum IconId {
     Link,
     TypeText,
     AlignLeft,
+    Teleprompter,
     Play,
     Pause,
     SkipBack,
@@ -121,6 +122,7 @@ impl IconId {
             IconId::Link => "link",
             IconId::TypeText => "text",
             IconId::AlignLeft => "align-left",
+            IconId::Teleprompter => "teleprompter",
             IconId::Play => "play",
             IconId::Pause => "pause",
             IconId::SkipBack => "prev",
@@ -195,6 +197,30 @@ impl IconId {
             IconId::LogoOpenBot => {
                 return r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="2" y="4.5" width="20" height="15" rx="7.5" fill="#8B5CF6"/><rect x="5" y="6.3" width="14" height="3.2" rx="1.6" fill="#FFFFFF" opacity="0.22"/><rect x="8.1" y="9.4" width="2.4" height="5.2" rx="1.2" fill="#FFFFFF"/><rect x="13.5" y="9.4" width="2.4" height="5.2" rx="1.2" fill="#FFFFFF"/></svg>"##.to_string();
             }
+            IconId::Sun => {
+                return r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><radialGradient id="sg" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#FFE066" stop-opacity="0.55"/><stop offset="62%" stop-color="#FF9F1C" stop-opacity="0.18"/><stop offset="100%" stop-color="#FF9F1C" stop-opacity="0"/></radialGradient><linearGradient id="sb" x1="25%" y1="15%" x2="78%" y2="85%"><stop offset="0%" stop-color="#FFF3A1"/><stop offset="48%" stop-color="#FFC42E"/><stop offset="100%" stop-color="#FF8C00"/></linearGradient></defs><circle cx="16" cy="16" r="14.5" fill="url(#sg)"/><circle cx="16" cy="16" r="8.6" fill="url(#sb)"/><ellipse cx="13.4" cy="12.8" rx="3.4" ry="2.2" transform="rotate(-24 13.4 12.8)" fill="#FFFFFF" opacity="0.40"/></svg>"##.to_string();
+            }
+            IconId::Moon => {
+                return r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="mg" x1="20%" y1="10%" x2="82%" y2="90%"><stop offset="0%" stop-color="#F8FAFC"/><stop offset="55%" stop-color="#CBD5E1"/><stop offset="100%" stop-color="#8FA3BF"/></linearGradient></defs><path d="M21.8 19.6A9.4 9.4 0 0 1 12.4 7.2a9.8 9.8 0 1 0 12.4 12.4c-.98.06-2.02.04-3 0z" fill="url(#mg)"/><circle cx="23.5" cy="8.2" r="1.35" fill="#E2E8F0" opacity="0.9"/><circle cx="26.4" cy="12.5" r="0.95" fill="#CBD5E1" opacity="0.72"/></svg>"##.to_string();
+            }
+            IconId::Cloud => {
+                return r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="c1" x1="35%" y1="10%" x2="62%" y2="96%"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="56%" stop-color="#E6EEF7"/><stop offset="100%" stop-color="#B6C6D9"/></linearGradient><radialGradient id="c2" cx="38%" cy="28%" r="55%"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/></radialGradient></defs><path d="M23.6 24.8H9.2a6.2 6.2 0 0 1-.8-12.35A8.2 8.2 0 0 1 24 11.4a5.7 5.7 0 0 1-.4 13.4z" fill="url(#c1)"/><circle cx="14.2" cy="13.8" r="6.4" fill="url(#c2)" opacity="0.55"/></svg>"##.to_string();
+            }
+            IconId::CloudSun => {
+                return r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="cs_s" x1="20%" y1="15%" x2="80%" y2="85%"><stop offset="0%" stop-color="#FFF3A1"/><stop offset="50%" stop-color="#FFC226"/><stop offset="100%" stop-color="#FF8A00"/></linearGradient><linearGradient id="cs_c" x1="35%" y1="10%" x2="62%" y2="96%"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="58%" stop-color="#E8F0F8"/><stop offset="100%" stop-color="#B8C8DB"/></linearGradient></defs><circle cx="20.6" cy="11.2" r="6.8" fill="url(#cs_s)"/><ellipse cx="18.6" cy="8.9" rx="2.5" ry="1.5" transform="rotate(-24 18.6 8.9)" fill="#FFFFFF" opacity="0.42"/><path d="M22.8 25.4H9.0a5.8 5.8 0 0 1-.7-11.55A7.6 7.6 0 0 1 22.9 13.0a5.3 5.3 0 0 1-.1 12.4z" fill="url(#cs_c)"/></svg>"##.to_string();
+            }
+            IconId::CloudRain => {
+                return r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="cr_c" x1="35%" y1="8%" x2="62%" y2="96%"><stop offset="0%" stop-color="#F8FAFC"/><stop offset="55%" stop-color="#D7E2EE"/><stop offset="100%" stop-color="#9EB1C7"/></linearGradient><linearGradient id="cr_d" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#7DD3FC"/><stop offset="100%" stop-color="#2563EB"/></linearGradient></defs><path d="M23.4 20.6H9.0a5.6 5.6 0 0 1-.7-11.15A7.6 7.6 0 0 1 23.1 8.7a5.1 5.1 0 0 1 .3 11.9z" fill="url(#cr_c)"/><path d="M11.6 22.8l-1.5 4.2" stroke="url(#cr_d)" stroke-width="2.3" stroke-linecap="round"/><path d="M16.8 23.2l-1.5 4.8" stroke="url(#cr_d)" stroke-width="2.3" stroke-linecap="round"/><path d="M22.0 22.8l-1.5 4.2" stroke="url(#cr_d)" stroke-width="2.3" stroke-linecap="round"/></svg>"##.to_string();
+            }
+            IconId::CloudLightning => {
+                return r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="cl_c" x1="35%" y1="8%" x2="62%" y2="96%"><stop offset="0%" stop-color="#E8EEF5"/><stop offset="55%" stop-color="#B6C4D6"/><stop offset="100%" stop-color="#7D90A8"/></linearGradient><linearGradient id="cl_b" x1="30%" y1="0%" x2="70%" y2="100%"><stop offset="0%" stop-color="#FEF08A"/><stop offset="50%" stop-color="#FACC15"/><stop offset="100%" stop-color="#EA580C"/></linearGradient></defs><path d="M23.4 20.2H9.0a5.6 5.6 0 0 1-.7-11.15A7.6 7.6 0 0 1 23.1 8.3a5.1 5.1 0 0 1 .3 11.9z" fill="url(#cl_c)"/><path d="M17.2 17.6l-3.8 5.9h3.1l-1.4 5.5 5.4-7.1h-3.2l1.6-4.3z" fill="url(#cl_b)"/></svg>"##.to_string();
+            }
+            IconId::CloudFog => {
+                return r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="cf_c" x1="35%" y1="8%" x2="62%" y2="96%"><stop offset="0%" stop-color="#F8FAFC"/><stop offset="60%" stop-color="#D8E2ED"/><stop offset="100%" stop-color="#A6B7CA"/></linearGradient><linearGradient id="cf_m" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#CBD5E1" stop-opacity="0.25"/><stop offset="50%" stop-color="#E2E8F0" stop-opacity="0.92"/><stop offset="100%" stop-color="#CBD5E1" stop-opacity="0.25"/></linearGradient></defs><path d="M23.4 20.2H9.0a5.6 5.6 0 0 1-.7-11.15A7.6 7.6 0 0 1 23.1 8.3a5.1 5.1 0 0 1 .3 11.9z" fill="url(#cf_c)"/><rect x="6.5" y="22.8" width="19" height="2.2" rx="1.1" fill="url(#cf_m)"/><rect x="9.0" y="26.6" width="14" height="2.2" rx="1.1" fill="url(#cf_m)"/></svg>"##.to_string();
+            }
+            IconId::CloudSnow => {
+                return r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="cw_c" x1="35%" y1="8%" x2="62%" y2="96%"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="58%" stop-color="#E2EEF9"/><stop offset="100%" stop-color="#B4CBE2"/></linearGradient></defs><path d="M23.4 20.4H9.0a5.6 5.6 0 0 1-.7-11.15A7.6 7.6 0 0 1 23.1 8.5a5.1 5.1 0 0 1 .3 11.9z" fill="url(#cw_c)"/><circle cx="11.0" cy="24.2" r="1.55" fill="#E0F2FE"/><circle cx="16.0" cy="26.6" r="1.65" fill="#BAE6FD"/><circle cx="21.0" cy="24.2" r="1.55" fill="#E0F2FE"/><circle cx="13.5" cy="28.2" r="1.1" fill="#7DD3FC" opacity="0.85"/><circle cx="18.6" cy="28.2" r="1.1" fill="#7DD3FC" opacity="0.85"/></svg>"##.to_string();
+            }
             _ => {}
         }
         let pure_fill_viewbox: Option<&'static str> = match self {
@@ -241,6 +267,7 @@ impl IconId {
             IconId::Link => r#"<path d="M9 17H7A5 5 0 0 1 7 7h2"/><path d="M15 7h2a5 5 0 1 1 0 10h-2"/><line x1="8" x2="16" y1="12" y2="12"/>"#,
             IconId::TypeText => r#"<polyline points="4 7 4 4 20 4 20 7"/><line x1="9" x2="15" y1="20" y2="20"/><line x1="12" x2="12" y1="4" y2="20"/>"#,
             IconId::AlignLeft => r#"<line x1="21" x2="3" y1="6" y2="6"/><line x1="15" x2="3" y1="12" y2="12"/><line x1="17" x2="3" y1="18" y2="18"/>"#,
+            IconId::Teleprompter => r#"<rect width="20" height="14" x="2" y="3.5" rx="2.5"/><path d="M6.5 8.5h11"/><path d="M8.5 12.5h7"/><path d="M8 21h8"/>"#,
             IconId::Play => r#"<polygon points="6 3 20 12 6 21 6 3"/>"#,
             IconId::Pause => r#"<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>"#,
             IconId::SkipBack => r#"<polygon points="19 20 9 12 19 4 19 20"/><line x1="5" x2="5" y1="19" y2="5" stroke-width="2.2"/>"#,

@@ -17,8 +17,9 @@ use regex::Regex;
 use std::f32::consts::PI;
 use std::sync::OnceLock;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub enum PopupState {
+    #[default]
     None,
     Ask {
         run_id: u64,
@@ -109,12 +110,6 @@ pub enum PopupState {
         started_at_ms: u64,
         expires_at_ms: u64,
     },
-}
-
-impl Default for PopupState {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 impl PopupState {
@@ -455,8 +450,8 @@ pub fn popup_target_size(
 
                 if done || err || (speaking && !text.trim().is_empty()) {
                     let st = TextStyle::default().size(12.5).semibold().line_height(17.0);
-                    let (_, th) = d2d.measure_text(text, 332.0, &st);
-                    let h = (30.0 + quote_h + cmd_h + th.min(72.0)).clamp(76.0, 168.0);
+                    let (_, th) = d2d.measure_text(text, 326.0, &st);
+                    let h = (32.0 + quote_h + cmd_h + th.min(114.0)).clamp(76.0, 194.0);
                     (456.0, h)
                 } else {
                     let think_h = if cmd_running { 0.0 } else { 26.0 };
@@ -620,6 +615,8 @@ pub fn draw_popup(
                 68.0
             } else if let Some((_, pw)) = &spotlight_pill_info {
                 *pw + 6.0
+            } else if settings.dive_mode {
+                54.0
             } else {
                 0.0
             };
@@ -683,6 +680,12 @@ pub fn draw_popup(
 
             let placeholder_txt = if *loading && state.ask_input.text.is_empty() && !query.is_empty() {
                 query.as_str()
+            } else if settings.dive_mode {
+                crate::state::tr(
+                    settings.is_id(),
+                    "Dive — type direct action...",
+                    "Dive — ketik perintah langsung...",
+                )
             } else {
                 crate::state::tr(settings.is_id(), "Ask SelaBar anything", "Tanya SelaBar apa saja")
             };
@@ -845,6 +848,53 @@ pub fn draw_popup(
                 );
                 if sh_sp.clicked {
                     launch_spotlight = true;
+                }
+            } else if settings.dive_mode {
+                let pill_r = Rect::new(
+                    notch_rect.right() - right_action_w - 50.0,
+                    anchor_cy - 10.5,
+                    46.0,
+                    21.0,
+                );
+                let dh = hits.register(
+                    "ask_dive_badge",
+                    pill_r,
+                    CursorKind::Pointer,
+                    Some(
+                        crate::state::tr(
+                            settings.is_id(),
+                            "Dive mode active — click to turn off",
+                            "Mode Dive aktif — klik untuk mematikan",
+                        )
+                        .to_string(),
+                    ),
+                    input,
+                );
+                d2d.fill_rounded_rect(
+                    pill_r,
+                    10.5,
+                    Color::rgba(56, 189, 248, if dh.hovered { 0.28 } else { 0.16 }),
+                );
+                d2d.stroke_rounded_rect(
+                    pill_r,
+                    10.5,
+                    1.0,
+                    Color::rgba(56, 189, 248, if dh.hovered { 0.70 } else { 0.45 }),
+                );
+                d2d.draw_text(
+                    "DIVE",
+                    pill_r,
+                    &TextStyle::default()
+                        .size(9.5)
+                        .bold()
+                        .color(Color::rgb(125, 211, 252))
+                        .center()
+                        .vcenter(),
+                );
+                if dh.clicked {
+                    let mut m = serde_json::Map::new();
+                    m.insert("diveMode".to_string(), serde_json::Value::Bool(false));
+                    svc.store.patch_settings(Some(&svc.ui), m);
                 }
             }
 
@@ -1327,6 +1377,19 @@ pub fn draw_popup(
                 *harness_ok = None;
                 *inline_approval = None;
                 let cancel = svc.ask_ctrl.start_run(rid, &svc.approval, &svc.pipe);
+                if settings.dive_mode {
+                    // Dive mode (DeskDive / Skydive / Freefall): immediately hide the Ask panel
+                    // so the screen is unobstructed and all status/output renders right beside the real cursor.
+                    svc.guide_overlay.ensure_window_started(svc.ui.clone());
+                    svc.voice.hotkeys.set_escape_captured(true);
+                    let short_q: String = q.chars().take(36).collect();
+                    svc.guide_overlay.set_pointer_thinking_here(if short_q.is_empty() {
+                        "Dive...".to_string()
+                    } else {
+                        format!("Dive: {}", short_q)
+                    });
+                    act.dismiss = true;
+                }
                 let svc_c = svc.clone();
                 let jh = svc.rt.spawn(async move {
                     ask::run_ask_query_with_attachments(svc_c, rid, q, atts, Some(cancel)).await;
@@ -1926,13 +1989,13 @@ pub fn draw_popup(
                 // 5-bar live RMS audio waveform beside Listening label
                 let bars_x = kb_r.x - 38.0;
                 let t = input.now_ms as f32 / 1000.0;
-                for i in 0..5 {
+                for (i, &rms_val) in rms.iter().enumerate() {
                     let idle_wave = 0.14 + 0.08 * ((t * 4.5 + i as f32 * 0.9).sin() * 0.5 + 0.5);
-                    let lvl = rms[i].max(idle_wave).clamp(0.08, 1.0);
+                    let lvl = rms_val.max(idle_wave).clamp(0.08, 1.0);
                     let bh = 4.0 + lvl * 18.0;
                     let bx = bars_x + i as f32 * 6.0;
                     let by = notch_rect.center_y() - bh * 0.5;
-                    let col = if rms[i] > 0.18 {
+                    let col = if rms_val > 0.18 {
                         Color::rgb(52, 211, 153)
                     } else {
                         Color::white(0.68)
@@ -1988,7 +2051,7 @@ pub fn draw_popup(
                     1.0,
                 );
                 if kh.clicked {
-                    svc.voice.cancel_all_voice();
+                    svc.stop_all_voice();
                     svc.ui.send(UiEvent::VoiceLiveActive(false));
                     act.switch_to_ask = true;
                     return act;
@@ -2017,7 +2080,7 @@ pub fn draw_popup(
                     Color::white(if sh.hovered { 0.98 } else { 0.80 }),
                 );
                 if sh.clicked {
-                    svc.voice.cancel_all_voice();
+                    svc.stop_all_voice();
                     svc.ui.send(UiEvent::VoiceLiveActive(false));
                     act.dismiss = true;
                     return act;
@@ -2081,7 +2144,7 @@ pub fn draw_popup(
                     );
                 }
                 if sh.clicked {
-                    svc.voice.cancel_all_voice();
+                    svc.stop_all_voice();
                     svc.ui.send(UiEvent::VoiceLiveActive(false));
                     act.dismiss = true;
                     return act;
@@ -2661,7 +2724,7 @@ pub fn draw_popup(
                 for (idx, opt) in req.options.iter().take(6).enumerate() {
                     let row_r = Rect::new(opt_x, opt_y, opt_w, row_h);
                     let oh = hits.register(
-                        &format!("appr_opt_{}", idx),
+                        format!("appr_opt_{}", idx),
                         row_r,
                         CursorKind::Pointer,
                         Some(format!("Tekan {} atau klik untuk memilih", idx + 1)),

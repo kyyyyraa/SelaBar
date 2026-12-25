@@ -22,11 +22,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, IsIconic,
     KillTimer, LoadCursorW, LoadIconW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT,
-    IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION,
+    HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO, SC_MAXIMIZE, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR,
+    WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
     WS_OVERLAPPEDWINDOW,
 };
 
@@ -239,11 +240,12 @@ impl<A: UiApp + 'static> SettingsWindowHost<A> {
             };
 
             let title: Vec<u16> = "SelaBar Settings\0".encode_utf16().collect();
+            let win_style = WINDOW_STYLE((WS_OVERLAPPEDWINDOW.0 & !WS_MAXIMIZEBOX.0) | WS_CLIPCHILDREN.0);
             let hwnd = CreateWindowExW(
                 Default::default(),
                 PCWSTR(class_name.as_ptr()),
                 PCWSTR(title.as_ptr()),
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                win_style,
                 wx,
                 wy,
                 ww,
@@ -583,6 +585,16 @@ unsafe extern "system" fn settings_wnd_proc<A: UiApp + 'static>(
                 }
             }
             return LRESULT(0);
+        }
+        WM_SYSCOMMAND => {
+            if (wparam.0 & 0xFFF0) == SC_MAXIMIZE as usize {
+                return LRESULT(0);
+            }
+        }
+        WM_NCLBUTTONDBLCLK => {
+            if wparam.0 == HTCAPTION as usize {
+                return LRESULT(0);
+            }
         }
         WM_CLOSE => {
             if let Some(rc) = settings_from_hwnd::<A>(hwnd) {

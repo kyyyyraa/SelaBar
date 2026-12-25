@@ -127,6 +127,10 @@ pub fn run() {
     let voice = Arc::new(VoiceManager::new());
     let bridge = Arc::new(crate::backend::bridge_server::BridgeServerController::new());
     let phone_share = Arc::new(crate::backend::phone_share::PhoneShareController::new());
+    let screen_ring = Arc::new(crate::backend::screen_ring::ScreenRingService::new());
+    let dexter = Arc::new(crate::backend::dexter::DexterManager::new());
+    let guide_overlay = Arc::new(crate::ui::guide_overlay::GuideOverlayController::new());
+    let realtime_live = Arc::new(crate::voice::realtime_live::RealtimeLiveController::new());
 
     let svc = BackendServices {
         store: store.clone(),
@@ -142,6 +146,10 @@ pub fn run() {
         ui: ui.clone(),
         bridge: Arc::clone(&bridge),
         phone_share: Arc::clone(&phone_share),
+        screen_ring,
+        dexter,
+        guide_overlay,
+        realtime_live,
     };
 
     // Start background OS watchers and hotkey daemon

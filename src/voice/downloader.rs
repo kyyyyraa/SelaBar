@@ -524,7 +524,7 @@ async fn run_download_job(
         .map_err(|e| DownloadOutcome::Failed(format!("buat folder SelaBar: {}", e)))?;
 
     let client = reqwest::Client::builder()
-        .user_agent("SelaBar/0.3.3")
+        .user_agent(concat!("SelaBar/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(35))
         .build()

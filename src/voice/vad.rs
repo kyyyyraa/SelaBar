@@ -337,6 +337,80 @@ pub fn normalize_audio(audio: &[f32], target_peak: f32) -> (Vec<f32>, f32) {
     (out, peak)
 }
 
+/// Recommended end-of-speech silence window (ms) for Live Voice / command turns.
+pub fn recommended_command_silence_ms(noise_mode: NoiseSuppressionMode) -> u64 {
+    match noise_mode {
+        NoiseSuppressionMode::Strong => 750,
+        NoiseSuppressionMode::Auto => 850,
+        NoiseSuppressionMode::Off => 1200,
+    }
+}
+
+/// Lightweight energy-based barge-in detector used while TTS audio is playing.
+/// Requires sustained energy above `threshold` for `sustained_ms`, allowing a brief
+/// single-chunk dip so natural speech cadence triggers reliably without echo spikes.
+#[derive(Debug, Clone)]
+pub struct BargeInMonitor {
+    threshold: f32,
+    sustained_ms: u64,
+    accumulated_ms: f32,
+    dip_allowance: u8,
+    triggered: bool,
+}
+
+impl BargeInMonitor {
+    pub fn new(threshold: f32, sustained_ms: u64) -> Self {
+        Self {
+            threshold: threshold.max(0.0),
+            sustained_ms,
+            accumulated_ms: 0.0,
+            dip_allowance: 0,
+            triggered: false,
+        }
+    }
+
+    pub fn default_tts() -> Self {
+        // High enough to reject normal laptop speaker bleed during TTS playback,
+        // while still catching deliberate close-mic human speech interruption.
+        Self::new(0.125, 260)
+    }
+
+    pub fn reset(&mut self) {
+        self.accumulated_ms = 0.0;
+        self.dip_allowance = 0;
+        self.triggered = false;
+    }
+
+    /// Feeds one mono PCM chunk at `sample_rate` Hz.
+    /// Returns `true` once per speech burst when energy stays >= `threshold`
+    /// continuously for >= `sustained_ms` (allowing a single brief dip chunk).
+    pub fn feed_chunk(&mut self, samples: &[f32], sample_rate: u32) -> bool {
+        if samples.is_empty() || sample_rate == 0 {
+            return false;
+        }
+        let rms = VoiceActivityDetector::calculate_rms(samples);
+        let chunk_ms = (samples.len() as f32 * 1000.0) / sample_rate as f32;
+
+        if rms >= self.threshold {
+            self.dip_allowance = 1;
+            self.accumulated_ms += chunk_ms;
+            if !self.triggered && self.accumulated_ms >= self.sustained_ms as f32 {
+                self.triggered = true;
+                return true;
+            }
+            false
+        } else if self.accumulated_ms > 0.0 && self.dip_allowance > 0 {
+            self.dip_allowance -= 1;
+            false
+        } else {
+            self.accumulated_ms = 0.0;
+            self.dip_allowance = 0;
+            self.triggered = false;
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,5 +607,72 @@ mod tests {
             }
         }
         assert_eq!(finished, Some(VadFinishReason::SilenceTimeout));
+    }
+
+    #[test]
+    fn recommended_command_silence_ms_matches_snappy_live_defaults() {
+        assert_eq!(
+            recommended_command_silence_ms(NoiseSuppressionMode::Strong),
+            750
+        );
+        assert_eq!(
+            recommended_command_silence_ms(NoiseSuppressionMode::Auto),
+            850
+        );
+        assert_eq!(
+            recommended_command_silence_ms(NoiseSuppressionMode::Off),
+            1200
+        );
+    }
+
+    #[test]
+    fn barge_in_monitor_rejects_spike_triggers_on_sustained_speech_and_resets() {
+        let mut mon = BargeInMonitor::default_tts();
+        // 16000 Hz => 480 samples = 30 ms per chunk
+        let speaker_echo = [0.08_f32; 480];
+        let loud = [0.18_f32; 480];
+        let quiet = [0.005_f32; 480];
+
+        // Moderate laptop TTS speaker bleed must NEVER trigger false barge-in
+        for _ in 0..12 {
+            assert!(!mon.feed_chunk(&speaker_echo, 16000));
+        }
+
+        // Short loud spike (< 260 ms) must not trigger
+        for _ in 0..4 {
+            assert!(!mon.feed_chunk(&loud, 16000));
+        }
+        // Two quiet chunks reset accumulation completely
+        assert!(!mon.feed_chunk(&quiet, 16000));
+        assert!(!mon.feed_chunk(&quiet, 16000));
+
+        // Sustained close speech triggers on the 9th chunk (270 ms >= 260 ms)
+        let mut fired_at = None;
+        for i in 1..=12 {
+            if mon.feed_chunk(&loud, 16000) {
+                fired_at = Some(i);
+            }
+        }
+        assert_eq!(fired_at, Some(9));
+
+        // Reset clears latched trigger so a new burst can trigger cleanly
+        mon.reset();
+        for _ in 0..8 {
+            assert!(!mon.feed_chunk(&loud, 16000));
+        }
+        assert!(mon.feed_chunk(&loud, 16000));
+    }
+
+    #[test]
+    fn barge_in_monitor_allows_single_brief_dip_without_losing_progress() {
+        let mut mon = BargeInMonitor::new(0.04, 150);
+        // 16000 Hz => 800 samples = 50 ms per chunk
+        let loud = [0.08_f32; 800];
+        let dip = [0.01_f32; 800];
+
+        assert!(!mon.feed_chunk(&loud, 16000)); // 50 ms
+        assert!(!mon.feed_chunk(&loud, 16000)); // 100 ms
+        assert!(!mon.feed_chunk(&dip, 16000)); // single allowed dip
+        assert!(mon.feed_chunk(&loud, 16000)); // 150 ms => trigger
     }
 }

@@ -4,6 +4,7 @@ pub mod edge_tts;
 pub mod hotkey;
 pub mod local_tts;
 pub mod mic;
+pub mod realtime_live;
 pub mod tts;
 pub mod vad;
 pub mod whisper;
@@ -140,6 +141,35 @@ impl VoiceManager {
         }
     }
 
+    /// Opens a short-lived microphone listener that fires `on_barge_in` once when sustained
+    /// user speech is detected during TTS playback. Caller drops the returned `MicCapture`
+    /// immediately on interrupt or TTS completion so no extra WASAPI stream is kept open.
+    pub fn start_barge_in_monitor<F>(&self, on_barge_in: F) -> Result<MicCapture, String>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let mut monitor = vad::BargeInMonitor::default_tts();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_c = Arc::clone(&fired);
+        let cb_slot: Arc<Mutex<Option<F>>> = Arc::new(Mutex::new(Some(on_barge_in)));
+        let cb_c = Arc::clone(&cb_slot);
+        let warmup_until = std::time::Instant::now() + std::time::Duration::from_millis(400);
+
+        MicCapture::start(move |chunk| {
+            if fired_c.load(Ordering::Relaxed) || std::time::Instant::now() < warmup_until {
+                return;
+            }
+            if monitor.feed_chunk(chunk, 16_000) {
+                fired_c.store(true, Ordering::SeqCst);
+                if let Ok(mut guard) = cb_c.lock() {
+                    if let Some(cb) = guard.take() {
+                        cb();
+                    }
+                }
+            }
+        })
+    }
+
     pub fn is_recording(&self) -> bool {
         self.current_mic
             .lock()
@@ -177,13 +207,13 @@ impl VoiceManager {
         self.hotkeys.set_escape_captured(true);
 
         let noise_mode = self.noise_suppression_mode();
-        let silence_ms = match (mode, noise_mode) {
-            (PttMode::Dictate, NoiseSuppressionMode::Strong) => 2200,
-            (PttMode::Dictate, NoiseSuppressionMode::Auto) => 2600,
-            (PttMode::Dictate, NoiseSuppressionMode::Off) => 3000,
-            (PttMode::Command, NoiseSuppressionMode::Strong) => 950,
-            (PttMode::Command, NoiseSuppressionMode::Auto) => 1100,
-            (PttMode::Command, NoiseSuppressionMode::Off) => 1500,
+        let silence_ms = match mode {
+            PttMode::Dictate => match noise_mode {
+                NoiseSuppressionMode::Strong => 2200,
+                NoiseSuppressionMode::Auto => 2600,
+                NoiseSuppressionMode::Off => 3000,
+            },
+            PttMode::Command => vad::recommended_command_silence_ms(noise_mode),
         };
 
         let vad_config = VadConfig {

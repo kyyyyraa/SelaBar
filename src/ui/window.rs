@@ -120,6 +120,7 @@ pub trait UiApp {
         (CursorKind::Arrow, false)
     }
     fn on_settings_window_closed(&mut self) {}
+    fn on_shutdown(&mut self) {}
 }
 
 #[derive(Default)]
@@ -326,6 +327,8 @@ impl<A: UiApp> WindowHost<A> {
         self.input.dt = dt;
 
         let (scale, win_x, win_y, phys_w, phys_h) = self.scale_and_phys_size();
+        self.input.win_x = win_x;
+        self.input.win_y = win_y;
         let canvas_w = phys_w as f32 / scale;
         let canvas_h = phys_h as f32 / scale;
 
@@ -1100,6 +1103,11 @@ unsafe extern "system" fn wnd_proc<A: UiApp + 'static>(
             return LRESULT(0);
         }
         WM_DESTROY => {
+            if let Some(rc) = host_from_hwnd::<A>(hwnd) {
+                if let Ok(mut h) = rc.try_borrow_mut() {
+                    h.app.on_shutdown();
+                }
+            }
             let _ = KillTimer(Some(hwnd), TIMER_RENDER_ID);
             PostQuitMessage(0);
             return LRESULT(0);

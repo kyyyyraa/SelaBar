@@ -308,7 +308,7 @@ fn parse_url_tab_info(raw: &str) -> (bool, Vec<String>, Vec<String>) {
     (is_pure_root, domain_kws, specific_kws)
 }
 
-pub(crate) const BROWSER_STEMS: [&str; 19] = [
+pub(crate) const BROWSER_STEMS: [&str; 20] = [
     "chrome",
     "msedge",
     "firefox",
@@ -319,6 +319,7 @@ pub(crate) const BROWSER_STEMS: [&str; 19] = [
     "arc",
     "zen",
     "zenbrowser",
+    "phi",
     "ardia",
     "dia",
     "helium",
@@ -390,15 +391,241 @@ fn foreground_is_process_stem(needle: &str) -> bool {
     }
 }
 
-pub(crate) unsafe fn enum_visible_windows() -> Vec<WindowEnumItem> {
-    use windows::core::BOOL;
-    use windows::Win32::Foundation::{HWND, LPARAM};
+#[derive(Debug, Clone)]
+pub(crate) struct WindowCandidate {
+    pub(crate) hwnd: isize,
+    pub(crate) title: String,
+    pub(crate) stem: String,
+    pub(crate) exe_path: String,
+    pub(crate) class_name: String,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) is_iconic: bool,
+    pub(crate) is_tool_window: bool,
+    pub(crate) is_owned: bool,
+    pub(crate) is_floating_or_popup: bool,
+}
+
+impl WindowCandidate {
+    fn restored_area(&self) -> i64 {
+        (self.width.max(0) as i64) * (self.height.max(0) as i64)
+    }
+
+    fn into_enum_item(self) -> WindowEnumItem {
+        WindowEnumItem {
+            hwnd: self.hwnd,
+            title: self.title,
+            stem: self.stem,
+            exe_path: self.exe_path,
+        }
+    }
+}
+
+pub(crate) fn is_browser_stem(stem: &str) -> bool {
+    let s = stem.trim().to_lowercase();
+    !s.is_empty() && BROWSER_STEMS.contains(&s.as_str())
+}
+
+fn title_is_explicit_pip(title_low: &str) -> bool {
+    title_low.contains("picture in picture")
+        || title_low.contains("picture-in-picture")
+        || title_low
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == "pip")
+}
+
+fn title_looks_like_meet_mini(title_low: &str) -> bool {
+    title_low.starts_with("meet - ")
+        || title_low.starts_with("meet \u{2013} ")
+        || title_low.starts_with("meet \u{2014} ")
+        || title_low.contains("google meet")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_floating_or_popup(
+    stem: &str,
+    title: &str,
+    width: i32,
+    height: i32,
+    is_tool_window: bool,
+    is_owned: bool,
+    is_topmost: bool,
+    has_min_max_box: bool,
+) -> bool {
+    if is_tool_window || is_owned {
+        return true;
+    }
+    let title_low = title.trim().to_lowercase();
+    if title_is_explicit_pip(&title_low) {
+        return true;
+    }
+    if is_topmost && !has_min_max_box {
+        return true;
+    }
+    let has_dims = width > 0 && height > 0;
+    if has_dims && width < 360 && height < 260 {
+        return true;
+    }
+    if is_browser_stem(stem) {
+        if !has_min_max_box {
+            return true;
+        }
+        if has_dims && (width < 520 || height < 380) {
+            return true;
+        }
+        if title_looks_like_meet_mini(&title_low)
+            && (is_topmost || (has_dims && (width < 640 || height < 480)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Stable partition placing normal top-level main windows strictly ahead of
+/// floating PiP/Meet mini-windows, tool windows, and owned popups while
+/// preserving EnumWindows Z-order within each tier.
+pub(crate) fn sort_windows_main_first(items: &mut [WindowCandidate]) {
+    items.sort_by_key(|w| w.is_floating_or_popup);
+}
+
+fn is_browser_query_term(t: &str) -> bool {
+    let norm = normalize_browser_token(t);
+    is_browser_stem(&norm)
+}
+
+pub(crate) fn pick_best_window_for_query<'a>(
+    windows: &'a [WindowCandidate],
+    query: &str,
+) -> Option<&'a WindowCandidate> {
+    let terms = crate::logic::intent::normalize_app_query(query);
+    if terms.is_empty() {
+        return None;
+    }
+    let query_targets_browser = terms.iter().any(|t| is_browser_query_term(t));
+
+    let mut main_best: Option<((i32, i32, i64, i32, usize), &'a WindowCandidate)> = None;
+    let mut popup_best: Option<((i32, i64, usize), &'a WindowCandidate)> = None;
+
+    for (idx, w) in windows.iter().enumerate() {
+        if w.stem.eq_ignore_ascii_case("selabar") || w.stem.eq_ignore_ascii_case("desknotch") {
+            continue;
+        }
+        let stem_low = w.stem.to_lowercase();
+        let stem_norm: String = stem_low.chars().filter(|c| c.is_alphanumeric()).collect();
+        let title_low = w.title.to_lowercase();
+        let mut stem_score = 0i32;
+        let mut title_score = 0i32;
+        let mut matched_non_browser_title = false;
+        for t in &terms {
+            if t.is_empty() {
+                continue;
+            }
+            let t_norm: String = t.chars().filter(|c| c.is_alphanumeric()).collect();
+            if stem_low == *t || (!t_norm.is_empty() && stem_norm == t_norm) {
+                stem_score = stem_score.max(100);
+            } else if (stem_low.starts_with(t) && t.len() >= 3)
+                || (!t_norm.is_empty() && t_norm.len() >= 3 && stem_norm.starts_with(&t_norm))
+            {
+                stem_score = stem_score.max(82);
+            } else if (stem_low.contains(t) && t.len() >= 3)
+                || (t_norm.len() >= 3 && stem_norm.contains(&t_norm))
+            {
+                stem_score = stem_score.max(70);
+            } else if let Some(d) = crate::logic::intent::fuzzy_app_name_match(&t_norm, &stem_norm)
+            {
+                stem_score = stem_score.max(if d <= 1 { 64 } else { 58 });
+            }
+            let title_word_hit = title_low
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == *t || (!t_norm.is_empty() && word == t_norm));
+            let title_sub_hit = title_low.contains(t) && t.len() >= 3;
+            if title_word_hit {
+                title_score = title_score.max(75);
+            } else if title_sub_hit {
+                title_score = title_score.max(55);
+            }
+            if (title_word_hit || title_sub_hit) && !is_browser_query_term(t) {
+                matched_non_browser_title = true;
+            }
+        }
+        let score = stem_score.max(title_score);
+        if score <= 0 {
+            continue;
+        }
+
+        if !w.is_floating_or_popup {
+            let phi_shell_bonus =
+                if stem_low == "phi" && w.class_name.eq_ignore_ascii_case("PhiClientShell") {
+                    1
+                } else {
+                    0
+                };
+            let key = (
+                score,
+                phi_shell_bonus,
+                w.restored_area(),
+                if !w.is_iconic { 1 } else { 0 },
+                usize::MAX - idx,
+            );
+            if main_best.as_ref().map(|b| key > b.0).unwrap_or(true) {
+                main_best = Some((key, w));
+            }
+        } else {
+            // Never let a floating PiP/Meet mini-window satisfy a browser-launch query
+            // (e.g. "phi browser" or "chrome") when no real main browser window exists.
+            if query_targets_browser && is_browser_stem(&stem_low) && !matched_non_browser_title {
+                continue;
+            }
+            // Also never auto-focus tool/owned helper popups unless explicitly named by title.
+            if (w.is_tool_window || w.is_owned) && !matched_non_browser_title {
+                continue;
+            }
+            let key = (score, w.restored_area(), usize::MAX - idx);
+            if popup_best.as_ref().map(|b| key > b.0).unwrap_or(true) {
+                popup_best = Some((key, w));
+            }
+        }
+    }
+
+    main_best.map(|(_, w)| w).or_else(|| popup_best.map(|(_, w)| w))
+}
+
+pub(crate) unsafe fn enum_visible_windows_detailed() -> Vec<WindowCandidate> {
+    use windows::core::{BOOL, PCWSTR};
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        EnumWindows, GetClassNameW, GetPropW, GetWindow, GetWindowLongW, GetWindowPlacement,
+        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        IsZoomed, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
     };
 
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        // Exclude DWM-cloaked UWP/suspended/other-virtual-desktop windows (DeskDive pattern).
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return BOOL(1);
+        }
+        // Exclude SelaBar overlay window explicitly via Win32 property.
+        let overlay_prop: [u16; 16] = [
+            b'S' as u16, b'e' as u16, b'l' as u16, b'a' as u16, b'B' as u16, b'a' as u16,
+            b'r' as u16, b'.' as u16, b'O' as u16, b'v' as u16, b'e' as u16, b'r' as u16,
+            b'l' as u16, b'a' as u16, b'y' as u16, 0,
+        ];
+        if !GetPropW(hwnd, PCWSTR(overlay_prop.as_ptr())).0.is_null() {
             return BOOL(1);
         }
         let mut tbuf = [0u16; 512];
@@ -410,19 +637,182 @@ pub(crate) unsafe fn enum_visible_windows() -> Vec<WindowEnumItem> {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let (stem, exe_path) = process_stem_and_path(pid);
-        let vec = &mut *(lparam.0 as *mut Vec<WindowEnumItem>);
-        vec.push(WindowEnumItem {
+
+        let mut cbuf = [0u16; 128];
+        let clen = GetClassNameW(hwnd, &mut cbuf);
+        let class_name = if clen > 0 {
+            String::from_utf16_lossy(&cbuf[..clen as usize])
+        } else {
+            String::new()
+        };
+
+        let is_iconic = IsIconic(hwnd).as_bool();
+        let is_maximized = IsZoomed(hwnd).as_bool();
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let is_tool_window = (ex_style & WS_EX_TOOLWINDOW.0 as i32) != 0;
+        let is_topmost = (ex_style & WS_EX_TOPMOST.0 as i32) != 0;
+        let has_min_max_box = (style & (WS_MINIMIZEBOX.0 as i32 | WS_MAXIMIZEBOX.0 as i32)) != 0;
+        let is_owned = GetWindow(hwnd, GW_OWNER)
+            .map(|o| !o.0.is_null())
+            .unwrap_or(false);
+
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let (nw, nh) = if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+            let r = wp.rcNormalPosition;
+            ((r.right - r.left).max(0), (r.bottom - r.top).max(0))
+        } else {
+            (0, 0)
+        };
+        let mut wr = RECT::default();
+        let (cw, ch) = if !is_iconic && GetWindowRect(hwnd, &mut wr).is_ok() {
+            ((wr.right - wr.left).max(0), (wr.bottom - wr.top).max(0))
+        } else {
+            (0, 0)
+        };
+        // Minimized windows report a tiny ~159x27 stub via GetWindowRect, so rely on
+        // rcNormalPosition when iconic. When maximized, prefer the larger current rect.
+        let (width, height) = if is_iconic {
+            (nw, nh)
+        } else if is_maximized && (cw as i64 * ch as i64) >= (nw as i64 * nh as i64) {
+            (cw, ch)
+        } else if cw > 0 && ch > 0 {
+            (cw, ch)
+        } else {
+            (nw, nh)
+        };
+
+        let is_floating_or_popup = classify_floating_or_popup(
+            &stem,
+            &title,
+            width,
+            height,
+            is_tool_window,
+            is_owned,
+            is_topmost,
+            has_min_max_box,
+        );
+
+        let vec = &mut *(lparam.0 as *mut Vec<WindowCandidate>);
+        vec.push(WindowCandidate {
             hwnd: hwnd.0 as isize,
             title,
             stem,
             exe_path,
+            class_name,
+            width,
+            height,
+            is_iconic,
+            is_tool_window,
+            is_owned,
+            is_floating_or_popup,
         });
         BOOL(1)
     }
 
     let mut items = Vec::new();
-    let _ = EnumWindows(Some(cb), LPARAM(&mut items as *mut Vec<WindowEnumItem> as isize));
+    let _ = EnumWindows(
+        Some(cb),
+        LPARAM(&mut items as *mut Vec<WindowCandidate> as isize),
+    );
+    sort_windows_main_first(&mut items);
     items
+}
+
+pub(crate) unsafe fn enum_visible_windows() -> Vec<WindowEnumItem> {
+    enum_visible_windows_detailed()
+        .into_iter()
+        .map(WindowCandidate::into_enum_item)
+        .collect()
+}
+
+pub(crate) fn same_process_hwnd(a: isize, b: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    if a == 0 || b == 0 {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let mut pa = 0u32;
+    let mut pb = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(HWND(a as *mut _), Some(&mut pa));
+        GetWindowThreadProcessId(HWND(b as *mut _), Some(&mut pb));
+    }
+    pa != 0 && pa == pb
+}
+
+/// Restores (only if iconic, preserving maximized state!) and focuses `target_val`,
+/// using `AttachThreadInput` + `BringWindowToTop` + `ShowWindow(SW_SHOW)` fallback
+/// when Windows foreground lock blocks a plain `SetForegroundWindow`.
+pub(crate) fn focus_and_restore_hwnd(target_val: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
+        IsIconic, SetForegroundWindow, ShowWindow, ASFW_ANY, SW_RESTORE, SW_SHOW,
+    };
+
+    if target_val == 0 {
+        return false;
+    }
+    let target = HWND(target_val as *mut _);
+    unsafe {
+        if IsIconic(target).as_bool() {
+            let _ = ShowWindow(target, SW_RESTORE);
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        if GetForegroundWindow() == target {
+            return true;
+        }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let current_thread = GetCurrentThreadId();
+        let foreground = GetForegroundWindow();
+        let foreground_thread = if foreground.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, None)
+        };
+        let target_thread = GetWindowThreadProcessId(target, None);
+
+        let mut attached_fg = false;
+        let mut attached_target = false;
+        if foreground_thread != 0 && foreground_thread != current_thread {
+            attached_fg = AttachThreadInput(current_thread, foreground_thread, true).as_bool();
+        }
+        if target_thread != 0 && target_thread != current_thread {
+            attached_target = AttachThreadInput(current_thread, target_thread, true).as_bool();
+        }
+
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+
+        if GetForegroundWindow() != target {
+            // Preserve maximized/normal state (never call SW_SHOWNORMAL here).
+            let _ = ShowWindow(target, SW_SHOW);
+            let _ = BringWindowToTop(target);
+            let _ = SetForegroundWindow(target);
+        }
+
+        if attached_fg {
+            let _ = AttachThreadInput(current_thread, foreground_thread, false);
+        }
+        if attached_target {
+            let _ = AttachThreadInput(current_thread, target_thread, false);
+        }
+
+        // Poll briefly for asynchronous foreground transition to settle (DeskDive pattern, 150ms cap).
+        let deadline = std::time::Instant::now() + Duration::from_millis(150);
+        while GetForegroundWindow() != target && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        GetForegroundWindow() == target
+    }
 }
 
 pub(crate) fn make_uia_i4(val: i32) -> windows::Win32::System::Variant::VARIANT {
@@ -445,6 +835,10 @@ fn strip_browser_title_suffix(raw: &str) -> String {
         "- zen browser",
         "— zen",
         "- zen",
+        "— phi browser",
+        "- phi browser",
+        "— phi",
+        "- phi",
         "— mozilla firefox",
         "- mozilla firefox",
         "- google chrome",
@@ -586,7 +980,7 @@ pub(crate) unsafe fn mouse_click_screen(x: i32, y: i32) {
                     mouseData: 0,
                     dwFlags: MOUSEEVENTF_LEFTDOWN,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: crate::backend::ui_auto::SELABAR_SYNTHETIC_INPUT_TAG,
                 },
             },
         },
@@ -599,7 +993,7 @@ pub(crate) unsafe fn mouse_click_screen(x: i32, y: i32) {
                     mouseData: 0,
                     dwFlags: MOUSEEVENTF_LEFTUP,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: crate::backend::ui_auto::SELABAR_SYNTHETIC_INPUT_TAG,
                 },
             },
         },
@@ -661,7 +1055,7 @@ pub(crate) unsafe fn send_unicode_text(text: &str) {
                     wScan: unit,
                     dwFlags: KEYEVENTF_UNICODE,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: crate::backend::ui_auto::SELABAR_SYNTHETIC_INPUT_TAG,
                 },
             },
         });
@@ -673,7 +1067,7 @@ pub(crate) unsafe fn send_unicode_text(text: &str) {
                     wScan: unit,
                     dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: crate::backend::ui_auto::SELABAR_SYNTHETIC_INPUT_TAG,
                 },
             },
         });
@@ -722,6 +1116,14 @@ pub(crate) fn normalize_browser_token(hint: &str) -> String {
         tok = "ardia".to_string();
     } else if tok.contains("arc") {
         tok = "arc".to_string();
+    } else if tok == "phi"
+        || tok == "phibrowser"
+        || tok == "phi browser"
+        || tok.starts_with("phi ")
+        || tok.starts_with("phi-")
+        || tok.starts_with("phi_")
+    {
+        tok = "phi".to_string();
     }
     tok
 }
@@ -954,12 +1356,12 @@ fn focus_or_open_url_blocking_ext(
         specific_kws
     };
 
-    let windows_list = unsafe { enum_visible_windows() };
+    let windows_list: Vec<WindowCandidate> = unsafe { enum_visible_windows_detailed() }
+        .into_iter()
+        .filter(|w| !w.is_floating_or_popup && is_browser_stem(&w.stem))
+        .collect();
     let mut ordered_browsers: Vec<WindowEnumItem> = Vec::new();
-    for bw in windows_list
-        .iter()
-        .filter(|w| BROWSER_STEMS.contains(&w.stem.as_str()))
-    {
+    for bw in &windows_list {
         if !preferred_tok.is_empty() && (bw.stem == preferred_tok || bw.stem.contains(preferred_tok))
         {
             ordered_browsers.push(WindowEnumItem {
@@ -971,10 +1373,7 @@ fn focus_or_open_url_blocking_ext(
         }
     }
     if !strict_browser || preferred_tok.is_empty() {
-        for bw in windows_list
-            .iter()
-            .filter(|w| BROWSER_STEMS.contains(&w.stem.as_str()))
-        {
+        for bw in &windows_list {
             if !ordered_browsers.iter().any(|o| o.hwnd == bw.hwnd) {
                 ordered_browsers.push(WindowEnumItem {
                     hwnd: bw.hwnd,
@@ -1123,30 +1522,23 @@ fn focus_or_open_url_blocking_ext(
     };
 
     if let Some(bw) = target_browser {
-        if unsafe {
+        let was_iconic = unsafe {
             windows::Win32::UI::WindowsAndMessaging::IsIconic(
                 windows::Win32::Foundation::HWND(bw.hwnd as *mut _),
             )
             .as_bool()
-        } {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    windows::Win32::Foundation::HWND(bw.hwnd as *mut _),
-                    windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                );
-            }
-            std::thread::sleep(Duration::from_millis(240));
+        };
+        focus_and_restore_hwnd(bw.hwnd);
+        if was_iconic {
+            std::thread::sleep(Duration::from_millis(160));
         }
-        win::focus_hwnd(bw.hwnd);
-        if !bw.exe_path.is_empty() {
-            let mut cmd = Command::new(&bw.exe_path);
-            // -profile is a Gecko (zen/firefox) remoting flag; chromium
-            // browsers use --profile-directory and must not receive it.
-            if !profile.is_empty() && matches!(bw.stem.as_str(), "zen" | "zenbrowser" | "firefox") {
-                cmd.args(["-profile", profile]);
-            }
-            cmd.arg(full_url);
-            if silent(&mut cmd).spawn().is_ok() {
+        let exe_to_use = if !bw.exe_path.is_empty() {
+            Some(bw.exe_path.clone())
+        } else {
+            find_browser_exe_for_token(&bw.stem)
+        };
+        if let Some(exe_path) = exe_to_use {
+            if spawn_browser_url_direct(&exe_path, &bw.stem, profile, full_url) {
                 return (true, false, Some(bw.hwnd), true);
             }
         }
@@ -1159,6 +1551,94 @@ fn focus_or_open_url_blocking_ext(
     let ok = open_uri_via_shell(full_url);
     let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize };
     (ok, false, if fg != 0 { Some(fg) } else { None }, true)
+}
+
+pub(crate) fn build_browser_url_args(stem: &str, profile: &str, full_url: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    // -profile is a Gecko (zen/firefox) remoting flag; chromium
+    // browsers use --profile-directory and must not receive it.
+    if !profile.is_empty() && matches!(stem, "zen" | "zenbrowser" | "firefox") {
+        args.push("-profile".to_string());
+        args.push(profile.to_string());
+    }
+    if stem == "phi" {
+        // Phi Browser registers `"Phi.exe" --single-argument %1` in ChromiumHTM;
+        // passing it opens a clean URL tab without touching Phi's floating command overlay.
+        args.push("--single-argument".to_string());
+    }
+    args.push(full_url.to_string());
+    args
+}
+
+fn spawn_browser_url_direct(exe_path: &str, stem: &str, profile: &str, full_url: &str) -> bool {
+    if exe_path.is_empty() {
+        return false;
+    }
+    let args = build_browser_url_args(stem, profile, full_url);
+    let mut cmd = Command::new(exe_path);
+    cmd.args(&args);
+    silent(&mut cmd).spawn().is_ok()
+}
+
+fn read_app_paths_exe(exe_name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_READ, REG_EXPAND_SZ, REG_SZ,
+    };
+
+    let sub = format!(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{}",
+        exe_name
+    );
+    let wsub = to_wide(&sub);
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let mut hk: HKEY = std::ptr::null_mut();
+        if unsafe { RegOpenKeyExW(root, wsub.as_ptr(), 0, KEY_READ, &mut hk) } == 0 && !hk.is_null()
+        {
+            let mut kind = 0u32;
+            let mut bytes = 0u32;
+            let rc = unsafe {
+                RegQueryValueExW(
+                    hk,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    &mut kind,
+                    std::ptr::null_mut(),
+                    &mut bytes,
+                )
+            };
+            let mut path_opt = None;
+            if rc == 0 && bytes >= 4 {
+                let mut buf = vec![0u16; (bytes as usize / 2) + 2];
+                if unsafe {
+                    RegQueryValueExW(
+                        hk,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        &mut kind,
+                        buf.as_mut_ptr().cast(),
+                        &mut bytes,
+                    )
+                } == 0
+                    && (kind == REG_SZ || kind == REG_EXPAND_SZ)
+                {
+                    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                    let val = String::from_utf16_lossy(&buf[..len])
+                        .trim()
+                        .trim_matches('"')
+                        .to_string();
+                    if !val.is_empty() && Path::new(&val).is_file() {
+                        path_opt = Some(val);
+                    }
+                }
+            }
+            unsafe { RegCloseKey(hk) };
+            if path_opt.is_some() {
+                return path_opt;
+            }
+        }
+    }
+    None
 }
 
 fn find_browser_exe_for_token(tok: &str) -> Option<String> {
@@ -1181,6 +1661,12 @@ fn find_browser_exe_for_token(tok: &str) -> Option<String> {
             format!("{}\\Zen Browser\\zen.exe", local),
             format!("{}\\Twilight\\zen.exe", pf),
         ],
+        "phi" | "phibrowser" => vec![
+            format!("{}\\Phi Browser\\Phi.exe", pf),
+            format!("{}\\Phi Browser\\Phi.exe", pf86),
+            format!("{}\\Phi Browser\\Phi.exe", local),
+            format!("{}\\Programs\\Phi Browser\\Phi.exe", local),
+        ],
         "firefox" => vec![
             format!("{}\\Mozilla Firefox\\firefox.exe", pf),
             format!("{}\\Mozilla Firefox\\firefox.exe", pf86),
@@ -1195,43 +1681,64 @@ fn find_browser_exe_for_token(tok: &str) -> Option<String> {
         ],
         _ => Vec::new(),
     };
-    candidates
+    if let Some(found) = candidates
         .into_iter()
         .find(|p| !p.is_empty() && std::path::Path::new(p).is_file())
+    {
+        return Some(found);
+    }
+    match tok {
+        "phi" | "phibrowser" => read_app_paths_exe("Phi.exe"),
+        "chrome" => read_app_paths_exe("chrome.exe"),
+        "msedge" => read_app_paths_exe("msedge.exe"),
+        "firefox" => read_app_paths_exe("firefox.exe"),
+        "brave" => read_app_paths_exe("brave.exe"),
+        _ => None,
+    }
 }
 
 fn launch_specific_browser_with_url(tok: &str, full_url: &str) -> Option<isize> {
-    if let Some(exe) = find_browser_exe_for_token(tok) {
-        let mut cmd = Command::new(&exe);
-        cmd.arg(full_url);
-        if silent(&mut cmd).spawn().is_ok() {
+    let norm = normalize_browser_token(tok);
+    let match_tok = if norm.is_empty() { tok } else { norm.as_str() };
+    if let Some(exe) = find_browser_exe_for_token(match_tok) {
+        if spawn_browser_url_direct(&exe, match_tok, "", full_url) {
             for _ in 0..10 {
                 std::thread::sleep(Duration::from_millis(220));
-                let wins = unsafe { enum_visible_windows() };
-                if let Some(w) = wins.iter().find(|w| w.stem == tok || w.stem.contains(tok)) {
-                    win::focus_hwnd(w.hwnd);
+                let wins = unsafe { enum_visible_windows_detailed() };
+                if let Some(w) = wins
+                    .iter()
+                    .find(|w| !w.is_floating_or_popup && (w.stem == match_tok || w.stem.contains(match_tok)))
+                {
+                    focus_and_restore_hwnd(w.hwnd);
                     return Some(w.hwnd);
                 }
             }
         }
     }
-    let display_name = match tok {
+    let display_name = match match_tok {
         "chrome" => "Google Chrome",
         "msedge" => "Microsoft Edge",
         "zen" | "zenbrowser" => "Zen",
+        "phi" | "phibrowser" => "Phi Browser",
         "firefox" => "Firefox",
         "brave" => "Brave",
         "ardia" => "Ardia",
-        _ => tok,
+        _ => match_tok,
     };
-    if launch_app(tok, display_name) {
+    if launch_app(match_tok, display_name) {
         for _ in 0..10 {
             std::thread::sleep(Duration::from_millis(250));
-            let wins = unsafe { enum_visible_windows() };
-            if let Some(w) = wins.iter().find(|w| w.stem == tok || w.stem.contains(tok)) {
-                win::focus_hwnd(w.hwnd);
-                std::thread::sleep(Duration::from_millis(200));
-                let _ = navigate_tab_to_url_blocking(w.hwnd, full_url);
+            let wins = unsafe { enum_visible_windows_detailed() };
+            if let Some(w) = wins
+                .iter()
+                .find(|w| !w.is_floating_or_popup && (w.stem == match_tok || w.stem.contains(match_tok)))
+            {
+                focus_and_restore_hwnd(w.hwnd);
+                // Do not inject blind Ctrl+L typing into Phi Browser's floating command overlay.
+                if match_tok != "phi" {
+                    std::thread::sleep(Duration::from_millis(200));
+                    let _ = navigate_tab_to_url_blocking(w.hwnd, full_url);
+                }
                 return Some(w.hwnd);
             }
         }
@@ -1841,29 +2348,49 @@ fn select_site_tab_blocking(
 /// sent while that exact window is foreground. Never touches a chat input.
 pub(crate) fn navigate_tab_to_url_blocking(hwnd: isize, url: &str) -> bool {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic, ShowWindow, SW_RESTORE};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     if hwnd == 0 || url.is_empty() {
         return false;
     }
-    if unsafe { IsIconic(HWND(hwnd as *mut _)).as_bool() } {
-        unsafe {
-            let _ = ShowWindow(HWND(hwnd as *mut _), SW_RESTORE);
-        }
-        std::thread::sleep(Duration::from_millis(220));
-    }
-    win::focus_hwnd(hwnd);
+    let (stem, _) = unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid));
+        process_stem_and_path(pid)
+    };
+    let is_phi = stem == "phi";
+    focus_and_restore_hwnd(hwnd);
     std::thread::sleep(Duration::from_millis(140));
     unsafe {
-        if GetForegroundWindow().0 as isize != hwnd {
+        let fg_before = GetForegroundWindow().0 as isize;
+        let fg_ok_before = if is_phi {
+            same_process_hwnd(fg_before, hwnd)
+        } else {
+            fg_before == hwnd
+        };
+        if !fg_ok_before {
             return false;
         }
         if win::send_keys("ctrl+l").is_err() {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(90));
+        // Phi Browser opens a centered animated command/search overlay on Ctrl+L;
+        // wait longer and Ctrl+A so any stale text is replaced cleanly.
+        std::thread::sleep(Duration::from_millis(if is_phi { 220 } else { 90 }));
+        if is_phi {
+            let _ = win::send_keys("ctrl+a");
+            std::thread::sleep(Duration::from_millis(40));
+        }
         send_unicode_text(url);
-        std::thread::sleep(Duration::from_millis(70));
-        if GetForegroundWindow().0 as isize != hwnd {
+        std::thread::sleep(Duration::from_millis(if is_phi { 100 } else { 70 }));
+        let fg_after = GetForegroundWindow().0 as isize;
+        // Phi's floating command palette may live in an in-process owned HWND;
+        // allow same-process foreground so Enter submits instead of stranding the URL.
+        let fg_ok_after = if is_phi {
+            same_process_hwnd(fg_after, hwnd)
+        } else {
+            fg_after == hwnd
+        };
+        if !fg_ok_after {
             return false;
         }
         win::send_keys("enter").is_ok()
@@ -2492,10 +3019,10 @@ pub async fn open_url_in_browser(
         let target_tok = if !explicit_tok.is_empty() {
             explicit_tok
         } else {
-            let windows_list = unsafe { enum_visible_windows() };
+            let windows_list = unsafe { enum_visible_windows_detailed() };
             windows_list
                 .iter()
-                .find(|w| BROWSER_STEMS.contains(&w.stem.as_str()))
+                .find(|w| !w.is_floating_or_popup && is_browser_stem(&w.stem))
                 .map(|w| w.stem.clone())
                 .unwrap_or_default()
         };
@@ -2508,43 +3035,57 @@ pub async fn open_url_in_browser(
             strict_browser,
         );
         let border_hwnd = hwnd_opt.or_else(|| {
-            let wins = unsafe { enum_visible_windows() };
+            let wins = unsafe { enum_visible_windows_detailed() };
             wins.iter()
                 .find(|w| {
-                    (!target_tok.is_empty() && (w.stem == target_tok || w.stem.contains(&target_tok)))
-                        || (target_tok.is_empty() && BROWSER_STEMS.contains(&w.stem.as_str()))
+                    !w.is_floating_or_popup
+                        && ((!target_tok.is_empty()
+                            && (w.stem == target_tok || w.stem.contains(&target_tok)))
+                            || (target_tok.is_empty() && is_browser_stem(&w.stem)))
                 })
                 .map(|w| w.hwnd)
         });
         if let Some(h) = border_hwnd {
             if h != 0 {
-                if unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::IsIconic(
-                        windows::Win32::Foundation::HWND(h as *mut _),
-                    )
-                    .as_bool()
-                } {
-                    unsafe {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                            windows::Win32::Foundation::HWND(h as *mut _),
-                            windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                        );
-                    }
-                    win::focus_hwnd(h);
-                    std::thread::sleep(Duration::from_millis(240));
-                }
+                focus_and_restore_hwnd(h);
+                std::thread::sleep(Duration::from_millis(120));
             }
         }
         let (is_pure_root, _dom_kws, specific_kws) = parse_url_tab_info(&full_url);
         let mut did_navigate = false;
+        let mut final_reused = reused;
         if reused && navigate_existing && (!is_pure_root || !specific_kws.is_empty()) {
             if let Some(h) = border_hwnd {
-                did_navigate = navigate_tab_to_url_blocking(h, &full_url);
+                let (win_stem, win_exe) = unsafe {
+                    let mut pid = 0u32;
+                    windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                        windows::Win32::Foundation::HWND(h as *mut _),
+                        Some(&mut pid),
+                    );
+                    process_stem_and_path(pid)
+                };
+                if win_stem == "phi" || target_tok == "phi" {
+                    // Launch Phi URLs directly via --single-argument instead of Ctrl+L
+                    // so Phi's floating command/search overlay never stalls or catches stale text.
+                    let exe = if !win_exe.is_empty() {
+                        Some(win_exe)
+                    } else {
+                        find_browser_exe_for_token("phi")
+                    };
+                    if let Some(exe_path) = exe {
+                        if spawn_browser_url_direct(&exe_path, "phi", "", &full_url) {
+                            did_navigate = true;
+                            final_reused = false;
+                        }
+                    }
+                } else {
+                    did_navigate = navigate_tab_to_url_blocking(h, &full_url);
+                }
             }
         }
         json!({
             "ok": ok,
-            "reused": reused,
+            "reused": final_reused,
             "navigated": did_navigate,
             "browser": target_tok,
             "hwnd": border_hwnd,
@@ -2558,24 +3099,61 @@ pub async fn open_url_in_active_browser(raw_url: &str, reuse_domain: bool) -> Va
     open_url_in_browser(raw_url, None, reuse_domain, false).await
 }
 
+pub fn list_visible_windows_info() -> Vec<(isize, String, String)> {
+    let list = unsafe { enum_visible_windows_detailed() };
+    list.into_iter()
+        .filter(|w| !w.stem.eq_ignore_ascii_case("selabar"))
+        .map(|w| {
+            let label = if w.is_floating_or_popup {
+                format!("{} [PiP/floating]", w.title)
+            } else {
+                w.title
+            };
+            (w.hwnd, w.stem, label)
+        })
+        .collect()
+}
+
+pub fn parse_exact_hwnd_id(raw: &str) -> Option<isize> {
+    let t = raw.trim();
+    let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"))?;
+    let val = usize::from_str_radix(hex, 16).ok()?;
+    (val != 0).then_some(val as isize)
+}
+
+/// Finds and focuses an already-running visible window by exact `0x...` HWND ID (DeskDive pattern)
+/// or normalized stem/title query. Ranks normal top-level main windows (largest restored size,
+/// non-tool, non-owned, non-PiP, non-cloaked) strictly ahead of floating PiP/Meet mini-windows,
+/// and restores only iconic windows so maximized state is preserved.
+pub fn focus_running_window_by_query(query: &str) -> Option<(isize, String)> {
+    let list = unsafe { enum_visible_windows_detailed() };
+    if let Some(target_hwnd) = parse_exact_hwnd_id(query) {
+        if let Some(exact) = list.iter().find(|w| w.hwnd == target_hwnd) {
+            let _ = focus_and_restore_hwnd(exact.hwnd);
+            return Some((exact.hwnd, exact.title.clone()));
+        }
+        return None;
+    }
+    let best = pick_best_window_for_query(&list, query)?;
+    let hwnd = best.hwnd;
+    let title = best.title.clone();
+    let _ = focus_and_restore_hwnd(hwnd);
+    Some((hwnd, title))
+}
+
 pub async fn focus_window(hint: &str) -> Value {
-    let h = hint.trim().to_lowercase();
+    let h = hint.trim().to_string();
     if h.is_empty() {
         return json!({ "ok": false, "reason": "empty" });
     }
-    let ok = tokio::task::spawn_blocking(move || {
-        let list = unsafe { enum_visible_windows() };
-        if let Some(w) = list
-            .iter()
-            .find(|w| w.title.to_lowercase().contains(&h) || w.stem.contains(&h))
-        {
-            return win::focus_hwnd(w.hwnd);
-        }
-        false
-    })
-    .await
-    .unwrap_or(false);
-    json!({ "ok": ok })
+    let res = tokio::task::spawn_blocking(move || focus_running_window_by_query(&h))
+        .await
+        .ok()
+        .flatten();
+    match res {
+        Some((hwnd, title)) => json!({ "ok": true, "hwnd": hwnd, "title": title }),
+        None => json!({ "ok": false }),
+    }
 }
 
 pub async fn focus_media_app(app_id: &str) -> Value {
@@ -4076,11 +4654,31 @@ pub fn list_installed_apps(force_refresh: bool) -> Vec<InstalledApp> {
     }
 
     let mut apps = enumerate_apps_folder();
-    if apps.is_empty() {
-        apps = scan_start_menu_shortcuts();
-    }
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    apps.dedup_by(|a, b| a.id.eq_ignore_ascii_case(&b.id));
+    apps.extend(scan_start_menu_shortcuts());
+    apps.extend(scan_local_app_exes());
+
+    // Prefer concrete `.lnk` / `.exe` paths ahead of opaque AUMIDs when names match,
+    // and deduplicate by normalized (name, id) so Spotlight & open_app find portable/local apps too.
+    apps.sort_by(|a, b| {
+        let an = a.name.to_lowercase();
+        let bn = b.name.to_lowercase();
+        an.cmp(&bn)
+            .then_with(|| a.path.is_empty().cmp(&b.path.is_empty()))
+            .then_with(|| a.id.to_lowercase().cmp(&b.id.to_lowercase()))
+    });
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    apps.retain(|a| {
+        let id_k = a.id.to_lowercase();
+        if !seen_ids.insert(id_k) {
+            return false;
+        }
+        let name_k = a.name.trim().to_lowercase();
+        if !name_k.is_empty() && !seen_names.insert(name_k) {
+            return false;
+        }
+        true
+    });
 
     if let Ok(mut g) = cache.lock() {
         *g = apps.clone();
@@ -4189,10 +4787,251 @@ fn scan_start_menu_shortcuts() -> Vec<InstalledApp> {
                 .join("Programs"),
         );
     }
+    if let Ok(up) = std::env::var("USERPROFILE") {
+        roots.push(Path::new(&up).join("Desktop"));
+    }
+    if let Ok(pub_dir) = std::env::var("PUBLIC") {
+        roots.push(Path::new(&pub_dir).join("Desktop"));
+    }
     for root in roots {
         collect_lnk_recursive(&root, &mut out, 0);
     }
     out
+}
+
+/// Fast 1-level scan of common per-user & Program Files installation folders so portable/Electron
+/// desktop apps not registered in Windows `AppsFolder` (e.g., ZapFast, Phi Browser, Antigravity,
+/// Zen, Ardia, SelaBar) are always discoverable by `open_app` and Spotlight.
+fn scan_local_app_exes() -> Vec<InstalledApp> {
+    let mut out = Vec::new();
+    let mut roots = Vec::new();
+    if let Ok(lad) = std::env::var("LOCALAPPDATA") {
+        let lp = Path::new(&lad);
+        roots.push(lp.join("Programs"));
+        roots.push(lp.to_path_buf());
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        roots.push(Path::new(&pf).to_path_buf());
+    }
+    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        roots.push(Path::new(&pf86).to_path_buf());
+    }
+
+    let skip_dirs = [
+        "microsoft",
+        "windows",
+        "temp",
+        "packages",
+        "cache",
+        "caches",
+        "common files",
+        "windowsapps",
+        "nvidia corporation",
+        "intel",
+        "amd",
+        "crashdumps",
+        "squirreltemp",
+        "d3dscache",
+        "pip",
+        "npm",
+        "uv",
+    ];
+    let skip_exes = [
+        "uninstall",
+        "unins",
+        "update",
+        "updater",
+        "setup",
+        "installer",
+        "crashpad",
+        "crashreporter",
+        "helper",
+        "elevate",
+        "notification_helper",
+    ];
+
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let dir_name = dir
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let dir_low = dir_name.to_lowercase();
+            if dir_low.is_empty()
+                || dir_low.starts_with('.')
+                || skip_dirs.iter().any(|s| dir_low == *s)
+            {
+                continue;
+            }
+            let dir_norm: String = dir_low.chars().filter(|c| c.is_alphanumeric()).collect();
+            let Ok(sub_entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for sub in sub_entries.flatten() {
+                let p = sub.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let is_exe = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("exe"))
+                    .unwrap_or(false);
+                if !is_exe {
+                    continue;
+                }
+                let stem = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let stem_low = stem.to_lowercase();
+                if stem_low.is_empty() || skip_exes.iter().any(|bad| stem_low.contains(bad)) {
+                    continue;
+                }
+                let stem_norm: String = stem_low.chars().filter(|c| c.is_alphanumeric()).collect();
+                // Keep primary app executable matching its folder name (avoids noise helper exes).
+                let matches_dir = !dir_norm.is_empty()
+                    && !stem_norm.is_empty()
+                    && (stem_norm == dir_norm
+                        || dir_norm.contains(&stem_norm)
+                        || stem_norm.contains(&dir_norm));
+                if !matches_dir {
+                    continue;
+                }
+                let ps = p.to_string_lossy().to_string();
+                let display = if dir_name.len() >= stem.len() {
+                    dir_name.clone()
+                } else {
+                    stem.clone()
+                };
+                out.push(InstalledApp {
+                    id: ps.clone(),
+                    name: display,
+                    aumid: String::new(),
+                    path: ps,
+                    use_count: 0,
+                });
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Finds a running process executable (including apps minimized to the System Tray whose main
+/// window is hidden!) or a direct per-user executable matching any normalized query term.
+pub fn find_running_or_local_app_exe(terms: &[String]) -> Option<(String, String)> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let norm_terms: Vec<String> = terms
+        .iter()
+        .map(|t| {
+            t.chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+                .to_lowercase()
+        })
+        .filter(|s| s.len() >= 2)
+        .collect();
+    if norm_terms.is_empty() {
+        return None;
+    }
+
+    // 1. Check all running processes (catches single-instance tray-minimized apps like ZapFast!)
+    let mut fuzzy_proc: Option<(usize, String, String)> = None;
+    unsafe {
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut pe = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut pe).is_ok() {
+                loop {
+                    let nul = pe
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(pe.szExeFile.len());
+                    let exe_name = String::from_utf16_lossy(&pe.szExeFile[..nul]);
+                    let stem = exe_name
+                        .strip_suffix(".exe")
+                        .or_else(|| exe_name.strip_suffix(".EXE"))
+                        .unwrap_or(&exe_name);
+                    let stem_norm: String = stem
+                        .chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .collect::<String>()
+                        .to_lowercase();
+                    if norm_terms
+                        .iter()
+                        .any(|t| stem_norm == *t || (t.len() >= 4 && stem_norm.contains(t)))
+                    {
+                        let (_, full_path) = process_stem_and_path(pe.th32ProcessID);
+                        if !full_path.is_empty() && Path::new(&full_path).exists() {
+                            let _ = CloseHandle(snap);
+                            return Some((full_path, stem.to_string()));
+                        }
+                    } else if let Some(best_d) = norm_terms
+                        .iter()
+                        .filter_map(|t| crate::logic::intent::fuzzy_app_name_match(t, &stem_norm))
+                        .min()
+                    {
+                        if fuzzy_proc.as_ref().map(|(d, _, _)| best_d < *d).unwrap_or(true) {
+                            let (_, full_path) = process_stem_and_path(pe.th32ProcessID);
+                            if !full_path.is_empty() && Path::new(&full_path).exists() {
+                                fuzzy_proc = Some((best_d, full_path, stem.to_string()));
+                            }
+                        }
+                    }
+                    if Process32NextW(snap, &mut pe).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+    }
+    if let Some((_, full_path, stem)) = fuzzy_proc {
+        return Some((full_path, stem));
+    }
+
+    // 2. Fallback: direct scan of local app directories
+    let mut fuzzy_local: Option<(usize, String, String)> = None;
+    for app in scan_local_app_exes() {
+        let name_norm: String = app
+            .name
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase();
+        if norm_terms
+            .iter()
+            .any(|t| name_norm == *t || name_norm.starts_with(t) || name_norm.contains(t))
+        {
+            return Some((app.path, app.name));
+        }
+        if let Some(best_d) = norm_terms
+            .iter()
+            .filter_map(|t| crate::logic::intent::fuzzy_app_name_match(t, &name_norm))
+            .min()
+        {
+            if fuzzy_local.as_ref().map(|(d, _, _)| best_d < *d).unwrap_or(true) {
+                fuzzy_local = Some((best_d, app.path, app.name));
+            }
+        }
+    }
+    fuzzy_local.map(|(_, path, name)| (path, name))
 }
 
 fn collect_lnk_recursive(dir: &Path, out: &mut Vec<InstalledApp>, depth: usize) {
@@ -4231,48 +5070,227 @@ fn collect_lnk_recursive(dir: &Path, out: &mut Vec<InstalledApp>, depth: usize) 
     }
 }
 
+pub(crate) fn looks_like_aumid(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() || t.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if t.contains('!') || t.starts_with('{') {
+        return true;
+    }
+    // Reverse-DNS / Squirrel / packaged AUMIDs such as `me.paolino.zapfast` or `com.squirrel.Discord.Discord`,
+    // excluding bare `.exe`/`.lnk` filenames.
+    let low = t.to_ascii_lowercase();
+    if low.ends_with(".exe") || low.ends_with(".lnk") || low.ends_with(".bat") || low.ends_with(".cmd") {
+        return false;
+    }
+    t.split('.').filter(|seg| !seg.is_empty()).count() >= 2
+}
+
+pub fn resolve_builtin_windows_exe(key: &str) -> Option<&'static str> {
+    match key.trim().to_lowercase().as_str() {
+        "notepad" => Some("notepad.exe"),
+        "kalkulator" | "calc" | "calculator" => Some("calc.exe"),
+        "explorer" | "file explorer" => Some("explorer.exe"),
+        "paint" | "mspaint" => Some("mspaint.exe"),
+        "taskmgr" | "task manager" => Some("taskmgr.exe"),
+        "pengaturan" | "settings" => Some("ms-settings:"),
+        "cmd" | "command prompt" => Some("cmd.exe"),
+        "powershell" => Some("powershell.exe"),
+        "terminal" | "wt" | "windows terminal" => Some("wt.exe"),
+        _ => None,
+    }
+}
+
+/// Safely restores a hidden main application window (e.g., an app minimized to the Windows
+/// System Tray such as ZapFast) matching any normalized query term. Strictly requires a real
+/// top-level captioned window (`WS_CAPTION` + `WS_SYSMENU` + min/max box, non-tool, non-owned,
+/// non-empty non-IME title, normal rect >= 320x220) so invisible helper windows are never shown.
+pub fn restore_hidden_main_window_by_query(terms: &[String]) -> Option<(isize, String)> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowTextW,
+        GetWindowThreadProcessId, IsWindowVisible, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+        SW_SHOW, WINDOWPLACEMENT, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+        WS_SYSMENU,
+    };
+
+    let norm_terms: Vec<String> = terms
+        .iter()
+        .map(|t| {
+            t.chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+                .to_lowercase()
+        })
+        .filter(|s| s.len() >= 2)
+        .collect();
+    if norm_terms.is_empty() {
+        return None;
+    }
+
+    struct Ctx<'a> {
+        terms: &'a [String],
+        best: Option<(i32, i64, isize, String)>,
+    }
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if (ex_style & WS_EX_TOOLWINDOW.0 as i32) != 0 {
+            return BOOL(1);
+        }
+        if GetWindow(hwnd, GW_OWNER).map(|o| !o.0.is_null()).unwrap_or(false) {
+            return BOOL(1);
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let has_caption = (style & WS_CAPTION.0 as i32) == WS_CAPTION.0 as i32;
+        let has_sysmenu = (style & WS_SYSMENU.0 as i32) != 0;
+        let has_minmax = (style & (WS_MINIMIZEBOX.0 as i32 | WS_MAXIMIZEBOX.0 as i32)) != 0;
+        if !has_caption || !has_sysmenu || !has_minmax {
+            return BOOL(1);
+        }
+
+        let mut tbuf = [0u16; 256];
+        let tlen = GetWindowTextW(hwnd, &mut tbuf);
+        if tlen <= 0 {
+            return BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&tbuf[..tlen as usize]);
+        let title_low = title.trim().to_lowercase();
+        if title_low.is_empty()
+            || matches!(
+                title_low.as_str(),
+                "default ime" | "msctfime ui" | "gdi+ window" | "program manager"
+            )
+        {
+            return BOOL(1);
+        }
+
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let (nw, nh) = if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+            let r = wp.rcNormalPosition;
+            ((r.right - r.left).max(0), (r.bottom - r.top).max(0))
+        } else {
+            (0, 0)
+        };
+        if nw < 320 || nh < 220 {
+            return BOOL(1);
+        }
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let (stem, _) = process_stem_and_path(pid);
+        if stem.eq_ignore_ascii_case("selabar") || stem.eq_ignore_ascii_case("desknotch") {
+            return BOOL(1);
+        }
+        let stem_norm: String = stem
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase();
+        let title_norm: String = title_low.chars().filter(|c| c.is_alphanumeric()).collect();
+
+        let ctx = &mut *(lparam.0 as *mut Ctx<'_>);
+        let mut score = 0i32;
+        for t in ctx.terms {
+            if stem_norm == *t || title_norm == *t {
+                score = score.max(100);
+            } else if t.len() >= 3 && (stem_norm.starts_with(t) || title_norm.starts_with(t)) {
+                score = score.max(82);
+            } else if t.len() >= 4 && (stem_norm.contains(t) || title_norm.contains(t)) {
+                score = score.max(70);
+            } else if crate::logic::intent::fuzzy_app_name_match(t, &stem_norm).is_some()
+                || crate::logic::intent::fuzzy_app_name_match(t, &title_norm).is_some()
+            {
+                score = score.max(60);
+            }
+        }
+        if score > 0 {
+            let area = (nw as i64) * (nh as i64);
+            let replace = ctx
+                .best
+                .as_ref()
+                .map(|(bs, ba, _, _)| (score, area) > (*bs, *ba))
+                .unwrap_or(true);
+            if replace {
+                ctx.best = Some((score, area, hwnd.0 as isize, title));
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        terms: &norm_terms,
+        best: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx<'_> as isize));
+    }
+    let (_, _, hwnd_val, title) = ctx.best?;
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd_val as *mut _), SW_SHOW);
+    }
+    let _ = focus_and_restore_hwnd(hwnd_val);
+    Some((hwnd_val, title))
+}
+
 pub fn launch_app(target_id: &str, target_name: &str) -> bool {
     let tid = target_id.trim();
-    if tid.is_empty() {
+    let needle = target_name.trim().to_lowercase();
+    if tid.is_empty() && needle.is_empty() {
         return false;
     }
 
     // 1. Existing path (.lnk / .exe)
-    if Path::new(tid).exists() {
+    if !tid.is_empty() && Path::new(tid).exists() {
         return open_uri_via_shell(tid);
     }
 
-    // 2. Check if already running by name/stem
-    let needle = target_name.trim().to_lowercase();
-    let list = unsafe { enum_visible_windows() };
-    if !needle.is_empty() {
-        if let Some(w) = list
-            .iter()
-            .find(|w| w.stem == needle || w.title.to_lowercase().contains(&needle))
-        {
-            if win::focus_hwnd(w.hwnd) {
-                return true;
-            }
-        }
-    }
-
-    // 3. Launch via shell:AppsFolder\<aumid>
-    let uri = format!(r"shell:AppsFolder\{}", tid);
-    if open_uri_via_shell(&uri) {
+    // 2. Check if already running (ranking real main windows ahead of floating PiP/popups)
+    if !needle.is_empty() && focus_running_window_by_query(&needle).is_some() {
         return true;
     }
 
-    // 4. Fallback: match in cached Start Menu / AppsFolder list
+    // 3. Match in cached Start Menu / AppsFolder / local executables BEFORE trying shell:AppsFolder
+    // so concrete `.lnk`/`.exe` paths win and nonexistent plain names never hit ShellExecuteW's
+    // asynchronous `shell:AppsFolder\` false-positive success!
     let apps = list_installed_apps(false);
     if let Some(app) = apps.iter().find(|a| {
-        a.id.eq_ignore_ascii_case(tid)
-            || (!needle.is_empty() && a.name.to_lowercase().contains(&needle))
+        (!tid.is_empty() && (a.id.eq_ignore_ascii_case(tid) || a.aumid.eq_ignore_ascii_case(tid)))
+            || (!needle.is_empty() && a.name.to_lowercase() == needle)
     }) {
-        if !app.path.is_empty() {
+        if !app.path.is_empty() && Path::new(&app.path).exists() {
             return open_uri_via_shell(&app.path);
         }
         if !app.aumid.is_empty() {
             return open_uri_via_shell(&format!(r"shell:AppsFolder\{}", app.aumid));
+        }
+    }
+
+    // 4. Launch via shell:AppsFolder\<aumid> ONLY if `tid` actually looks like an AUMID
+    if looks_like_aumid(tid) {
+        let uri = format!(r"shell:AppsFolder\{}", tid);
+        if open_uri_via_shell(&uri) {
+            return true;
+        }
+    }
+
+    // 5. Substring fallback in cached Start Menu / AppsFolder list
+    if !needle.is_empty() {
+        if let Some(app) = apps.iter().find(|a| a.name.to_lowercase().contains(&needle)) {
+            if !app.path.is_empty() && Path::new(&app.path).exists() {
+                return open_uri_via_shell(&app.path);
+            }
+            if !app.aumid.is_empty() {
+                return open_uri_via_shell(&format!(r"shell:AppsFolder\{}", app.aumid));
+            }
         }
     }
     false
@@ -4286,20 +5304,7 @@ pub fn launch_spotlight_target(key: &str, app_id: Option<&str>, display_name: &s
         }
     }
     let k = key.trim().to_lowercase();
-    // Built-in Windows fast-path tools
-    let builtin: Option<&str> = match k.as_str() {
-        "notepad" => Some("notepad.exe"),
-        "kalkulator" | "calc" => Some("calc.exe"),
-        "explorer" => Some("explorer.exe"),
-        "paint" => Some("mspaint.exe"),
-        "taskmgr" => Some("taskmgr.exe"),
-        "pengaturan" | "settings" => Some("ms-settings:"),
-        "cmd" => Some("cmd.exe"),
-        "powershell" => Some("powershell.exe"),
-        "terminal" => Some("wt.exe"),
-        _ => None,
-    };
-    if let Some(target) = builtin {
+    if let Some(target) = resolve_builtin_windows_exe(&k) {
         if open_uri_via_shell(target) {
             return true;
         }
@@ -6815,5 +7820,200 @@ mod tests {
         assert!(got_docx.contains("Rust Developer"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_win_cand(
+        hwnd: isize,
+        stem: &str,
+        title: &str,
+        class_name: &str,
+        width: i32,
+        height: i32,
+        is_iconic: bool,
+        is_tool_window: bool,
+        is_owned: bool,
+        is_topmost: bool,
+        has_min_max_box: bool,
+    ) -> WindowCandidate {
+        let is_floating_or_popup = classify_floating_or_popup(
+            stem,
+            title,
+            width,
+            height,
+            is_tool_window,
+            is_owned,
+            is_topmost,
+            has_min_max_box,
+        );
+        WindowCandidate {
+            hwnd,
+            title: title.to_string(),
+            stem: stem.to_string(),
+            exe_path: String::new(),
+            class_name: class_name.to_string(),
+            width,
+            height,
+            is_iconic,
+            is_tool_window,
+            is_owned,
+            is_floating_or_popup,
+        }
+    }
+
+    #[test]
+    fn phi_main_window_beats_floating_meet_pip() {
+        // Exact live geometry observed on Phi Browser 0.12.0.39:
+        // floating Meet mini-window sits ahead in EnumWindows because of WS_EX_TOPMOST.
+        let meet_pip = make_win_cand(
+            0x6B0560,
+            "phi",
+            "Meet - jiy-ukzt-kbm",
+            "Chrome_WidgetWin_1",
+            378,
+            310,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        let main_phi = make_win_cand(
+            0x507EA,
+            "phi",
+            "Artificial Analysis",
+            "PhiClientShell",
+            1440,
+            900,
+            true, // minimized: rcNormalPosition gives real size
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(meet_pip.is_floating_or_popup);
+        assert!(!main_phi.is_floating_or_popup);
+
+        let mut list = vec![meet_pip.clone(), main_phi.clone()];
+        sort_windows_main_first(&mut list);
+        assert_eq!(list[0].hwnd, 0x507EA);
+        assert_eq!(list[1].hwnd, 0x6B0560);
+
+        let both = [meet_pip.clone(), main_phi.clone()];
+        for q in ["phi", "phi browser", "Phi Browser", "aplikasi phi browser", "phibrowser"] {
+            let picked = pick_best_window_for_query(&both, q)
+                .expect("should pick main Phi Browser window");
+            assert_eq!(picked.hwnd, 0x507EA, "query '{}' picked wrong hwnd", q);
+        }
+
+        // If ONLY Meet PiP is open, browser-launch queries must NOT claim PiP is Phi Browser.
+        let only_pip = [meet_pip];
+        assert!(pick_best_window_for_query(&only_pip, "phi browser").is_none());
+        assert!(pick_best_window_for_query(&only_pip, "phi").is_none());
+
+        // Explicit Meet title query can still focus the Meet mini-window.
+        let meet_picked = pick_best_window_for_query(&only_pip, "meet").unwrap();
+        assert_eq!(meet_picked.hwnd, 0x6B0560);
+    }
+
+    #[test]
+    fn window_ranking_filters_pip_tool_owned_and_prefers_largest_main() {
+        let pip_title = make_win_cand(1, "chrome", "Picture in picture", "Chrome_WidgetWin_1", 640, 360, false, false, false, false, true);
+        let pip_word = make_win_cand(2, "chrome", "Video PiP", "Chrome_WidgetWin_1", 580, 420, false, false, false, false, true);
+        let tool = make_win_cand(3, "chrome", "Tool overlay", "Chrome_WidgetWin_1", 800, 600, false, true, false, false, true);
+        let owned = make_win_cand(4, "chrome", "Owned dialog", "Chrome_WidgetWin_1", 800, 600, false, false, true, false, true);
+        let small_main = make_win_cand(5, "chrome", "Small Chrome", "Chrome_WidgetWin_1", 900, 650, false, false, false, false, true);
+        let big_main = make_win_cand(6, "chrome", "Big Chrome", "Chrome_WidgetWin_1", 1920, 1080, false, false, false, false, true);
+        let calc = make_win_cand(7, "calculatorapp", "Calculator", "ApplicationFrameWindow", 336, 541, false, false, false, false, true);
+
+        assert!(pip_title.is_floating_or_popup);
+        assert!(pip_word.is_floating_or_popup);
+        assert!(tool.is_floating_or_popup);
+        assert!(owned.is_floating_or_popup);
+        assert!(!small_main.is_floating_or_popup);
+        assert!(!big_main.is_floating_or_popup);
+        assert!(!calc.is_floating_or_popup);
+
+        // Non-PiP word containing "pip" substring ("pipeline") must NOT trigger PiP filter.
+        let pipeline = make_win_cand(8, "chrome", "CI Pipeline Status", "Chrome_WidgetWin_1", 1280, 800, false, false, false, false, true);
+        assert!(!pipeline.is_floating_or_popup);
+
+        let all = vec![pip_title, pip_word, tool, owned, small_main, big_main, calc];
+        assert_eq!(pick_best_window_for_query(&all, "chrome").unwrap().hwnd, 6);
+        assert_eq!(pick_best_window_for_query(&all, "calculator").unwrap().hwnd, 7);
+    }
+
+    #[test]
+    fn phi_browser_token_normalization_and_url_args() {
+        assert_eq!(normalize_browser_token("phi"), "phi");
+        assert_eq!(normalize_browser_token("Phi Browser"), "phi");
+        assert_eq!(normalize_browser_token("phibrowser"), "phi");
+        assert_eq!(normalize_browser_token(r"C:\Program Files\Phi Browser\Phi.exe"), "phi");
+        // Avoid false positives on unrelated words containing "phi".
+        assert_eq!(normalize_browser_token("dolphin"), "dolphin");
+        assert_eq!(normalize_browser_token("graphics"), "graphics");
+        assert!(is_browser_stem("phi"));
+
+        assert_eq!(
+            build_browser_url_args("phi", "", "https://www.youtube.com"),
+            vec!["--single-argument", "https://www.youtube.com"]
+        );
+        assert_eq!(
+            build_browser_url_args("chrome", "", "https://www.youtube.com"),
+            vec!["https://www.youtube.com"]
+        );
+        assert_eq!(
+            build_browser_url_args("zen", "myprof", "https://www.youtube.com"),
+            vec!["-profile", "myprof", "https://www.youtube.com"]
+        );
+        assert_eq!(parse_exact_hwnd_id("0x507ea"), Some(0x507ea));
+        assert_eq!(parse_exact_hwnd_id("0X1A2B"), Some(0x1a2b));
+        assert_eq!(parse_exact_hwnd_id("0x0"), None);
+        assert_eq!(parse_exact_hwnd_id("phi"), None);
+    }
+
+    #[test]
+    fn pick_best_window_matches_space_collapsed_and_fuzzy_app_names() {
+        let ag = make_win_cand(
+            10,
+            "Antigravity",
+            "Review Updated Project Code",
+            "Chrome_WidgetWin_1",
+            1600,
+            900,
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        let zf = make_win_cand(
+            11,
+            "zapfast",
+            "ZapFast",
+            "TauriWindow",
+            900,
+            640,
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        let list = vec![ag, zf];
+        assert_eq!(pick_best_window_for_query(&list, "antigravity").unwrap().hwnd, 10);
+        assert_eq!(pick_best_window_for_query(&list, "Anti Gravity").unwrap().hwnd, 10);
+        assert_eq!(pick_best_window_for_query(&list, "antigraviti").unwrap().hwnd, 10);
+        assert_eq!(pick_best_window_for_query(&list, "zap fast").unwrap().hwnd, 11);
+        assert_eq!(pick_best_window_for_query(&list, "zepfast").unwrap().hwnd, 11);
+
+        // AUMID detection prevents bogus plain strings from falsely succeeding via shell:AppsFolder\
+        assert!(looks_like_aumid("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+        assert!(looks_like_aumid(r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\notepad.exe"));
+        assert!(looks_like_aumid("me.paolino.zapfast"));
+        assert!(!looks_like_aumid("antigrafity"));
+        assert!(!looks_like_aumid("nonexistent app"));
+        assert!(!looks_like_aumid("zapfast.exe"));
+        assert_eq!(resolve_builtin_windows_exe("notepad"), Some("notepad.exe"));
+        assert_eq!(resolve_builtin_windows_exe("antigravity"), None);
     }
 }

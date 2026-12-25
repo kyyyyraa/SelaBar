@@ -224,6 +224,17 @@ fn event_dot_color(ev: &CalendarEvent) -> Color {
     if hex.starts_with('#') && hex.len() >= 7 {
         Color::from_hex(hex)
     } else if !ev.gcal_id.is_empty() {
+        Color::rgb(66, 133, 244) // Google Calendar Blue (#4285F4)
+    } else {
+        Color::rgb(3, 155, 229) // Google Calendar Peacock (#039BE5)
+    }
+}
+
+fn grid_event_dot_color(ev: &CalendarEvent) -> Color {
+    let hex = ev.calendar_color.trim();
+    if hex.starts_with('#') && hex.len() >= 7 {
+        Color::from_hex(hex)
+    } else if !ev.gcal_id.is_empty() {
         Color::rgb(245, 158, 11)
     } else {
         Color::rgb(56, 189, 248)
@@ -682,7 +693,7 @@ pub fn draw_calendar(
                 .iter()
                 .take(4)
                 .map(|ev| {
-                    let c = event_dot_color(ev);
+                    let c = grid_event_dot_color(ev);
                     if in_month || is_sel { c } else { c.with_alpha(0.35) }
                 })
                 .collect();
@@ -803,20 +814,16 @@ fn draw_agenda_list(
     } else {
         format_date_en_long(state.selected)
     };
-    let sel_is_sun = state.selected.weekday().num_days_from_monday() == 6;
+    let _sel_is_sun = state.selected.weekday().num_days_from_monday() == 6;
     let sel_holiday = holiday_for(state.selected);
     let sync_pad = if gcal_enabled { 28.0 } else { 0.0 };
     d2d.draw_text(
         &heading,
         Rect::new(right.x + 14.0, right.y + 10.0, right.w - 28.0 - sync_pad, 20.0),
         &TextStyle::default()
-            .size(12.0)
+            .size(12.2)
             .semibold()
-            .color(if sel_holiday.is_some() || sel_is_sun {
-                Color::rgb(252, 165, 165)
-            } else {
-                Color::white(0.94)
-            })
+            .color(Color::rgb(232, 234, 237)) // Crisp Google Dark mode heading (#E8EAED), never neon pink
             .vcenter()
             .ellipsis(),
     );
@@ -831,11 +838,11 @@ fn draw_agenda_list(
             IconId::Refresh,
             11.5,
             if state.syncing {
-                Color::rgb(125, 211, 252)
+                Color::rgb(138, 180, 248)
             } else {
-                Color::white(0.70)
+                Color::white(0.68)
             },
-            Color::white(0.09),
+            Color::white(0.08),
             Some(tr(is_id, "Sync Google Calendar", "Sinkronkan Google Calendar")),
             input,
         ) && !state.syncing
@@ -851,51 +858,65 @@ fn draw_agenda_list(
 
     let mut panel_y = right.y + 34.0;
     if gcal_enabled && !state.sync_ok && !state.sync_status.is_empty() {
-        let err_r = Rect::new(right.x + 12.0, panel_y, right.w - 24.0, 20.0);
-        d2d.fill_rounded_rect(err_r, 6.0, Color::rgba(245, 158, 11, 0.14));
-        d2d.stroke_rounded_rect(err_r, 6.0, 1.0, Color::rgba(245, 158, 11, 0.36));
+        let err_r = Rect::new(right.x + 12.0, panel_y, right.w - 24.0, 22.0);
+        // Calm Material dark warning chip (replaces harsh neon yellow)
+        d2d.fill_rounded_rect(err_r, 6.0, Color::rgba(255, 255, 255, 0.055));
+        d2d.stroke_rounded_rect(err_r, 6.0, 1.0, Color::rgba(253, 214, 99, 0.24));
+        d2d.fill_rounded_rect(
+            Rect::new(err_r.x + 1.5, err_r.y + 4.0, 3.0, err_r.h - 8.0),
+            1.5,
+            Color::rgb(253, 214, 99),
+        );
         d2d.draw_text(
             &state.sync_status,
-            err_r.inset(8.0, 0.0),
+            Rect::new(err_r.x + 10.0, err_r.y, err_r.w - 16.0, err_r.h),
             &TextStyle::default()
                 .size(9.6)
-                .semibold()
-                .color(Color::rgb(252, 211, 77))
+                .medium()
+                .color(Color::rgb(246, 210, 139))
                 .vcenter()
                 .ellipsis(),
         );
-        panel_y += 24.0;
+        panel_y += 26.0;
     }
     if let Some(h) = sel_holiday {
-        let banner_r = Rect::new(right.x + 12.0, panel_y, right.w - 24.0, 20.0);
-        let (bg, border, fg, prefix) = if h.is_cuti {
+        let banner_r = Rect::new(right.x + 12.0, panel_y, right.w - 24.0, 22.0);
+        // Official Google Calendar Holidays color: Basil Green (#0B8043 / #33B679)
+        let (bar_col, bg, border, fg, prefix) = if h.is_cuti {
             (
-                Color::rgba(251, 191, 36, 0.14),
-                Color::rgba(251, 191, 36, 0.36),
-                Color::rgb(253, 224, 71),
+                Color::rgb(3, 155, 229),
+                Color::rgba(3, 155, 229, 0.14),
+                Color::rgba(138, 180, 248, 0.22),
+                Color::rgb(210, 227, 252),
                 tr(is_id, "Collective Leave", "Cuti Bersama"),
             )
         } else {
             (
-                Color::rgba(248, 113, 113, 0.15),
-                Color::rgba(248, 113, 113, 0.38),
-                Color::rgb(252, 165, 165),
+                Color::rgb(51, 182, 121),
+                Color::rgba(11, 128, 67, 0.22),
+                Color::rgba(51, 182, 121, 0.28),
+                Color::rgb(206, 234, 214),
                 tr(is_id, "National Holiday", "Libur Nasional"),
             )
         };
         d2d.fill_rounded_rect(banner_r, 6.0, bg);
         d2d.stroke_rounded_rect(banner_r, 6.0, 1.0, border);
+        d2d.fill_rounded_rect(
+            Rect::new(banner_r.x + 1.5, banner_r.y + 4.0, 3.0, banner_r.h - 8.0),
+            1.5,
+            bar_col,
+        );
         d2d.draw_text(
             &format!("{} • {}", prefix, h.name),
-            banner_r.inset(8.0, 0.0),
+            Rect::new(banner_r.x + 10.0, banner_r.y, banner_r.w - 16.0, banner_r.h),
             &TextStyle::default()
                 .size(10.0)
-                .semibold()
+                .medium()
                 .color(fg)
                 .vcenter()
                 .ellipsis(),
         );
-        panel_y += 24.0;
+        panel_y += 26.0;
     }
 
     let add_r = Rect::new(right.x + 12.0, panel_y, right.w - 24.0, 26.0);
@@ -1012,15 +1033,15 @@ fn draw_agenda_list(
             };
             let pill_st = TextStyle::default()
                 .size(9.5)
-                .semibold()
-                .color(Color::rgb(251, 191, 36))
+                .medium()
+                .color(Color::rgb(174, 203, 250)) // Calm Google Calendar light blue (#AECBFA)
                 .center()
                 .vcenter()
                 .nowrap();
             let (tw, _) = d2d.measure_text(&time_label, 140.0, &pill_st);
             let pill_w = (tw + 12.0).clamp(42.0, 120.0);
             let pill = Rect::new(row.x + 15.0, row.center_y() - 9.0, pill_w, 18.0);
-            d2d.fill_rounded_rect(pill, 6.0, Color::rgba(251, 146, 60, 0.14));
+            d2d.fill_rounded_rect(pill, 6.0, Color::rgba(138, 180, 248, 0.12));
             d2d.draw_text(&time_label, pill, &pill_st);
 
             let meeting = system::detect_meeting_link(&ev.note)

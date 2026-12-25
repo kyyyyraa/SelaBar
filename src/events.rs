@@ -93,6 +93,7 @@ impl Default for AudioOutputSnapshot {
 #[derive(Debug, Clone, Default)]
 pub struct SmtcSessionInfo {
     pub source_app_id: String,
+    pub source_service: String,
     pub title: String,
     pub artist: String,
     pub album: String,
@@ -372,6 +373,49 @@ pub struct LrcResult {
     pub artist_name: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GuideAnnotation {
+    pub id: String,
+    pub label: String,
+    pub detail: String,
+    pub step_index: u32,
+    pub total_steps: u32,
+    pub rect: (i32, i32, i32, i32),
+    pub kind: String,
+    pub auto_advance_on_click: bool,
+    #[serde(default)]
+    pub points: Vec<(i32, i32)>,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default)]
+    pub persistent: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GpuReadinessInfo {
+    pub gpu_name: String,
+    pub vendor: String,
+    pub vram_mb: u64,
+    pub has_cuda_driver: bool,
+    pub suitable_for_dexter: bool,
+    pub recommended: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DexterStatusSnapshot {
+    pub gpu: GpuReadinessInfo,
+    pub model_installed: bool,
+    pub model_size_mb: f32,
+    #[serde(default)]
+    pub runtime_installed: bool,
+    #[serde(default)]
+    pub server_starting: bool,
+    pub server_reachable: bool,
+    pub server_model_label: String,
+    pub status_msg: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum UiEvent {
     PrivacyChanged(PrivacySnapshot),
@@ -403,10 +447,19 @@ pub enum UiEvent {
         error: String,
     },
     PhoneShareUpdated(PhoneShareSnapshot),
+    PhoneFileReceived {
+        filename: String,
+        path: String,
+    },
     LocalTtsDirPicked(String),
     RevealRequested,
     ScreenshotNew(String),
     SmtcNowPlaying(Option<SmtcSessionInfo>),
+    SmtcHdArtLoaded {
+        track_key: String,
+        bytes: Vec<u8>,
+        tint: Option<(u8, u8, u8)>,
+    },
     SmtcPosition {
         pos_ms: u64,
         playing: bool,
@@ -552,6 +605,30 @@ pub enum UiEvent {
     RequestRedraw,
     SetClickThrough(bool),
     CaptureStatus(String),
+    GuideOverlaySet(Vec<GuideAnnotation>),
+    GuideOverlayClear,
+    GuideStepCompleted {
+        id: String,
+        step_index: u32,
+    },
+    RealtimeLiveState {
+        active: bool,
+        provider: String,
+        status: String,
+        transcript: String,
+    },
+    DexterDownloadProgress {
+        stage: String,
+        downloaded_mb: f32,
+        total_mb: f32,
+        pct: f32,
+    },
+    DexterDownloadFinished {
+        ok: bool,
+        msg: String,
+    },
+    DexterStatusUpdated(DexterStatusSnapshot),
+    AiKillSwitchTriggered,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

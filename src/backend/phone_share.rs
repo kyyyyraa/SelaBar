@@ -951,6 +951,15 @@ async fn handle_client(sess: Arc<SessionInner>, mut stream: TcpStream, peer_addr
                 }
                 sess.touch();
                 sess.emit();
+                let saved_name = saved_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&safe_name)
+                    .to_string();
+                sess.ui.send(UiEvent::PhoneFileReceived {
+                    filename: saved_name,
+                    path: saved_str.clone(),
+                });
                 crate::backend::logfile::append(&format!("[phone_share] received {}", saved_str));
                 send_response(&mut stream, "200 OK", "application/json", &[], b"{\"ok\":true}").await;
             }

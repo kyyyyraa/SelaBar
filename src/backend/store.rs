@@ -128,6 +128,7 @@ impl StoreManager {
             ("gcalClientSecretSealed", "gcalClientSecret"),
             ("gcalAccessTokenSealed", "gcalAccessToken"),
             ("gcalRefreshTokenSealed", "gcalRefreshToken"),
+            ("dexterApiKeySealed", "dexterApiKey"),
         ] {
             let has_sealed = obj
                 .get(sealed_k)
@@ -260,6 +261,15 @@ impl StoreManager {
 
     pub fn write_openai_api_key(&self, ui: Option<&UiSender>, api_key: &str) -> bool {
         self.write_sealed_api_key(ui, "dnOpenaiKeySealed", "dnOpenaiKey", api_key)
+    }
+
+    /// Reads the stored Dexter server API key (DPAPI-sealed).
+    pub fn read_dexter_api_key(&self, ui: Option<&UiSender>) -> String {
+        self.read_sealed_api_key(ui, "dexterApiKeySealed", "dexterApiKey")
+    }
+
+    pub fn write_dexter_api_key(&self, ui: Option<&UiSender>, api_key: &str) -> bool {
+        self.write_sealed_api_key(ui, "dexterApiKeySealed", "dexterApiKey", api_key)
     }
 
     pub fn data_dir(&self) -> PathBuf {

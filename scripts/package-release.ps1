@@ -2,7 +2,7 @@
     [switch]$IncludeWhisper,
     [switch]$SkipBuild,
     [switch]$Offline,
-    [string]$Version = "0.3.3"
+    [string]$Version = "0.4.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -90,9 +90,14 @@ Suara Input Mikrofon / Live Voice AI (Whisper STT):
 - Pilih CPU (~190 MB) untuk laptop tanpa GPU NVIDIA atau CUDA (~882 MB) untuk GPU NVIDIA.
 - Paket runtime & model tersimpan di %APPDATA%\SelaBar\.
 
-AI Providers (Auto-Fallback):
-- Buka Settings -> General untuk mengisi Google Gemini (AI Studio API Key),
-  OpenAI-Compatible (Endpoint URL + API Key), dan/atau Local/Custom Router.
+AI Providers, Mode Baru & Teleprompter:
+- Buka Settings -> Asisten untuk mengatur Google Gemini (AI Studio API Key),
+  OpenAI-Compatible (Endpoint URL + API Key), Local/Custom Router, serta mode Dive
+  (eksekusi langsung di kursor asli ala DeskDive/Freefall) atau Adaptif (Vision + Guide).
+- Buka Settings -> Voice untuk memilih mesin suara Lokal (Whisper + TTS) atau
+  Realtime Duplex (Gemini Live / OpenAI Realtime + Hybrid) lengkap dengan Barge-in.
+- Buka tab Teleprompter di Notch/Island untuk menampilkan naskah tepat di bawah webcam,
+  lengkap dengan pil kontrol mengambang dan Mode Suara (gulir otomatis saat berbicara).
 - Jika satu provider terkena rate limit (429) atau error, SelaBar otomatis pindah ke provider lain.
 
 Hotkey Default:

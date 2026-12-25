@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 SelaBar/0.3.3";
+const WEB_UA: &str = concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 SelaBar/", env!("CARGO_PKG_VERSION"));
 const MAX_FETCH_BYTES: usize = 512 * 1024;
 const CACHE_TTL_SECS: u64 = 120;
 const CACHE_MAX_ENTRIES: usize = 64;

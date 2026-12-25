@@ -11,6 +11,7 @@ pub enum ActiveTab {
     Music,
     Calendar,
     Conversation,
+    Teleprompter,
     Notifs,
     Settings,
 }
@@ -24,6 +25,7 @@ impl ActiveTab {
             ActiveTab::Music => "music",
             ActiveTab::Calendar => "cal",
             ActiveTab::Conversation => "conversation",
+            ActiveTab::Teleprompter => "teleprompter",
             ActiveTab::Notifs => "notifTab",
             ActiveTab::Settings => "settings",
         }
@@ -37,6 +39,7 @@ impl ActiveTab {
             "music" | "media" => Some(ActiveTab::Music),
             "cal" | "calendar" => Some(ActiveTab::Calendar),
             "conversation" | "chat" | "ai" => Some(ActiveTab::Conversation),
+            "teleprompter" | "prompter" => Some(ActiveTab::Teleprompter),
             _ => None,
         }
     }
@@ -77,13 +80,14 @@ pub fn draw_top_bar(
         26.0,
     );
 
-    let all_tabs: [(ActiveTab, &str, IconId, &str); 6] = [
+    let all_tabs: [(ActiveTab, &str, IconId, &str); 7] = [
         (ActiveTab::Glance, "glance", IconId::Home, "Home"),
         (ActiveTab::Desk, "desk", IconId::Clock, "Focus & Tasks"),
         (ActiveTab::Files, "files", IconId::Folder, "Clipboard & Files"),
         (ActiveTab::Music, "music", IconId::Music, "Music & Lyrics"),
         (ActiveTab::Calendar, "cal", IconId::Calendar, "Calendar"),
         (ActiveTab::Conversation, "conversation", IconId::Chat, "Chat AI"),
+        (ActiveTab::Teleprompter, "teleprompter", IconId::Teleprompter, "Teleprompter"),
     ];
 
     let btn_w = if compact_bar { 23.0 } else { 26.0 };
@@ -318,16 +322,17 @@ pub fn draw_island_bottom_bar(
         );
     }
 
-    let all_tabs: [(ActiveTab, &str, IconId, &str); 6] = [
+    let all_tabs: [(ActiveTab, &str, IconId, &str); 7] = [
         (ActiveTab::Glance, "glance", IconId::Home, "Home"),
         (ActiveTab::Desk, "desk", IconId::Clock, "Focus & Tasks"),
         (ActiveTab::Files, "files", IconId::Folder, "Clipboard & Files"),
         (ActiveTab::Music, "music", IconId::Music, "Music & Lyrics"),
         (ActiveTab::Calendar, "cal", IconId::Calendar, "Calendar"),
         (ActiveTab::Conversation, "conversation", IconId::Chat, "Chat AI"),
+        (ActiveTab::Teleprompter, "teleprompter", IconId::Teleprompter, "Teleprompter"),
     ];
 
-    let mut visible_tabs: Vec<(ActiveTab, &str, IconId, &str)> = Vec::with_capacity(6);
+    let mut visible_tabs: Vec<(ActiveTab, &str, IconId, &str)> = Vec::with_capacity(7);
     for item in all_tabs {
         let hidden = item.1 != "glance"
             && hidden_views

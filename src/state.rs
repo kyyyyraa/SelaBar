@@ -86,6 +86,33 @@ fn default_bridge_port() -> u16 {
 fn default_gcal_calendar_id() -> String {
     "primary".to_string()
 }
+fn default_ai_control_mode() -> String {
+    "adaptive".to_string()
+}
+fn default_live_voice_engine() -> String {
+    "local".to_string()
+}
+fn default_realtime_provider() -> String {
+    "gemini".to_string()
+}
+fn default_realtime_model() -> String {
+    "gemini-2.5-flash-native-audio-preview-12-2025".to_string()
+}
+fn default_realtime_voice_name() -> String {
+    "Aoede".to_string()
+}
+fn default_dexter_server_url() -> String {
+    "ws://127.0.0.1:8765/ws".to_string()
+}
+fn default_teleprompter_script() -> String {
+    "Halo semuanya! Selamat datang di sesi hari ini.\n\nIni adalah Teleprompter SelaBar yang berada tepat di bawah kamera, sehingga kontak mata tetap natural menghadap audiens.\n\nAtur kecepatan gulir lewat pil di bawah, atau aktifkan Mode Suara agar teks berjalan otomatis saat Anda berbicara dan berhenti saat Anda diam.\n\nKlik Edit untuk menempel atau menulis naskah Anda sendiri.".to_string()
+}
+fn default_teleprompter_speed() -> f32 {
+    40.0
+}
+fn default_teleprompter_font_size() -> f32 {
+    20.0
+}
 
 fn de_i32_from_num<'de, D>(deserializer: D) -> Result<i32, D::Error>
 where
@@ -272,6 +299,50 @@ pub struct Settings {
     pub gcal_calendar_id: String,
     #[serde(default)]
     pub gcal_last_sync_ms: i64,
+    #[serde(default = "default_ai_control_mode")]
+    pub ai_control_mode: String,
+    #[serde(default = "default_false")]
+    pub dive_mode: bool,
+    #[serde(default = "default_true")]
+    pub ai_screen_stream_enabled: bool,
+    #[serde(default = "default_false")]
+    pub ai_private_window_mode: bool,
+    #[serde(default = "default_true")]
+    pub ai_streaming_actions: bool,
+    #[serde(default)]
+    pub ai_fast_decider_model: String,
+    #[serde(default = "default_live_voice_engine")]
+    pub live_voice_engine: String,
+    #[serde(default = "default_realtime_provider")]
+    pub realtime_provider: String,
+    #[serde(default = "default_realtime_model")]
+    pub realtime_model: String,
+    #[serde(default = "default_realtime_voice_name")]
+    pub realtime_voice_name: String,
+    #[serde(default = "default_true")]
+    pub realtime_send_screen: bool,
+    #[serde(default = "default_true")]
+    pub realtime_barge_in: bool,
+    #[serde(default = "default_true")]
+    pub realtime_use_router_executor: bool,
+    #[serde(default = "default_false")]
+    pub dexter_enabled: bool,
+    #[serde(default = "default_dexter_server_url")]
+    pub dexter_server_url: String,
+    #[serde(default)]
+    pub dexter_api_key_sealed: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dexter_api_key: String,
+    #[serde(default = "default_true")]
+    pub dexter_auto_start: bool,
+    #[serde(default = "default_teleprompter_script")]
+    pub teleprompter_script: String,
+    #[serde(default = "default_teleprompter_speed")]
+    pub teleprompter_speed: f32,
+    #[serde(default = "default_teleprompter_font_size")]
+    pub teleprompter_font_size: f32,
+    #[serde(default = "default_false")]
+    pub teleprompter_voice_mode: bool,
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
 }
@@ -360,6 +431,28 @@ impl Default for Settings {
             gcal_account_email: String::new(),
             gcal_calendar_id: default_gcal_calendar_id(),
             gcal_last_sync_ms: 0,
+            ai_control_mode: default_ai_control_mode(),
+            dive_mode: false,
+            ai_screen_stream_enabled: true,
+            ai_private_window_mode: false,
+            ai_streaming_actions: true,
+            ai_fast_decider_model: String::new(),
+            live_voice_engine: default_live_voice_engine(),
+            realtime_provider: default_realtime_provider(),
+            realtime_model: default_realtime_model(),
+            realtime_voice_name: default_realtime_voice_name(),
+            realtime_send_screen: true,
+            realtime_barge_in: true,
+            realtime_use_router_executor: true,
+            dexter_enabled: false,
+            dexter_server_url: default_dexter_server_url(),
+            dexter_api_key_sealed: String::new(),
+            dexter_api_key: String::new(),
+            dexter_auto_start: true,
+            teleprompter_script: default_teleprompter_script(),
+            teleprompter_speed: default_teleprompter_speed(),
+            teleprompter_font_size: default_teleprompter_font_size(),
+            teleprompter_voice_mode: false,
             extra: HashMap::new(),
         }
     }
@@ -525,6 +618,16 @@ impl Settings {
             && !dedup_cities.iter().any(|ex| ex.eq_ignore_ascii_case(&loc_clean))
         {
             dedup_cities.push(loc_clean);
+        }
+        if !self.teleprompter_speed.is_finite() || self.teleprompter_speed <= 0.0 {
+            self.teleprompter_speed = default_teleprompter_speed();
+        } else {
+            self.teleprompter_speed = self.teleprompter_speed.clamp(10.0, 160.0);
+        }
+        if !self.teleprompter_font_size.is_finite() || self.teleprompter_font_size <= 0.0 {
+            self.teleprompter_font_size = default_teleprompter_font_size();
+        } else {
+            self.teleprompter_font_size = self.teleprompter_font_size.clamp(14.0, 32.0);
         }
         self.weather_saved_cities = dedup_cities;
     }

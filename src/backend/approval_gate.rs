@@ -193,3 +193,189 @@ pub fn play_agent_chime() {
     ]);
     play_wav_async(wav);
 }
+
+/// Fast-path safety gate for streaming DSL desktop actions.
+/// Returns immediately for `SafeFastPath` or explicitly unrestricted access modes.
+#[allow(clippy::too_many_arguments)]
+pub async fn check_dsl_or_prompt(
+    gate: &ApprovalGate,
+    ui: &crate::events::UiSender,
+    verdict: &crate::logic::line_dsl::SafetyVerdict,
+    access_mode: &str,
+    source: &str,
+    title: &str,
+    detail: &str,
+    timeout_secs: u64,
+) -> bool {
+    let reason = match verdict {
+        crate::logic::line_dsl::SafetyVerdict::SafeFastPath => return true,
+        crate::logic::line_dsl::SafetyVerdict::CountdownConfirm { reason, .. } => reason,
+        crate::logic::line_dsl::SafetyVerdict::NeedsApproval { reason } => reason,
+    };
+
+    let mode = access_mode.trim().to_ascii_lowercase();
+    if matches!(mode.as_str(), "turbo" | "full" | "auto_all") {
+        return true;
+    }
+
+    let (id, rx) = gate.register();
+    play_approval_chime();
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    ui.send(crate::events::UiEvent::AiApprovalRequested(
+        crate::events::ApprovalRequest {
+            id: id.clone(),
+            tool: "desktop_action".to_string(),
+            source: source.to_string(),
+            kind: "approval".to_string(),
+            title: title.to_string(),
+            detail: format!("{}\nAlasan: {}", detail, reason),
+            cwd: String::new(),
+            ts,
+            options: vec![],
+            multi_select: false,
+        },
+    ));
+
+    await_decision(gate, id, rx, timeout_secs).await
+}
+
+/// Freefall-style on-screen Countdown Pill gate: shows the floating `[15] Action | Batal | Sekarang`
+/// pill right next to the target button on the persistent overlay instead of interrupting in the Notch!
+#[allow(clippy::too_many_arguments)]
+pub async fn check_dsl_with_overlay(
+    overlay: &crate::ui::guide_overlay::GuideOverlayController,
+    ui: &crate::events::UiSender,
+    verdict: &crate::logic::line_dsl::SafetyVerdict,
+    access_mode: &str,
+    target_xy: (i32, i32),
+    action_label: &str,
+) -> bool {
+    let mode = access_mode.trim().to_ascii_lowercase();
+    if matches!(mode.as_str(), "turbo" | "full" | "auto_all") {
+        return true;
+    }
+    let (label, secs, auto_confirm) = match verdict {
+        crate::logic::line_dsl::SafetyVerdict::SafeFastPath => return true,
+        crate::logic::line_dsl::SafetyVerdict::CountdownConfirm {
+            label,
+            secs,
+            auto_confirm,
+            ..
+        } => {
+            let lbl = if label.trim().is_empty() {
+                action_label.to_string()
+            } else {
+                label.clone()
+            };
+            (lbl, *secs, *auto_confirm)
+        }
+        crate::logic::line_dsl::SafetyVerdict::NeedsApproval { .. } => {
+            (action_label.to_string(), 20u32, false)
+        }
+    };
+
+    overlay.ensure_window_started(ui.clone());
+    play_approval_chime();
+    let rx = overlay.request_countdown_confirm(
+        target_xy.0,
+        target_xy.1,
+        label,
+        secs,
+        auto_confirm,
+    );
+    let wait_secs = (secs as u64).saturating_add(2);
+    match tokio::time::timeout(Duration::from_secs(wait_secs), rx).await {
+        Ok(Ok(allowed)) => allowed,
+        _ => {
+            overlay.resolve_pending_confirm(auto_confirm);
+            auto_confirm
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::{UiEvent, UiSender};
+    use crate::logic::line_dsl::SafetyVerdict;
+
+    #[tokio::test]
+    async fn dsl_safe_fast_path_and_unrestricted_bypass() {
+        let gate = ApprovalGate::new();
+        let (ui, rx) = UiSender::pair();
+
+        assert!(
+            check_dsl_or_prompt(
+                &gate,
+                &ui,
+                &SafetyVerdict::SafeFastPath,
+                "manual",
+                "test",
+                "Safe",
+                "Click Search",
+                5
+            )
+            .await
+        );
+        assert!(rx.try_recv().is_err());
+
+        let risky = SafetyVerdict::NeedsApproval {
+            reason: "Label berisiko".to_string(),
+        };
+        assert!(
+            check_dsl_or_prompt(&gate, &ui, &risky, "turbo", "test", "Risky", "Delete", 5).await
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn dsl_needs_approval_prompts_and_respects_decision() {
+        let gate = ApprovalGate::new();
+        let (ui, rx) = UiSender::pair();
+        let risky = SafetyVerdict::NeedsApproval {
+            reason: "Klik koordinat".to_string(),
+        };
+
+        let gate_bg = gate.clone();
+        let task = tokio::spawn(async move {
+            check_dsl_or_prompt(
+                &gate_bg,
+                &ui,
+                &risky,
+                "auto",
+                "selabar",
+                "Konfirmasi Aksi",
+                "click 100 200",
+                5,
+            )
+            .await
+        });
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(e) = rx.try_recv() {
+                    return e;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expected approval event");
+
+        match ev {
+            UiEvent::AiApprovalRequested(req) => {
+                assert_eq!(req.tool, "desktop_action");
+                assert!(req.detail.contains("Klik koordinat"));
+                assert!(gate.respond(&req.id, "allow"));
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
+
+        assert!(task.await.unwrap());
+    }
+}

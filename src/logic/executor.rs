@@ -5,13 +5,11 @@ use crate::events::{
     ApprovalRequest, PttMode, ScheduleProposal, StepProgress, UiEvent, UiSender, VoiceStepStatus,
 };
 use crate::logic::ask;
-use crate::logic::intent::{
-    app_search_terms, parse_local_action, web_url_for, Intent, TimeRef,
-};
+use crate::logic::intent::{parse_local_action, web_url_for, Intent, TimeRef};
 use crate::logic::router::{
-    agent_step, build_agent_system_prompt, clean_markdown, convo_recent_for_session,
-    convo_remember_in_session, get_session_interrupted, set_session_interrupted,
-    summarize_tool_result, ActionPlan, PlanStep, RouterSurface,
+    agent_step, build_agent_system_prompt, build_dive_system_prompt, clean_markdown,
+    convo_recent_for_session, convo_remember_in_session, get_session_interrupted,
+    set_session_interrupted, summarize_tool_result, ActionPlan, PlanStep, RouterSurface,
 };
 use crate::state::{
     now_unix_ms, CalendarEvent, ClipboardEntry, FileHit, InterruptedCheckpoint, InterruptedStep,
@@ -25,8 +23,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const MAX_STEPS: usize = 30;
-const STEP_DELAY_MS: u64 = 250;
+const MAX_STEPS: usize = 60;
+const STEP_DELAY_MS: u64 = 180;
 
 static LAST_SITE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 fn last_site_slot() -> &'static Mutex<Option<String>> {
@@ -39,9 +37,16 @@ fn set_last_site(site: Option<String>) {
 }
 
 pub const TOOLS: &[(&str, &str, &str)] = &[
+    ("open_app", "{\"app\":\"string\"}", "fokuskan aplikasi yang sudah terbuka (termasuk yang diminimize ke tray) atau luncurkan jika belum terbuka (misal zapfast, phi, chrome, vscode, antigravity, discord, spotify)"),
+    ("list_windows", "{}", "lihat daftar semua jendela aplikasi yang sedang terbuka di Windows"),
+    ("focus_window", "{\"target\":\"string\"}", "fokuskan dan pulihkan jendela aplikasi yang sudah terbuka"),
+    ("screen_inspect", "{\"max_items\":\"number?\"}", "inspeksi layar aktif: jendela terbuka + tabel elemen UI (#1, #2, ...) via UIA"),
+    ("desktop_action", "{\"action\":\"click|double_click|right_click|hover|press|type|focus|scroll|drag|maximize|minimize|restore|zoom_in|zoom_out|zoom_reset|next_tab|prev_tab|new_tab|close_tab|back|forward|reload|find|key|wait|batch\",\"norm_x\":\"number?\",\"norm_y\":\"number?\",\"to_norm_x\":\"number?\",\"to_norm_y\":\"number?\",\"target\":\"string?\",\"elem_id\":\"number?\",\"text\":\"string?\",\"clear\":\"boolean?\",\"submit\":\"boolean?\",\"x\":\"number?\",\"y\":\"number?\",\"to_x\":\"number?\",\"to_y\":\"number?\",\"dir\":\"up|down|left|right?\",\"amount\":\"number?\",\"key\":\"string?\",\"actions\":\"array?\"}", "aksi UI desktop utama Vision-First (pakai norm_x/norm_y 0..1000 dari screenshot atau target via Dexter-1 CUDA; pakai action=hover untuk membuka submenu dropdown/effort; pada action=type dukung clear=true dan submit=true untuk klik+hapus+ketik+Enter dalam 1 langkah)"),
+    ("dexter_point", "{\"target\":\"string\",\"act\":\"boolean?\"}", "cari koordinat visual target via Dexter-1 CUDA / Vision Cloud"),
+    ("draw_guide", "{\"target\":\"string?\",\"norm_x\":\"number?\",\"norm_y\":\"number?\",\"x\":\"number?\",\"y\":\"number?\",\"w\":\"number?\",\"h\":\"number?\",\"points\":\"array?\",\"label\":\"string?\",\"detail\":\"string?\",\"kind\":\"rect|circle|pulse|arrow|underline|freehand|text?\",\"color\":\"sky|amber|emerald|rose|white?\",\"append\":\"boolean?\",\"persistent\":\"boolean?\",\"step_index\":\"number?\",\"total_steps\":\"number?\",\"auto_advance_on_click\":\"boolean?\"}", "gambar coretan/sorotan panduan click-through di layar tanpa mengklik"),
+    ("clear_guide", "{}", "hapus semua coretan dan sorotan panduan di layar"),
     ("diagnose_system", "{}", "cek pemakaian CPU, RAM, disk, dan proses paling boros memori di laptop"),
-    ("open_app", "{\"app\":\"string\"}", "luncurkan atau fokuskan aplikasi desktop"),
-    ("open_tab", "{\"site\":\"string\",\"url\":\"string?\",\"browser\":\"string?\"}", "buka atau pakai ulang tab browser (opsional pilih browser chrome/zen/edge/firefox)"),
+    ("open_tab", "{\"site\":\"string\",\"url\":\"string?\",\"browser\":\"string?\"}", "buka atau pakai ulang tab browser (opsional pilih browser phi/chrome/zen/edge/firefox)"),
     ("volume", "{\"level\":\"number?\",\"delta\":\"number?\"}", "atur volume 0-100 atau ubah relatif"),
     ("media", "{\"action\":\"play-pause|next|previous\"}", "kontrol pemutar media"),
     ("youtube", "{\"query\":\"string\",\"browser\":\"string?\"}", "cari video di YouTube di browser target/aktif"),
@@ -76,7 +81,7 @@ pub const TOOLS: &[(&str, &str, &str)] = &[
     ("browser_act", "{\"action\":\"skip_ad|click|type|key|scroll|navigate|batch\",\"browser\":\"string?\",\"target\":\"string?\",\"text\":\"string?\",\"key\":\"string?\",\"clear\":\"boolean?\",\"amount\":\"number?\",\"snapshot_after\":\"boolean?\",\"actions\":\"array?\"}", "jalankan satu atau batch aksi di browser (skip iklan, klik, ketik, scroll mouse, atau batch multi-isian + snapshot_after)"),
     ("desktop_snapshot", "{\"app\":\"string?\",\"query\":\"string?\"}", "baca elemen UI aplikasi desktop di luar browser"),
     ("desktop_act", "{\"action\":\"click|type|key|focus\",\"app\":\"string?\",\"target\":\"string?\",\"text\":\"string?\",\"key\":\"string?\"}", "klik, ketik, atau kirim shortcut ke aplikasi desktop di luar browser"),
-    ("shell", "{\"cmd\":\"string\"}", "jalankan perintah PowerShell Windows di laptop"),
+    ("shell", "{\"cmd\":\"string\"}", "jalankan perintah PowerShell Windows di laptop (JANGAN dipakai untuk membuka app atau kontrol UI)"),
 ];
 
 fn set_voice_ui(svc: &BackendServices, status: &str, text: &str, steps: Option<Vec<VoiceStepStatus>>) {
@@ -134,7 +139,7 @@ fn say_if_enabled(svc: &BackendServices, silent: bool, text: &str) {
         return;
     }
     let s = svc.store.get_settings();
-    if s.dn_voice_enabled {
+    if s.dn_voice_enabled && !s.dive_mode {
         let _ = svc.voice.speak(text);
     }
 }
@@ -149,7 +154,7 @@ fn say_if_enabled_cancellable(
         return;
     }
     let s = svc.store.get_settings();
-    if s.dn_voice_enabled && !is_cancelled(cancel) {
+    if s.dn_voice_enabled && !s.dive_mode && !is_cancelled(cancel) {
         let _ = svc.voice.speak(text);
     }
 }
@@ -389,6 +394,26 @@ fn friendly_step_label(step: &PlanStep) -> String {
             };
             format!("desktop_act {} \"{}\"", act, lbl)
         }
+        "list_windows" => "list_windows".to_string(),
+        "focus_window" => format!("focus_window \"{}\"", g("target")),
+        "screen_inspect" => "screen_inspect".to_string(),
+        "desktop_action" => {
+            let act = g("action");
+            let tgt = g("target");
+            if tgt.is_empty() {
+                format!("desktop_action {}", act)
+            } else {
+                format!("desktop_action {} \"{}\"", act, tgt)
+            }
+        }
+        "draw_guide" => format!(
+            "draw_guide {}",
+            if !g("label").is_empty() { g("label") } else { g("target") }
+        ),
+        "clear_guide" => "clear_guide".to_string(),
+        "inspect_ui_table" => "inspect_ui_table".to_string(),
+        "background_act" => format!("background_act {}", g("action")),
+        "dexter_point" => format!("dexter_point \"{}\"", g("target")),
         "shell" => g("cmd").trim().to_string(),
         _ => step.tool.clone(),
     }
@@ -620,6 +645,8 @@ fn is_safe_shell_pipeline(cmd: &str) -> bool {
         "write-output",
         "where.exe",
         "findstr",
+        "select-string",
+        "sls",
         "type ",
         "cat ",
         "gc",
@@ -663,7 +690,7 @@ fn is_safe_shell_pipeline(cmd: &str) -> bool {
             }
             if matches!(
                 *p,
-                "dir" | "ls" | "ver" | "gci" | "gc" | "ft" | "fl" | "whoami" | "hostname"
+                "dir" | "ls" | "ver" | "gci" | "gc" | "ft" | "fl" | "sls" | "whoami" | "hostname"
             ) {
                 stage.len() == p.len()
                     || stage[p.len()..].starts_with(|c: char| {
@@ -699,6 +726,351 @@ pub fn is_read_only_shell(cmd: &str) -> bool {
     parts.into_iter().all(is_safe_shell_pipeline)
 }
 
+fn is_powershell_ui_hack(cmd: &str) -> bool {
+    let low = cmd.to_ascii_lowercase();
+    // Always reject direct COM / .NET GUI & UI-automation hacks regardless of sub-method.
+    if [
+        "wscript.shell",
+        "system.windows.forms",
+        "system.windows.automation",
+        "uiautomationclient",
+        "uiautomationtypes",
+        "[windows.forms",
+        ".appactivate(",
+        ".sendkeys(",
+        ".sendwait(",
+        "sendwait(",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+    {
+        return true;
+    }
+
+    let has_inline_net = low.contains("add-type")
+        || low.contains("using system")
+        || low.contains("dllimport");
+    if !has_inline_net {
+        return false;
+    }
+    [
+        "user32",
+        "setforegroundwindow",
+        "showwindow",
+        "switchtothiswindow",
+        "bringwindowtotop",
+        "setactivewindow",
+        "mouse_event",
+        "keybd_event",
+        "sendinput",
+        "sendkeys",
+        "setcursorpos",
+        "getcursorpos",
+        "enumwindows",
+        "findwindow",
+        "getforegroundwindow",
+        "getwindowrect",
+        "postmessage",
+        "sendmessage",
+        "windows.forms",
+        "drawing.graphics",
+        "drawing.bitmap",
+        "copyfromscreen",
+        "getdc",
+        "bitblt",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+/// Detects shell commands attempting to inspect or read inside browser installation OR browser
+/// user-data/profile directories (e.g. `C:\Program Files\Phi Browser\resources`,
+/// `$env:LOCALAPPDATA\Google\Chrome\User Data\Local State`, Chrome, Edge, Firefox, Zen, Brave, `app.asar`).
+pub(crate) fn is_browser_install_probe(cmd: &str) -> bool {
+    let norm = cmd.to_ascii_lowercase().replace('/', "\\");
+    const INSTALL_OR_PROFILE_DIRS: &[&str] = &[
+        "program files\\phi browser",
+        "program files (x86)\\phi browser",
+        "\\programs\\phi browser",
+        "program files\\google\\chrome",
+        "program files (x86)\\google\\chrome",
+        "\\google\\chrome\\application",
+        "\\google\\chrome\\user data",
+        "\\google\\chrome\\local state",
+        "program files\\microsoft\\edge",
+        "program files (x86)\\microsoft\\edge",
+        "\\microsoft\\edge\\application",
+        "\\microsoft\\edge\\user data",
+        "program files\\mozilla firefox",
+        "program files (x86)\\mozilla firefox",
+        "\\mozilla\\firefox\\profiles",
+        "program files\\zen browser",
+        "program files (x86)\\zen browser",
+        "\\programs\\zen browser",
+        "\\zen\\profiles",
+        "\\phi browser\\user data",
+        "program files\\bravesoftware\\brave-browser",
+        "program files (x86)\\bravesoftware\\brave-browser",
+        "\\bravesoftware\\brave-browser\\user data",
+        "program files\\vivaldi",
+        "\\vivaldi\\user data",
+        "program files\\opera",
+        "\\programs\\opera",
+        "\\opera software\\",
+    ];
+    if INSTALL_OR_PROFILE_DIRS.iter().any(|p| norm.contains(p)) {
+        return true;
+    }
+    let mentions_env_prog = norm.contains("programfiles");
+    let mentions_env_appdata = norm.contains("localappdata")
+        || norm.contains("appdata\\local")
+        || norm.contains("appdata\\roaming")
+        || norm.contains("$env:appdata");
+    let mentions_browser = [
+        "phi browser",
+        "phi.exe",
+        "google\\chrome",
+        "microsoft\\edge",
+        "mozilla firefox",
+        "mozilla\\firefox",
+        "zen browser",
+        "brave-browser",
+        "bravesoftware",
+        "vivaldi",
+        "opera",
+    ]
+    .iter()
+    .any(|b| norm.contains(b));
+    let mentions_browser_parent_in_appdata = mentions_env_appdata
+        && [
+            "\\google",
+            "\\mozilla",
+            "\\zen",
+            "\\phi",
+            "\\brave",
+            "\\vivaldi",
+            "\\opera",
+            "\\chrome",
+            "\\edge",
+        ]
+        .iter()
+        .any(|p| norm.contains(p));
+    let mentions_profile_cli_flag = (norm.contains("--profile-directory")
+        || norm.contains("--user-data-dir")
+        || norm.contains("-profilemanager"))
+        && [
+            "chrome", "msedge", "edge", "firefox", "brave", "phi", "zen", "vivaldi", "opera",
+        ]
+        .iter()
+        .any(|b| norm.contains(b));
+    let mentions_bundle_or_profile = norm.contains("app.asar")
+        || norm.contains("\\resources")
+        || norm.contains("local state")
+        || norm.contains("user data")
+        || norm.contains("profiles.ini");
+    (mentions_env_prog && mentions_browser)
+        || (mentions_env_appdata && mentions_browser)
+        || mentions_browser_parent_in_appdata
+        || mentions_profile_cli_flag
+        || (mentions_browser && mentions_bundle_or_profile)
+}
+
+/// Returns true only when the user's utterance explicitly requests filesystem/folder/file,
+/// download, package install, coding/build, or terminal/system-admin operations that genuinely
+/// justify running PowerShell in Live Voice mode.
+pub(crate) fn prompt_explicitly_needs_shell(user_text: &str) -> bool {
+    let low = user_text.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    if low.contains(":\\") || low.contains(":/") {
+        return true;
+    }
+    const EXPLICIT_TERMINAL_TOOLS: &[&str] = &[
+        "powershell",
+        "terminal",
+        "command prompt",
+        "cmd",
+        "winget",
+        "choco",
+        "scoop",
+        "pip ",
+        "npm ",
+        "pnpm ",
+        "yarn ",
+        "cargo ",
+        "git ",
+        "python ",
+        "node ",
+        "docker",
+    ];
+    let names_terminal_tool = EXPLICIT_TERMINAL_TOOLS.iter().any(|c| low.contains(c));
+    if names_terminal_tool {
+        return true;
+    }
+
+    // Pure UI clicks/taps/browser-tab navigation (e.g. "klik tombol download", "klik download di kanan atas",
+    // "klik install", "buka tab download di chrome") must ALWAYS stay Vision-First without PowerShell.
+    let looks_ui_click_or_tab = [
+        "klik ",
+        "click ",
+        "pencet ",
+        "tekan ",
+        "tap ",
+        "tab download",
+        "halaman download",
+        "menu download",
+        "tombol download",
+        "button download",
+        "link download",
+        "ikon download",
+        "tombol install",
+        "button install",
+        "tombol instal",
+    ]
+    .iter()
+    .any(|p| low.contains(p));
+    if looks_ui_click_or_tab
+        && !low.contains("folder")
+        && !low.contains("direktori")
+        && !low.contains("directory")
+    {
+        return false;
+    }
+
+    const EXPLICIT_SHELL_CUES: &[&str] = &[
+        "folder",
+        "direktori",
+        "directory",
+        "folder desktop",
+        "di folder desktop",
+        "file di desktop",
+        "cari di desktop",
+        "isi desktop",
+        "simpan ke desktop",
+        "ke folder desktop",
+        "download file",
+        "downloads",
+        "unduh file",
+        "unduh dari",
+        "download dari",
+        "download video",
+        "download lagu",
+        "download pdf",
+        "download gambar",
+        "tolong download",
+        "coba download",
+        "tolong unduh",
+        "coba unduh",
+        "cari di download",
+        "di download",
+        "ke download",
+        "dokumen",
+        "documents",
+        "drive ",
+        "partisi",
+        "cek disk",
+        "ruang disk",
+        "kapasitas disk",
+        "disk space",
+        "disk usage",
+        "disk c",
+        "disk d",
+        "salin file",
+        "copy file",
+        "pindahkan file",
+        "pindahin file",
+        "move file",
+        "rename ",
+        "ganti nama file",
+        "zip",
+        "unzip",
+        "ekstrak",
+        "extract",
+        "kompres",
+        "buat file",
+        "bikin file",
+        "create file",
+        "buat folder",
+        "bikin folder",
+        "create folder",
+        "hapus file",
+        "delete file",
+        "hapus folder",
+        "delete folder",
+        "cari file",
+        "find file",
+        "search file",
+        "cari folder",
+        "find folder",
+        "search folder",
+        "isi folder",
+        "daftar folder",
+        "list folder",
+        "buka folder",
+        "open folder",
+        "ukuran folder",
+        "shell",
+        "script",
+        "skrip",
+        "jalankan perintah",
+        "run command",
+        "run script",
+        "install ",
+        "instal ",
+        "uninstall",
+        "compile",
+        "build ",
+        "kill ",
+        "matikan proses",
+        "kill process",
+        "restart laptop",
+        "restart komputer",
+        "restart pc",
+        "restart windows",
+        "restart service",
+        "shutdown",
+        "hibernate",
+        "ip address",
+        "cek ip",
+        "check ip",
+        "ping ",
+        "port ",
+        "netstat",
+        "registry",
+        "regedit",
+        "environment variable",
+    ];
+    EXPLICIT_SHELL_CUES.iter().any(|c| low.contains(c))
+}
+
+/// Enforces minimal PowerShell usage during Live Voice (Hybrid & Native):
+/// blocks browser profile/install probes always, and blocks arbitrary `shell` invocations in Live
+/// mode when the user is asking for UI clicks, profile selection, app/tab navigation, or general
+/// screen actions without explicitly requesting folder/file/download/install/terminal tasks.
+pub(crate) fn should_block_shell_in_live_voice(
+    live_voice: bool,
+    user_text: &str,
+    cmd: &str,
+) -> Option<&'static str> {
+    if is_powershell_ui_hack(cmd) {
+        return Some(
+            "DITOLAK: Jangan gunakan PowerShell Add-Type / using System / user32 untuk kontrol UI. Gunakan desktop_action, open_app, focus_window, atau draw_guide.",
+        );
+    }
+    if is_browser_install_probe(cmd) {
+        return Some(
+            "DITOLAK: Jangan mengakses folder instalasi, $env:LOCALAPPDATA, User Data, atau Local State browser lewat PowerShell. Kartu profil dan UI browser sudah terlihat di screenshot — langsung klik dengan desktop_action(action=\"click\", norm_x=..., norm_y=...) atau target!",
+        );
+    }
+    if live_voice && !prompt_explicitly_needs_shell(user_text) {
+        return Some(
+            "DITOLAK (Aturan Mode Live): Penggunaan PowerShell diminimalkan di mode Live kecuali pengguna secara eksplisit menyuruh cari/kelola folder, download, install, atau perintah terminal. Lihat screenshot layar terbaru lalu langsung gunakan desktop_action(action=\"click\", norm_x=..., norm_y=... / target=...), open_app, focus_window, atau open_tab!",
+        );
+    }
+    None
+}
+
 fn is_destructive_shortcut(key: &str) -> bool {
     let kl = key.trim().to_lowercase();
     matches!(
@@ -712,7 +1084,7 @@ pub(crate) fn step_needs_approval(step: &PlanStep, access_mode: &str) -> Option<
     let important = match step.tool.as_str() {
         "shell" => {
             let cmd = g("cmd");
-            if is_read_only_shell(cmd) {
+            if is_read_only_shell(cmd) || is_powershell_ui_hack(cmd) || is_browser_install_probe(cmd) {
                 None
             } else {
                 Some(("Perlu izin Anda".to_string(), cmd.to_string()))
@@ -767,7 +1139,14 @@ pub(crate) fn step_needs_approval(step: &PlanStep, access_mode: &str) -> Option<
         "currency_rate" | "rate_usd_idr" => {
             Some(("Cek kurs mata uang".to_string(), friendly_step_label(step)))
         }
-        "shell" => Some(("Jalankan perintah".to_string(), g("cmd").to_string())),
+        "shell" => {
+            let cmd = g("cmd");
+            if is_powershell_ui_hack(cmd) || is_browser_install_probe(cmd) {
+                None
+            } else {
+                Some(("Jalankan perintah".to_string(), cmd.to_string()))
+            }
+        }
         "open_app" | "open_tab" | "youtube" | "youtube_play" | "spotify" | "search_file"
         | "read_file" | "shelf_add" | "diagnose_system" | "browser_snapshot" | "browser_act"
         | "desktop_snapshot" | "desktop_act" | "type_text" | "press_key" | "volume" | "media"
@@ -775,7 +1154,9 @@ pub(crate) fn step_needs_approval(step: &PlanStep, access_mode: &str) -> Option<
         | "reminder_add" | "memory_save" | "memory_delete" => {
             Some(("Izinkan aksi AI?".to_string(), friendly_step_label(step)))
         }
-        "calendar_list" | "todo_list" | "notifs_list" | "memory_list" => None,
+        "calendar_list" | "todo_list" | "notifs_list" | "memory_list" | "list_windows"
+        | "focus_window" | "screen_inspect" | "draw_guide" | "clear_guide" | "inspect_ui_table"
+        | "desktop_action" | "background_act" | "dexter_point" => None,
         "selabar_integration"
             if matches!(g("action"), "status" | "open_settings") =>
         {
@@ -829,40 +1210,170 @@ async fn execute_tool_ext(
 
     match tool {
         "diagnose_system" => Ok(ask::slow_answer().await),
+        "list_windows" => {
+            let wins = tokio::task::spawn_blocking(system::list_visible_windows_info)
+                .await
+                .unwrap_or_default();
+            if wins.is_empty() {
+                return Ok("Tidak ada jendela aplikasi terbuka.".to_string());
+            }
+            let lines: Vec<String> = wins
+                .iter()
+                .take(30)
+                .enumerate()
+                .map(|(i, (hwnd, stem, title))| {
+                    format!("{}. [0x{:x}] [{}] {}", i + 1, hwnd, stem, title)
+                })
+                .collect();
+            Ok(format!("Jendela terbuka ({}):\n{}", wins.len(), lines.join("\n")))
+        }
+        "focus_window" => {
+            let target = {
+                let t = g_str("target");
+                if t.is_empty() { g_str("app") } else { t }
+            };
+            if target.is_empty() {
+                return Err("target jendela kosong".to_string());
+            }
+            let q = target.clone();
+            let found = tokio::task::spawn_blocking(move || system::focus_running_window_by_query(&q))
+                .await
+                .ok()
+                .flatten();
+            if let Some((_, title)) = found {
+                Ok(format!("Jendela '{}' difokuskan.", title))
+            } else {
+                Err(format!("Tidak ada jendela terbuka yang cocok dengan '{}'. Gunakan open_app untuk meluncurkannya.", target))
+            }
+        }
         "open_app" => {
-            let key = g_str("app");
+            let key = {
+                let mut k = String::new();
+                for alias in ["app", "name", "app_name", "application", "target", "query"] {
+                    let cand = g_str(alias);
+                    if !cand.is_empty() {
+                        k = cand;
+                        break;
+                    }
+                }
+                k
+            };
             if key.is_empty() {
                 return Err("nama aplikasi kosong".to_string());
             }
-            let terms = app_search_terms(&key);
+            // 1. ALWAYS check already-running visible windows FIRST (so e.g. Phi Browser / Antigravity focuses immediately!)
+            let key_q = key.clone();
+            if let Some((_, title)) =
+                tokio::task::spawn_blocking(move || system::focus_running_window_by_query(&key_q))
+                    .await
+                    .ok()
+                    .flatten()
+            {
+                crate::backend::logfile::append(&format!(
+                    "[open_app] query=\"{}\" matched=running_window title=\"{}\"",
+                    key,
+                    title.chars().take(60).collect::<String>()
+                ));
+                return Ok(format!("{} sudah terbuka dan difokuskan.", title));
+            }
+
+            // 2. Search installed apps (AppsFolder + Start Menu + Desktop + LocalAppData + Program Files)
+            let terms = crate::logic::intent::normalize_app_query(&key);
+            let match_installed = |apps: &[crate::events::InstalledApp]| -> Option<(i32, String, String)> {
+                let mut best: Option<(i32, String, String)> = None;
+                for a in apps {
+                    let name_low = a.name.to_lowercase();
+                    let name_norm: String = name_low.chars().filter(|c| c.is_alphanumeric()).collect();
+                    for t in &terms {
+                        let t_norm: String = t.chars().filter(|c| c.is_alphanumeric()).collect();
+                        let tier = if name_low == *t || (!t_norm.is_empty() && name_norm == t_norm) {
+                            40
+                        } else if name_low.starts_with(t)
+                            || (!t_norm.is_empty() && name_norm.starts_with(&t_norm))
+                        {
+                            30
+                        } else if name_low.contains(t)
+                            || (t_norm.len() >= 3 && name_norm.contains(&t_norm))
+                        {
+                            20
+                        } else if let Some(d) =
+                            crate::logic::intent::fuzzy_app_name_match(&t_norm, &name_norm)
+                        {
+                            if d <= 1 { 15 } else { 10 }
+                        } else {
+                            0
+                        };
+                        if tier > 0 && best.as_ref().map(|b| tier > b.0).unwrap_or(true) {
+                            best = Some((tier, a.id.clone(), a.name.clone()));
+                        }
+                    }
+                }
+                best
+            };
+
             let apps = tokio::task::spawn_blocking(|| system::list_installed_apps(false))
                 .await
                 .unwrap_or_default();
-
-            let mut best: Option<(i32, String, String)> = None;
-            for a in &apps {
-                let name_low = a.name.to_lowercase();
-                for t in &terms {
-                    let tier = if name_low == *t {
-                        3
-                    } else if name_low.starts_with(t) {
-                        2
-                    } else if name_low.contains(t) {
-                        1
-                    } else {
-                        0
-                    };
-                    if tier > 0 && best.as_ref().map(|b| tier > b.0).unwrap_or(true) {
-                        best = Some((tier, a.id.clone(), a.name.clone()));
-                    }
-                }
+            let mut installed_snapshot = apps;
+            let mut best = match_installed(&installed_snapshot);
+            if best.is_none() {
+                installed_snapshot = tokio::task::spawn_blocking(|| system::list_installed_apps(true))
+                    .await
+                    .unwrap_or_default();
+                best = match_installed(&installed_snapshot);
             }
             if let Some((_, id, name)) = best {
                 if system::launch_app(&id, &name) {
+                    // If the app is already running hidden in the System Tray (e.g. ZapFast) and
+                    // ignored second-instance launch, give it 350ms to surface, then safely restore
+                    // its real captioned hidden main window if still not visible.
+                    let key_chk = key.clone();
+                    let terms_chk = terms.clone();
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if system::focus_running_window_by_query(&key_chk).is_none() {
+                            let _ = system::restore_hidden_main_window_by_query(&terms_chk);
+                        }
+                    })
+                    .await;
+                    crate::backend::logfile::append(&format!(
+                        "[open_app] query=\"{}\" matched=installed name=\"{}\"",
+                        key, name
+                    ));
                     return Ok(format!("{} dibuka.", name));
                 }
             }
-            // Fallback: web-first apps (e.g., youtube/whatsapp/gmail/github)
+            // 3. Check running tray-minimized hidden main window or local app executable
+            let terms_hid = terms.clone();
+            if let Some((_, title)) =
+                tokio::task::spawn_blocking(move || system::restore_hidden_main_window_by_query(&terms_hid))
+                    .await
+                    .ok()
+                    .flatten()
+            {
+                crate::backend::logfile::append(&format!(
+                    "[open_app] query=\"{}\" matched=hidden_tray_window title=\"{}\"",
+                    key,
+                    title.chars().take(60).collect::<String>()
+                ));
+                return Ok(format!("{} dibuka dari tray.", title));
+            }
+            let terms_c = terms.clone();
+            if let Some((exe_path, app_name)) =
+                tokio::task::spawn_blocking(move || system::find_running_or_local_app_exe(&terms_c))
+                    .await
+                    .ok()
+                    .flatten()
+            {
+                if system::launch_app(&exe_path, &app_name) {
+                    crate::backend::logfile::append(&format!(
+                        "[open_app] query=\"{}\" matched=process_or_local name=\"{}\"",
+                        key, app_name
+                    ));
+                    return Ok(format!("{} dibuka.", app_name));
+                }
+            }
+            // 4. Fallback: web-first apps (e.g., youtube/whatsapp/gmail/github)
             if let Some(url) = web_url_for(&key) {
                 let res = system::open_url_in_active_browser(url, true).await;
                 if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
@@ -870,11 +1381,69 @@ async fn execute_tool_ext(
                     return Ok(format!("{} dibuka di browser.", key));
                 }
             }
-            // Try direct launch by stem/window title
-            if system::launch_app(&key, &key) {
-                return Ok(format!("{} dibuka.", key));
+            // 5. Built-in Windows fast-path executables ONLY (never pass unvalidated plain names
+            // to `shell:AppsFolder\`, which falsely returns success on Windows and hides suggestions!)
+            for cand in &terms {
+                if let Some(builtin_exe) = system::resolve_builtin_windows_exe(cand) {
+                    if system::open_uri_via_shell(builtin_exe) {
+                        crate::backend::logfile::append(&format!(
+                            "[open_app] query=\"{}\" matched=builtin exe=\"{}\"",
+                            key, builtin_exe
+                        ));
+                        return Ok(format!("{} dibuka.", cand));
+                    }
+                }
             }
-            Err(format!("{} tidak ditemukan di aplikasi terinstal", key))
+            let key_norm: String = key
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect();
+            let mut suggestions: Vec<(usize, String)> = installed_snapshot
+                .iter()
+                .filter_map(|a| {
+                    let an: String = a
+                        .name
+                        .to_lowercase()
+                        .chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .collect();
+                    if an.is_empty() || key_norm.is_empty() {
+                        return None;
+                    }
+                    let prefix_hit = an.starts_with(key_norm.chars().next().unwrap_or('\0'));
+                    let overlap = an.contains(&key_norm) || key_norm.contains(&an);
+                    if overlap || prefix_hit {
+                        let score = if overlap { 0 } else { 1 };
+                        Some((score, a.name.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            suggestions.sort();
+            suggestions.dedup_by(|a, b| a.1.eq_ignore_ascii_case(&b.1));
+            let hint_str = suggestions
+                .into_iter()
+                .take(5)
+                .map(|(_, n)| n)
+                .collect::<Vec<_>>()
+                .join(", ");
+            crate::backend::logfile::append(&format!(
+                "[open_app] query=\"{}\" status=not_found suggestions=\"{}\"",
+                key, hint_str
+            ));
+            if hint_str.is_empty() {
+                Err(format!(
+                    "{} tidak ditemukan di jendela terbuka maupun aplikasi terinstal.",
+                    key
+                ))
+            } else {
+                Err(format!(
+                    "{} tidak ditemukan persis. Aplikasi terinstal yang mirip: {}. Coba panggil open_app dengan salah satu nama persis tersebut.",
+                    key, hint_str
+                ))
+            }
         }
         "open_tab" => {
             let raw_site = g_str("site");
@@ -1544,6 +2113,45 @@ async fn execute_tool_ext(
             let snapshot_after = args
                 .get("snapshot_after")
                 .and_then(|v| v.as_bool());
+            if action.eq_ignore_ascii_case("scroll") {
+                let raw_dir = target.as_deref().unwrap_or("down").to_ascii_lowercase();
+                let dir = match raw_dir.as_str() {
+                    "top" | "up" => "up",
+                    "left" => "left",
+                    "right" => "right",
+                    _ => "down",
+                };
+                svc.guide_overlay.ensure_window_started(svc.ui.clone());
+                svc.voice.hotkeys.set_escape_captured(true);
+                svc.guide_overlay.set_pointer_scrolling_here(dir, amount.unwrap_or(5));
+            } else if action.eq_ignore_ascii_case("batch") {
+                if let Some(last_scroll) = actions.as_ref().and_then(|arr| {
+                    arr.iter().rev().find(|a| {
+                        a.get("action")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| s.eq_ignore_ascii_case("scroll"))
+                    })
+                }) {
+                    let raw_dir = last_scroll
+                        .get("target")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("down")
+                        .to_ascii_lowercase();
+                    let dir = match raw_dir.as_str() {
+                        "top" | "up" => "up",
+                        "left" => "left",
+                        "right" => "right",
+                        _ => "down",
+                    };
+                    let amt = last_scroll
+                        .get("amount")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(5) as i32;
+                    svc.guide_overlay.ensure_window_started(svc.ui.clone());
+                    svc.voice.hotkeys.set_escape_captured(true);
+                    svc.guide_overlay.set_pointer_scrolling_here(dir, amt);
+                }
+            }
             ui_auto::browser_act(
                 action,
                 browser,
@@ -1722,8 +2330,237 @@ async fn execute_tool_ext(
                 _ => Err("action selabar_integration tidak dikenali".to_string()),
             }
         }
+        "draw_guide" => {
+            let target_raw = g_str("target");
+            let label = g_str("label");
+            let detail = g_str("detail");
+            let kind = {
+                let k = g_str("kind").to_ascii_lowercase();
+                if matches!(
+                    k.as_str(),
+                    "rect" | "circle" | "pulse" | "arrow" | "underline" | "freehand" | "scribble" | "text"
+                ) {
+                    k
+                } else {
+                    "rect".to_string()
+                }
+            };
+            let color = g_str("color");
+            let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
+            let points: Vec<(i32, i32)> = args
+                .get("points")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            if let Some(pair) = p.as_array() {
+                                Some((pair.first()?.as_i64()? as i32, pair.get(1)?.as_i64()? as i32))
+                            } else if let Some(obj) = p.as_object() {
+                                Some((obj.get("x")?.as_i64()? as i32, obj.get("y")?.as_i64()? as i32))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let persistent = args
+                .get("persistent")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(append || matches!(kind.as_str(), "freehand" | "scribble" | "underline" | "text"));
+            let step_index = args.get("step_index").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let total_steps = args.get("total_steps").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let auto_advance_on_click = args
+                .get("auto_advance_on_click")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(!persistent);
+
+            let table = tokio::task::spawn_blocking(|| ui_auto::capture_element_table(None, 80))
+                .await
+                .unwrap_or_default();
+            svc.screen_ring.update_uia_hash(table.hash);
+
+            let rect = if let Some(id_num) = parse_hash_elem_id(&target_raw) {
+                if let Some(el) = table.find_by_id(id_num) {
+                    el.rect
+                } else {
+                    return Err(format!("Elemen #{} tidak ditemukan pada jendela aktif.", id_num));
+                }
+            } else if !target_raw.is_empty() {
+                let visual_hit = if crate::logic::grounding::is_visual_region_query(&target_raw) {
+                    resolve_visual_bbox_with_svc(svc, &target_raw, Some(&table)).await
+                } else {
+                    None
+                };
+                if let Some(hit) = visual_hit {
+                    hit.rect
+                } else if let Some(hit) = resolve_target_with_svc(svc, &target_raw, &table).await {
+                    hit.rect
+                } else if let (Some(x), Some(y)) = (
+                    args.get("x").and_then(|v| v.as_i64()),
+                    args.get("y").and_then(|v| v.as_i64()),
+                ) {
+                    let w = args.get("w").and_then(|v| v.as_i64()).unwrap_or(80).max(16) as i32;
+                    let h = args.get("h").and_then(|v| v.as_i64()).unwrap_or(40).max(16) as i32;
+                    (x as i32, y as i32, w, h)
+                } else {
+                    return Err(format!("Target panduan '{}' tidak ditemukan.", target_raw));
+                }
+            } else if let (Some(nx), Some(ny)) = (
+                args.get("norm_x").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64))),
+                args.get("norm_y").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64))),
+            ) {
+                let srect = physical_screen_rect_for_svc(svc);
+                let Some((px, py)) = map_norm1000_to_screen_px(nx, ny, srect) else {
+                    return Err("koordinat norm_x/norm_y tidak valid.".to_string());
+                };
+                let w = args.get("w").and_then(|v| v.as_i64()).unwrap_or(96).max(20) as i32;
+                let h = args.get("h").and_then(|v| v.as_i64()).unwrap_or(44).max(20) as i32;
+                (px - w / 2, py - h / 2, w, h)
+            } else if let (Some(x), Some(y)) = (
+                args.get("x").and_then(|v| v.as_i64()),
+                args.get("y").and_then(|v| v.as_i64()),
+            ) {
+                let w = args.get("w").and_then(|v| v.as_i64()).unwrap_or(80).max(16) as i32;
+                let h = args.get("h").and_then(|v| v.as_i64()).unwrap_or(40).max(16) as i32;
+                (x as i32, y as i32, w, h)
+            } else if !points.is_empty() {
+                (0, 0, 0, 0)
+            } else {
+                return Err("draw_guide membutuhkan target, points, norm_x/norm_y, atau koordinat x, y.".to_string());
+            };
+
+            let ann = crate::events::GuideAnnotation {
+                id: format!("guide-{}", now_unix_ms()),
+                label: if label.is_empty() {
+                    if target_raw.is_empty() {
+                        "Lihat area ini".to_string()
+                    } else {
+                        target_raw.clone()
+                    }
+                } else {
+                    label
+                },
+                detail,
+                step_index,
+                total_steps,
+                rect,
+                kind,
+                auto_advance_on_click,
+                points,
+                color,
+                persistent,
+            };
+            svc.guide_overlay.ensure_window_started(svc.ui.clone());
+            svc.voice.hotkeys.set_escape_captured(true);
+            if append {
+                svc.guide_overlay.append_steps(vec![ann.clone()]);
+            } else {
+                push_guide_annotations(svc, vec![ann.clone()]);
+            }
+            Ok(format!(
+                "Coretan/panduan ditampilkan ({}): {}.",
+                ann.kind, ann.label
+            ))
+        }
+        "clear_guide" => {
+            svc.guide_overlay.clear();
+            svc.ui.send(UiEvent::GuideOverlayClear);
+            Ok("Semua coretan dan sorotan panduan dihapus.".to_string())
+        }
+        "screen_inspect" | "inspect_ui_table" => {
+            let max_items = args
+                .get("max_items")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(80)
+                .clamp(10, 200) as usize;
+            let (table, wins) = tokio::task::spawn_blocking(move || {
+                (
+                    ui_auto::capture_element_table(None, max_items),
+                    system::list_visible_windows_info(),
+                )
+            })
+            .await
+            .unwrap_or_default();
+            svc.screen_ring.update_uia_hash(table.hash);
+            if svc.store.get_settings().ai_screen_stream_enabled {
+                let _ = svc.screen_ring.capture_now_if_stale(500);
+            }
+            let win_line = wins
+                .iter()
+                .take(12)
+                .map(|(_, stem, title)| format!("[{}] {}", stem, title.chars().take(40).collect::<String>()))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            Ok(format!(
+                "Jendela terbuka: {}\n\n{}",
+                if win_line.is_empty() { "(kosong)".to_string() } else { win_line },
+                table.format_for_llm(5800)
+            ))
+        }
+        "desktop_action" | "background_act" => {
+            execute_unified_desktop_action(svc, args).await
+        }
+        "dexter_point" => {
+            let target = g_str("target");
+            if target.is_empty() {
+                return Err("parameter 'target' kosong.".to_string());
+            }
+            let do_act = args.get("act").and_then(|v| v.as_bool()).unwrap_or(false);
+            let table = tokio::task::spawn_blocking(|| ui_auto::capture_element_table(None, 80))
+                .await
+                .unwrap_or_default();
+            svc.screen_ring.update_uia_hash(table.hash);
+            if svc.store.get_settings().ai_screen_stream_enabled {
+                let _ = svc.screen_ring.capture_now_if_stale(500);
+            }
+            let Some(hit) = resolve_target_with_svc(svc, &target, &table).await else {
+                svc.guide_overlay.hide_pointer();
+                return Err(format!("Target '{}' tidak ditemukan oleh grounding/Dexter.", target));
+            };
+            if do_act {
+                let s = svc.store.get_settings();
+                let cmd = if let Some(eid) = hit.elem_id {
+                    crate::logic::line_dsl::DslCommand::ClickElem(eid)
+                } else {
+                    crate::logic::line_dsl::DslCommand::ClickXY(hit.x, hit.y)
+                };
+                let act_msg = dispatch_dsl_command(
+                    svc,
+                    &cmd,
+                    &table,
+                    &s.dn_ai_access_mode,
+                    "adaptive",
+                    "Dexter Grounding",
+                )
+                .await?;
+                Ok(format!(
+                    "Ditemukan di ({}, {}) [tier={}, source={}]. {}",
+                    hit.x, hit.y, hit.tier, hit.source, act_msg
+                ))
+            } else {
+                svc.guide_overlay.ensure_window_started(svc.ui.clone());
+                svc.guide_overlay.set_pointer_acting(hit.x, hit.y, format!("Target: {}", target));
+                Ok(format!(
+                    "Ditemukan di ({}, {}) rect={:?} [tier={}, source={}, conf={:.2}].",
+                    hit.x, hit.y, hit.rect, hit.tier, hit.source, hit.confidence
+                ))
+            }
+        }
         "shell" => {
             let cmd = g_str("cmd");
+            if is_powershell_ui_hack(&cmd) {
+                return Err(
+                    "DITOLAK: Jangan gunakan PowerShell Add-Type / using System / user32 untuk membuka aplikasi, fokus jendela, klik, scroll, atau menggambar di layar. Gunakan tool native SelaBar: open_app, list_windows, focus_window, screen_inspect, desktop_action, dexter_point, atau draw_guide."
+                        .to_string(),
+                );
+            }
+            if is_browser_install_probe(&cmd) {
+                return Err(
+                    "DITOLAK: Jangan membaca atau mengintip folder instalasi maupun data profil browser ($env:LOCALAPPDATA\\Google\\Chrome\\User Data, Local State, Program Files\\Phi Browser, Chrome, Edge, Firefox, Zen, resources, app.asar) lewat shell. Profil dan UI browser sudah terlihat di screenshot — langsung pakai desktop_action, open_app, focus_window, list_windows, atau open_tab."
+                        .to_string(),
+                );
+            }
             let ws_dir = {
                 let d = svc.store.get_settings().ai_workspace_dir;
                 let t = d.trim().to_string();
@@ -2649,6 +3486,19 @@ pub async fn run_ask_harness_with_attachments(
     } else {
         raw_trimmed.to_string()
     };
+    struct AskFinishGuard<'a> {
+        ctrl: &'a crate::backend::AskRunController,
+        run_id: u64,
+    }
+    impl Drop for AskFinishGuard<'_> {
+        fn drop(&mut self) {
+            self.ctrl.finish_run(self.run_id);
+        }
+    }
+    let _finish_guard = AskFinishGuard {
+        ctrl: &svc.ask_ctrl,
+        run_id,
+    };
     if effective_prompt.is_empty() || is_cancelled(&cancel) {
         return;
     }
@@ -2717,6 +3567,1812 @@ fn cancelled_output() -> ExecutionOutput {
     }
 }
 
+/// Immediately halts all active AI tasks, voice pipelines, realtime duplex audio,
+/// guide overlays, and active screen ring streaming.
+pub fn trigger_emergency_kill_switch(svc: &BackendServices) {
+    svc.ask_ctrl.cancel_active(&svc.approval, &svc.pipe);
+    svc.convo_ctrl.cancel_active(&svc.approval, &svc.pipe);
+    svc.voice.cancel_all_voice();
+    svc.realtime_live.stop();
+    svc.guide_overlay.clear();
+    svc.ui.send(UiEvent::GuideOverlayClear);
+    svc.ui.send(UiEvent::VoiceLiveActive(false));
+    svc.screen_ring.stop_session();
+}
+
+fn push_guide_annotations(svc: &BackendServices, steps: Vec<crate::events::GuideAnnotation>) {
+    svc.guide_overlay.ensure_window_started(svc.ui.clone());
+    svc.voice.hotkeys.set_escape_captured(true);
+    svc.guide_overlay.set_steps(steps.clone());
+    svc.ui.send(UiEvent::GuideOverlaySet(steps));
+}
+
+fn active_screen_center() -> (i32, i32) {
+    let _px = crate::backend::screen_ring::PhysicalPixels::enter();
+    unsafe {
+        let sw = windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+            windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
+        )
+        .max(640);
+        let sh = windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+            windows::Win32::UI::WindowsAndMessaging::SM_CYSCREEN,
+        )
+        .max(480);
+        (sw / 2, sh / 2)
+    }
+}
+
+fn fg_right_click_xy(x: i32, y: i32) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        MOUSEINPUT,
+    };
+    let _px = crate::backend::screen_ring::PhysicalPixels::enter();
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y);
+    }
+    let mk = |f| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: f,
+                time: 0,
+                dwExtraInfo: ui_auto::SELABAR_SYNTHETIC_INPUT_TAG,
+            },
+        },
+    };
+    let inputs = [mk(MOUSEEVENTF_RIGHTDOWN), mk(MOUSEEVENTF_RIGHTUP)];
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        return Err("SendInput klik kanan gagal".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn action_needs_uia_table(args: &Map<String, Value>) -> bool {
+    let act = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(
+        act.as_str(),
+        "zoom_in"
+            | "zoom_out"
+            | "zoom_reset"
+            | "next_tab"
+            | "prev_tab"
+            | "new_tab"
+            | "close_tab"
+            | "back"
+            | "forward"
+            | "reload"
+            | "find"
+            | "maximize"
+            | "full_screen"
+            | "fullscreen"
+            | "minimize"
+            | "restore"
+            | "wait"
+            | "key"
+            | "scroll"
+    ) {
+        return false;
+    }
+    if args.get("elem_id").and_then(|v| v.as_u64()).unwrap_or(0) > 0 {
+        return true;
+    }
+    if let Some(t) = args.get("target").and_then(|v| v.as_str()) {
+        if parse_hash_elem_id(t).is_some() {
+            return true;
+        }
+    }
+    let has_direct_xy = (args.get("x").is_some() && args.get("y").is_some())
+        || (args.get("norm_x").is_some() && args.get("norm_y").is_some());
+    if has_direct_xy {
+        return false;
+    }
+    // `focus` and target-based `type` benefit directly from exact UIA Edit/control bounds
+    // before falling back to Dexter-1 / Vision Cloud.
+    act == "focus" || (act == "type" && args.get("target").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty()))
+}
+
+async fn execute_single_unified_action(
+    svc: &BackendServices,
+    args: &Map<String, Value>,
+    table: &ui_auto::ElementTable,
+    fast_batch_calm: bool,
+) -> Result<String, String> {
+    let g_str = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let act = g_str("action").to_ascii_lowercase();
+    let s = svc.store.get_settings();
+
+    // Instant navigation / tab / zoom shortcuts
+    match act.as_str() {
+        "zoom_in" => return execute_instant_desktop_action_inner(svc, &crate::logic::intent::InstantDesktopAction::ZoomIn, true),
+        "zoom_out" => return execute_instant_desktop_action_inner(svc, &crate::logic::intent::InstantDesktopAction::ZoomOut, true),
+        "zoom_reset" => return execute_instant_desktop_action_inner(svc, &crate::logic::intent::InstantDesktopAction::ZoomReset, true),
+        "next_tab" => return execute_instant_desktop_action_inner(svc, &crate::logic::intent::InstantDesktopAction::NextTab, true),
+        "prev_tab" => return execute_instant_desktop_action_inner(svc, &crate::logic::intent::InstantDesktopAction::PrevTab, true),
+        "new_tab" => return execute_instant_desktop_action_inner(svc, &crate::logic::intent::InstantDesktopAction::NewTab, true),
+        "close_tab" => return execute_instant_desktop_action_inner(svc, &crate::logic::intent::InstantDesktopAction::CloseTab, true),
+        "back" => return execute_instant_desktop_action_inner(svc, &crate::logic::intent::InstantDesktopAction::NavBack, true),
+        "forward" => return execute_instant_desktop_action_inner(svc, &crate::logic::intent::InstantDesktopAction::NavForward, true),
+        "reload" => return execute_instant_desktop_action_inner(svc, &crate::logic::intent::InstantDesktopAction::Reload, true),
+        "find" => return execute_instant_desktop_action_inner(svc, &crate::logic::intent::InstantDesktopAction::FindInPage, true),
+        "maximize" | "full_screen" | "fullscreen" => return execute_instant_desktop_action_inner(svc, &crate::logic::intent::InstantDesktopAction::MaximizeWindow, true),
+        "minimize" => return execute_instant_desktop_action_inner(svc, &crate::logic::intent::InstantDesktopAction::MinimizeWindow, true),
+        "restore" | "unmaximize" => return execute_instant_desktop_action_inner(svc, &crate::logic::intent::InstantDesktopAction::RestoreWindow, true),
+        "wait" => {
+            let ms = args.get("amount").and_then(|v| v.as_u64()).unwrap_or(300).min(5_000);
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            return Ok(format!("Menunggu {} ms.", ms));
+        }
+        _ => {}
+    }
+
+    let mut elem_id = args.get("elem_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let target_str = g_str("target");
+    let mut x = args.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
+    let mut y = args.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
+
+    // Direct Vision-First normalized screenshot coordinates (`norm_x`/`norm_y` in 0..=1000).
+    if x.is_none() || y.is_none() {
+        if let (Some(nx), Some(ny)) = (
+            args.get("norm_x").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64))),
+            args.get("norm_y").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64))),
+        ) {
+            let srect = physical_screen_rect_for_svc(svc);
+            if let Some((px, py)) = map_norm1000_to_screen_px(nx, ny, srect) {
+                x = Some(px);
+                y = Some(py);
+            }
+        }
+    }
+
+    let had_explicit_xy = x.is_some() && y.is_some();
+
+    if elem_id == 0 && (x.is_none() || y.is_none()) && !target_str.is_empty() {
+        if let Some(id_num) = parse_hash_elem_id(&target_str) {
+            elem_id = id_num;
+        } else {
+            // For `action="type"` with a named target (e.g. "Type a message", "Ask anything"),
+            // prefer an exact UIA `Edit`/`Search`/`Document` control first so Dexter-1 0.8B never
+            // misfires onto chat wallpaper or the far-right voice-note Microphone button!
+            let uia_edit_hit = if act == "type" {
+                let hit_existing = crate::logic::grounding::match_uia_edit_target(&target_str, table);
+                if hit_existing.is_some() {
+                    hit_existing
+                } else if table.elements.is_empty() {
+                    let fresh_tbl = tokio::task::spawn_blocking(|| ui_auto::capture_element_table(None, 80))
+                        .await
+                        .unwrap_or_default();
+                    svc.screen_ring.update_uia_hash(fresh_tbl.hash);
+                    crate::logic::grounding::match_uia_edit_target(&target_str, &fresh_tbl)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(hit) = uia_edit_hit {
+                crate::backend::logfile::append(&format!(
+                    "[grounding] tier=1 source={} query={:?} xy=({},{}) conf={:.2}",
+                    hit.source, target_str, hit.x, hit.y, hit.confidence
+                ));
+                x = Some(hit.x);
+                y = Some(hit.y);
+            } else if let Some(hit) = resolve_target_with_svc(svc, &target_str, table).await {
+                if let Some(eid) = hit.elem_id {
+                    elem_id = eid;
+                } else {
+                    x = Some(hit.x);
+                    y = Some(hit.y);
+                }
+            } else {
+                return Err(format!("Target '{}' tidak ditemukan di layar.", target_str));
+            }
+        }
+    }
+
+    let text = g_str("text");
+    let dir = {
+        let d = g_str("dir").to_ascii_lowercase();
+        if d.is_empty() { "down".to_string() } else { d }
+    };
+    let amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(5) as i32;
+    let key = g_str("key");
+
+    if act == "hover" || act == "move" {
+        let (hx, hy) = if elem_id > 0 {
+            let Some(el) = table.find_by_id(elem_id) else {
+                return Err(format!("Elemen #{} tidak ditemukan.", elem_id));
+            };
+            (el.cx, el.cy)
+        } else if let (Some(px), Some(py)) = (x, y) {
+            (px, py)
+        } else {
+            return Err("hover membutuhkan elem_id, target, norm_x/norm_y, atau koordinat x, y.".to_string());
+        };
+        let before_thumb = svc.screen_ring.capture_gray_thumb_now();
+        svc.guide_overlay.ensure_window_started(svc.ui.clone());
+        svc.guide_overlay.set_pointer_acting(hx, hy, "Arahkan kursor");
+        {
+            let _px = crate::backend::screen_ring::PhysicalPixels::enter();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetCursorPos(hx, hy);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(240)).await;
+        let verify_suffix = if let (Some(b), Some(a)) =
+            (before_thumb, svc.screen_ring.capture_gray_thumb_now())
+        {
+            let mad = crate::backend::screen_ring::compute_mad_96x60(&b, &a);
+            if mad >= 0.35 {
+                " [layar berubah]"
+            } else {
+                if !had_explicit_xy && !target_str.is_empty() {
+                    crate::logic::grounding::record_dexter_miss(&target_str);
+                }
+                " [layar belum berubah — cek posisi hover/submenu]"
+            }
+        } else {
+            ""
+        };
+        return Ok(format!("Hover di ({}, {}).{}", hx, hy, verify_suffix));
+    }
+
+    if act == "right_click" {
+        let (rx, ry) = if elem_id > 0 {
+            let Some(el) = table.find_by_id(elem_id) else {
+                return Err(format!("Elemen #{} tidak ditemukan.", elem_id));
+            };
+            (el.cx, el.cy)
+        } else if let (Some(px), Some(py)) = (x, y) {
+            (px, py)
+        } else {
+            return Err("right_click membutuhkan elem_id, target, norm_x/norm_y, atau koordinat x, y.".to_string());
+        };
+        svc.guide_overlay.ensure_window_started(svc.ui.clone());
+        svc.guide_overlay.set_pointer_acting(rx, ry, "Klik kanan");
+        fg_right_click_xy(rx, ry)?;
+        return Ok(format!("Klik kanan di ({}, {}).", rx, ry));
+    }
+
+    let cmd = match act.as_str() {
+        "press" | "click" => {
+            if let (Some(px), Some(py)) = (x, y) {
+                crate::logic::line_dsl::DslCommand::ClickXY(px, py)
+            } else if elem_id > 0 {
+                if act == "press" {
+                    crate::logic::line_dsl::DslCommand::PressElem(elem_id)
+                } else {
+                    crate::logic::line_dsl::DslCommand::ClickElem(elem_id)
+                }
+            } else {
+                return Err("click/press membutuhkan target, norm_x/norm_y, elem_id, atau koordinat x, y.".to_string());
+            }
+        }
+        "double_click" | "double_click_xy" => {
+            if let (Some(px), Some(py)) = (x, y) {
+                crate::logic::line_dsl::DslCommand::DoubleClickXY(px, py)
+            } else if elem_id > 0 {
+                let Some(el) = table.find_by_id(elem_id) else {
+                    return Err(format!("Elemen #{} tidak ditemukan.", elem_id));
+                };
+                crate::logic::line_dsl::DslCommand::DoubleClickXY(el.cx, el.cy)
+            } else {
+                return Err("double_click membutuhkan target, norm_x/norm_y, elem_id, atau koordinat x, y.".to_string());
+            }
+        }
+        "type" => {
+            let do_clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+            let do_submit = args
+                .get("submit")
+                .or_else(|| args.get("press_enter"))
+                .or_else(|| args.get("enter"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if let (Some(px), Some(py)) = (x, y) {
+                let before_thumb = svc.screen_ring.capture_gray_thumb_now();
+                svc.guide_overlay.ensure_window_started(svc.ui.clone());
+                svc.guide_overlay.set_pointer_acting(px, py, "Mengetik...");
+                fg_click_xy(px, py, false)?;
+                tokio::time::sleep(Duration::from_millis(75)).await;
+                let fg_hwnd = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize
+                };
+                if ui_auto::is_focused_control_editable(fg_hwnd) == Some(false) {
+                    if !had_explicit_xy && !target_str.is_empty() {
+                        crate::logic::grounding::record_dexter_miss(&target_str);
+                    }
+                    return Err(format!(
+                        "Area di ({}, {}) bukan kotak teks yang bisa diketik — gunakan inspect_screen/screen_inspect untuk memilih elemen Edit atau norm_x/norm_y tepat di kotak ketik.",
+                        px, py
+                    ));
+                }
+                if do_clear {
+                    let _ = tokio::task::spawn_blocking(|| {
+                        let _ = win::send_keys("ctrl+a");
+                        std::thread::sleep(Duration::from_millis(35));
+                        let _ = win::send_keys("backspace");
+                        std::thread::sleep(Duration::from_millis(35));
+                    })
+                    .await;
+                }
+                if text.chars().count() <= 80 {
+                    let text_c = text.clone();
+                    tokio::task::spawn_blocking(move || ui_auto::type_text_paced(&text_c))
+                        .await
+                        .map_err(|e| e.to_string())??;
+                } else {
+                    win::paste_text(&text, svc.ui.get_hwnd())?;
+                }
+                tokio::time::sleep(Duration::from_millis(90)).await;
+                let screen_changed = if let (Some(b), Some(a)) =
+                    (before_thumb, svc.screen_ring.capture_gray_thumb_now())
+                {
+                    crate::backend::screen_ring::compute_mad_96x60(&b, &a) >= 0.30
+                } else {
+                    true
+                };
+                if !text.is_empty() && !screen_changed {
+                    if !had_explicit_xy && !target_str.is_empty() {
+                        crate::logic::grounding::record_dexter_miss(&target_str);
+                    }
+                    return Ok(format!(
+                        "Mengetik '{}' di ({}, {}). [layar belum berubah — kotak input kemungkinan tidak terfokus! JANGAN klik tombol Kirim/Mic sebelum teks terlihat di kotak ketik; pakai screen_inspect/inspect_screen untuk memilih elemen Edit atau kirim norm_x/norm_y tepat di kotak input.]",
+                        text, px, py
+                    ));
+                }
+                if do_submit {
+                    tokio::time::sleep(Duration::from_millis(45)).await;
+                    let _ = tokio::task::spawn_blocking(|| win::send_keys("enter")).await;
+                }
+                return Ok(format!(
+                    "Mengetik '{}'{} di ({}, {}). [layar berubah]",
+                    text,
+                    if do_submit { " + Enter" } else { "" },
+                    px,
+                    py
+                ));
+            } else if elem_id > 0 {
+                if do_clear || do_submit {
+                    if do_clear {
+                        if let Some(el) = table.find_by_id(elem_id) {
+                            let _ = fg_click_xy(el.cx, el.cy, false);
+                            tokio::time::sleep(Duration::from_millis(55)).await;
+                            let _ = tokio::task::spawn_blocking(|| {
+                                let _ = win::send_keys("ctrl+a");
+                                std::thread::sleep(Duration::from_millis(35));
+                                let _ = win::send_keys("backspace");
+                                std::thread::sleep(Duration::from_millis(35));
+                            })
+                            .await;
+                        }
+                    }
+                    let msg = dispatch_dsl_command_ext(
+                        svc,
+                        &crate::logic::line_dsl::DslCommand::TypeElem {
+                            id: elem_id,
+                            text: text.clone(),
+                        },
+                        table,
+                        &s.dn_ai_access_mode,
+                        "adaptive",
+                        "SelaBar AI",
+                        fast_batch_calm,
+                    )
+                    .await?;
+                    if do_submit && !msg.contains("[layar belum berubah") {
+                        tokio::time::sleep(Duration::from_millis(45)).await;
+                        let _ = tokio::task::spawn_blocking(|| win::send_keys("enter")).await;
+                    }
+                    return Ok(format!(
+                        "{}{}",
+                        msg,
+                        if do_submit && !msg.contains("[layar belum berubah") {
+                            " (+ Enter)"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+                crate::logic::line_dsl::DslCommand::TypeElem { id: elem_id, text }
+            } else {
+                let before_thumb = svc.screen_ring.capture_gray_thumb_now();
+                if do_clear {
+                    let _ = tokio::task::spawn_blocking(|| {
+                        let _ = win::send_keys("ctrl+a");
+                        std::thread::sleep(Duration::from_millis(35));
+                        let _ = win::send_keys("backspace");
+                        std::thread::sleep(Duration::from_millis(35));
+                    })
+                    .await;
+                }
+                win::paste_text(&text, svc.ui.get_hwnd())?;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let screen_changed = if let (Some(b), Some(a)) =
+                    (before_thumb, svc.screen_ring.capture_gray_thumb_now())
+                {
+                    crate::backend::screen_ring::compute_mad_96x60(&b, &a) >= 0.30
+                } else {
+                    true
+                };
+                if !text.is_empty() && !screen_changed {
+                    return Ok(format!(
+                        "Mengetik '{}'. [layar belum berubah — kotak input belum terfokus!]",
+                        text
+                    ));
+                }
+                if do_submit {
+                    tokio::time::sleep(Duration::from_millis(45)).await;
+                    let _ = tokio::task::spawn_blocking(|| win::send_keys("enter")).await;
+                }
+                return Ok(format!(
+                    "Mengetik '{}'{}. [layar berubah]",
+                    text,
+                    if do_submit { " + Enter" } else { "" }
+                ));
+            }
+        }
+        "focus" => crate::logic::line_dsl::DslCommand::FocusElem(elem_id),
+        "click_xy" => crate::logic::line_dsl::DslCommand::ClickXY(x.unwrap_or(0), y.unwrap_or(0)),
+        "drag" => {
+            let x1 = x.unwrap_or(0);
+            let y1 = y.unwrap_or(0);
+            let mut x2 = args.get("to_x").and_then(|v| v.as_i64()).map(|v| v as i32);
+            let mut y2 = args.get("to_y").and_then(|v| v.as_i64()).map(|v| v as i32);
+            if x2.is_none() || y2.is_none() {
+                if let (Some(tnx), Some(tny)) = (
+                    args.get("to_norm_x").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64))),
+                    args.get("to_norm_y").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64))),
+                ) {
+                    let srect = physical_screen_rect_for_svc(svc);
+                    if let Some((px2, py2)) = map_norm1000_to_screen_px(tnx, tny, srect) {
+                        x2 = Some(px2);
+                        y2 = Some(py2);
+                    }
+                }
+            }
+            crate::logic::line_dsl::DslCommand::DragXY(x1, y1, x2.unwrap_or(x1), y2.unwrap_or(y1))
+        }
+        "scroll" => {
+            if let (Some(px), Some(py)) = (x, y) {
+                let _px = crate::backend::screen_ring::PhysicalPixels::enter();
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetCursorPos(px, py);
+                }
+            }
+            crate::logic::line_dsl::DslCommand::Scroll { dir, amount }
+        }
+        "key" => crate::logic::line_dsl::DslCommand::Key(key),
+        _ => return Err(format!("action desktop_action '{}' tidak dikenali", act)),
+    };
+
+    let out = dispatch_dsl_command_ext(
+        svc,
+        &cmd,
+        table,
+        &s.dn_ai_access_mode,
+        "adaptive",
+        "SelaBar AI",
+        fast_batch_calm,
+    )
+    .await;
+    if let Ok(ref msg) = out {
+        if msg.contains("[layar belum berubah") && !had_explicit_xy && !target_str.is_empty() {
+            crate::logic::grounding::record_dexter_miss(&target_str);
+        }
+    }
+    out
+}
+
+async fn execute_unified_desktop_action(
+    svc: &BackendServices,
+    args: &Map<String, Value>,
+) -> Result<String, String> {
+    let act = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    svc.guide_overlay.ensure_window_started(svc.ui.clone());
+    svc.voice.hotkeys.set_escape_captured(true);
+
+    if act == "batch" {
+        let Some(steps) = args.get("actions").and_then(|v| v.as_array()) else {
+            return Err("action=batch membutuhkan array 'actions'.".to_string());
+        };
+        let mut results = Vec::new();
+        for (idx, step) in steps.iter().take(15).enumerate() {
+            let Some(obj) = step.as_object() else {
+                continue;
+            };
+            let table = if action_needs_uia_table(obj) {
+                let t = tokio::task::spawn_blocking(|| ui_auto::capture_element_table(None, 80))
+                    .await
+                    .unwrap_or_default();
+                svc.screen_ring.update_uia_hash(t.hash);
+                t
+            } else {
+                ui_auto::cached_element_table().unwrap_or_default()
+            };
+            match execute_single_unified_action(svc, obj, &table, idx > 0).await {
+                Ok(msg) => results.push(format!("{}. {}", idx + 1, msg)),
+                Err(err) => {
+                    svc.guide_overlay.hide_pointer();
+                    return Err(format!("Batch berhenti di langkah {}: {}", idx + 1, err));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        return Ok(if results.is_empty() {
+            "Batch selesai.".to_string()
+        } else {
+            results.join("\n")
+        });
+    }
+
+    let table = if action_needs_uia_table(args) {
+        let t = tokio::task::spawn_blocking(|| {
+            ui_auto::cached_element_table().unwrap_or_else(|| ui_auto::capture_element_table(None, 80))
+        })
+        .await
+        .unwrap_or_default();
+        svc.screen_ring.update_uia_hash(t.hash);
+        t
+    } else {
+        ui_auto::cached_element_table().unwrap_or_default()
+    };
+    execute_single_unified_action(svc, args, &table, false).await
+}
+
+fn parse_hash_elem_id(raw: &str) -> Option<u32> {
+    let t = raw.trim();
+    t.strip_prefix('#')?.trim().parse::<u32>().ok()
+}
+
+fn send_ctrl_vk(vk: u16) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+        VIRTUAL_KEY, VK_CONTROL,
+    };
+    let mk = |k: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: k,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                time: 0,
+                dwExtraInfo: ui_auto::SELABAR_SYNTHETIC_INPUT_TAG,
+            },
+        },
+    };
+    let target = VIRTUAL_KEY(vk);
+    let inputs = [
+        mk(VK_CONTROL, false),
+        mk(target, false),
+        mk(target, true),
+        mk(VK_CONTROL, true),
+    ];
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        return Err("SendInput gagal".to_string());
+    }
+    Ok(())
+}
+
+fn send_mouse_wheel(dir: &str, pages: f32) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL,
+        MOUSEINPUT,
+    };
+    let notches = (pages.max(0.1) * 5.0 * 120.0).round() as i32;
+    let (flags, delta) = match dir.to_ascii_lowercase().as_str() {
+        "up" => (MOUSEEVENTF_WHEEL, notches),
+        "down" => (MOUSEEVENTF_WHEEL, -notches),
+        "right" => (MOUSEEVENTF_HWHEEL, notches),
+        "left" => (MOUSEEVENTF_HWHEEL, -notches),
+        _ => (MOUSEEVENTF_WHEEL, -notches),
+    };
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: delta as u32,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: ui_auto::SELABAR_SYNTHETIC_INPUT_TAG,
+            },
+        },
+    };
+    let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+    if sent != 1 {
+        return Err("SendInput wheel gagal".to_string());
+    }
+    Ok(())
+}
+
+fn fg_click_xy(x: i32, y: i32, double_click: bool) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEINPUT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+    let _px = crate::backend::screen_ring::PhysicalPixels::enter();
+    unsafe {
+        let _ = SetCursorPos(x, y);
+        let mk = |f| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: f,
+                    time: 0,
+                    dwExtraInfo: ui_auto::SELABAR_SYNTHETIC_INPUT_TAG,
+                },
+            },
+        };
+        let inputs = if double_click {
+            vec![
+                mk(MOUSEEVENTF_LEFTDOWN),
+                mk(MOUSEEVENTF_LEFTUP),
+                mk(MOUSEEVENTF_LEFTDOWN),
+                mk(MOUSEEVENTF_LEFTUP),
+            ]
+        } else {
+            vec![mk(MOUSEEVENTF_LEFTDOWN), mk(MOUSEEVENTF_LEFTUP)]
+        };
+        let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        if sent != inputs.len() as u32 {
+            return Err("SendInput klik gagal".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn fg_drag_xy(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEINPUT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+    let _px = crate::backend::screen_ring::PhysicalPixels::enter();
+    let mk = |f| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: f,
+                time: 0,
+                dwExtraInfo: ui_auto::SELABAR_SYNTHETIC_INPUT_TAG,
+            },
+        },
+    };
+    unsafe {
+        let _ = SetCursorPos(x1, y1);
+        let _ = SendInput(&[mk(MOUSEEVENTF_LEFTDOWN)], std::mem::size_of::<INPUT>() as i32);
+        std::thread::sleep(Duration::from_millis(60));
+        let _ = SetCursorPos(x2, y2);
+        std::thread::sleep(Duration::from_millis(60));
+        let _ = SendInput(&[mk(MOUSEEVENTF_LEFTUP)], std::mem::size_of::<INPUT>() as i32);
+    }
+    Ok(())
+}
+
+fn execute_instant_desktop_action_inner(
+    svc: &BackendServices,
+    action: &crate::logic::intent::InstantDesktopAction,
+    allow_repeat: bool,
+) -> Result<String, String> {
+    use crate::logic::intent::{last_instant_action, remember_instant_action, InstantDesktopAction};
+    match action {
+        InstantDesktopAction::StopAll => {
+            trigger_emergency_kill_switch(svc);
+            Ok("Siap, semua aksi AI dihentikan.".to_string())
+        }
+        InstantDesktopAction::RepeatLast { scale } => {
+            if !allow_repeat {
+                return Err("Tidak ada aksi berulang sebelumnya.".to_string());
+            }
+            let Some(prev) = last_instant_action() else {
+                return Ok("Belum ada aksi navigasi sebelumnya untuk diulangi.".to_string());
+            };
+            let scaled = match prev {
+                InstantDesktopAction::Scroll { dir, pages } => InstantDesktopAction::Scroll {
+                    dir,
+                    pages: (pages * *scale).clamp(0.25, 10.0),
+                },
+                other => other,
+            };
+            execute_instant_desktop_action_inner(svc, &scaled, false)
+        }
+        InstantDesktopAction::Scroll { dir, pages } => {
+            svc.guide_overlay.ensure_window_started(svc.ui.clone());
+            svc.voice.hotkeys.set_escape_captured(true);
+            svc.guide_overlay
+                .set_pointer_scrolling_here(dir, (*pages * 5.0).round().max(1.0) as i32);
+            send_mouse_wheel(dir, *pages)?;
+            remember_instant_action(action);
+            let label = match dir.as_str() {
+                "up" => "ke atas",
+                "down" => "ke bawah",
+                "left" => "ke kiri",
+                "right" => "ke kanan",
+                _ => dir.as_str(),
+            };
+            Ok(format!("Siap, digulir {}.", label))
+        }
+        InstantDesktopAction::NextTab => {
+            win::send_keys("ctrl+tab")?;
+            remember_instant_action(action);
+            Ok("Pindah ke tab berikutnya.".to_string())
+        }
+        InstantDesktopAction::PrevTab => {
+            win::send_keys("ctrl+shift+tab")?;
+            remember_instant_action(action);
+            Ok("Pindah ke tab sebelumnya.".to_string())
+        }
+        InstantDesktopAction::NewTab => {
+            win::send_keys("ctrl+t")?;
+            remember_instant_action(action);
+            Ok("Tab baru dibuka.".to_string())
+        }
+        InstantDesktopAction::CloseTab => {
+            win::send_keys("ctrl+w")?;
+            remember_instant_action(action);
+            Ok("Tab ditutup.".to_string())
+        }
+        InstantDesktopAction::ZoomIn => {
+            send_ctrl_vk(0xBB)?; // VK_OEM_PLUS
+            remember_instant_action(action);
+            Ok("Layar diperbesar.".to_string())
+        }
+        InstantDesktopAction::ZoomOut => {
+            send_ctrl_vk(0xBD)?; // VK_OEM_MINUS
+            remember_instant_action(action);
+            Ok("Layar diperkecil.".to_string())
+        }
+        InstantDesktopAction::ZoomReset => {
+            send_ctrl_vk(0x30)?; // '0'
+            remember_instant_action(action);
+            Ok("Zoom dikembalikan normal.".to_string())
+        }
+        InstantDesktopAction::NavBack => {
+            win::send_keys("alt+left")?;
+            remember_instant_action(action);
+            Ok("Kembali ke halaman sebelumnya.".to_string())
+        }
+        InstantDesktopAction::NavForward => {
+            win::send_keys("alt+right")?;
+            remember_instant_action(action);
+            Ok("Maju ke halaman berikutnya.".to_string())
+        }
+        InstantDesktopAction::Reload => {
+            win::send_keys("f5")?;
+            remember_instant_action(action);
+            Ok("Halaman dimuat ulang.".to_string())
+        }
+        InstantDesktopAction::FindInPage => {
+            send_ctrl_vk(0x46)?; // 'F'
+            remember_instant_action(action);
+            Ok("Kolom pencarian dibuka.".to_string())
+        }
+        InstantDesktopAction::MaximizeWindow => {
+            unsafe {
+                let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+                if !fg.0.is_null() {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        fg,
+                        windows::Win32::UI::WindowsAndMessaging::SW_MAXIMIZE,
+                    );
+                }
+            }
+            remember_instant_action(action);
+            Ok("Jendela diperbesar penuh.".to_string())
+        }
+        InstantDesktopAction::MinimizeWindow => {
+            unsafe {
+                let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+                if !fg.0.is_null() {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        fg,
+                        windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE,
+                    );
+                }
+            }
+            remember_instant_action(action);
+            Ok("Jendela diminimalkan.".to_string())
+        }
+        InstantDesktopAction::RestoreWindow => {
+            unsafe {
+                let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+                if !fg.0.is_null() {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        fg,
+                        windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                    );
+                }
+            }
+            remember_instant_action(action);
+            Ok("Ukuran jendela dikembalikan.".to_string())
+        }
+    }
+}
+
+async fn resolve_visual_bbox_with_svc(
+    svc: &BackendServices,
+    query: &str,
+    table: Option<&ui_auto::ElementTable>,
+) -> Option<crate::logic::grounding::GroundedTarget> {
+    svc.guide_overlay.ensure_window_started(svc.ui.clone());
+    svc.voice.hotkeys.set_escape_captured(true);
+    svc.guide_overlay.set_pointer_thinking_here(format!(
+        "Memindai \"{}\"...",
+        query.chars().take(28).collect::<String>()
+    ));
+    if svc.store.get_settings().ai_screen_stream_enabled {
+        let _ = svc.screen_ring.capture_now_if_stale(500);
+    }
+    let media_roi = table.and_then(crate::logic::grounding::find_best_media_roi);
+    let store_vis = svc.store.clone();
+    crate::logic::grounding::resolve_visual_bbox_in_roi(
+        query,
+        &svc.screen_ring,
+        media_roi,
+        move |jpeg, sw, sh, desc| async move {
+            crate::logic::router::ground_visual_bbox(&store_vis, &jpeg, sw, sh, &desc).await
+        },
+    )
+    .await
+}
+
+async fn resolve_target_with_svc(
+    svc: &BackendServices,
+    query: &str,
+    table: &ui_auto::ElementTable,
+) -> Option<crate::logic::grounding::GroundedTarget> {
+    let s = svc.store.get_settings();
+    svc.guide_overlay.ensure_window_started(svc.ui.clone());
+    svc.voice.hotkeys.set_escape_captured(true);
+    svc.guide_overlay
+        .set_pointer_thinking_here(format!("Mencari \"{}\"...", query.chars().take(28).collect::<String>()));
+
+    // Auto-launch/recover local Dexter server lazily if installed & enabled (handles post-sleep recovery too)
+    if s.dexter_enabled && s.dexter_auto_start && svc.dexter.is_model_installed() && svc.dexter.is_runtime_installed() {
+        let dex = Arc::clone(&svc.dexter);
+        let url_c = s.dexter_server_url.clone();
+        let key_c = svc.store.read_dexter_api_key(None);
+        let ui_c = svc.ui.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let port = crate::backend::dexter::parse_dexter_port(&url_c);
+            let _ = dex.ensure_local_server_running_with_ui(port, Some((ui_c, url_c, key_c)));
+        })
+        .await;
+    }
+
+    let dexter_key = svc.store.read_dexter_api_key(None);
+    let store_choose = svc.store.clone();
+    let store_vis = svc.store.clone();
+
+    let hit = crate::logic::grounding::resolve_target(
+        query,
+        table,
+        &svc.screen_ring,
+        s.dexter_enabled,
+        &s.dexter_server_url,
+        &dexter_key,
+        move |q, candidates| async move {
+            crate::logic::router::fast_decide_choice(&store_choose, &q, candidates).await
+        },
+        move |jpeg, sw, sh, desc| async move {
+            crate::logic::router::ground_visual_xy(&store_vis, &jpeg, sw, sh, &desc).await
+        },
+    )
+    .await;
+    if hit.is_some() {
+        return hit;
+    }
+    // Lazy last-resort UIA capture ONLY if Vision-First layers returned None and we skipped UIA earlier.
+    if table.elements.is_empty() && !crate::logic::grounding::is_visual_region_query(query) {
+        let fresh_table = tokio::task::spawn_blocking(|| ui_auto::capture_element_table(None, 80))
+            .await
+            .unwrap_or_default();
+        svc.screen_ring.update_uia_hash(fresh_table.hash);
+        if let Some(uia_hit) = crate::logic::grounding::match_uia_fuzzy(query, &fresh_table) {
+            if uia_hit.confidence >= 0.82 {
+                crate::backend::logfile::append(&format!(
+                    "[grounding] tier=1 source=uia_lazy_fallback query={:?} xy=({},{}) conf={:.2}",
+                    query, uia_hit.x, uia_hit.y, uia_hit.confidence
+                ));
+                return Some(uia_hit);
+            }
+        }
+    }
+    None
+}
+
+fn describe_dsl_command(cmd: &crate::logic::line_dsl::DslCommand, table: &ui_auto::ElementTable) -> (String, Option<(i32, i32, i32, i32)>) {
+    use crate::logic::line_dsl::DslCommand;
+    match cmd {
+        DslCommand::PressElem(id) => {
+            let el = table.find_by_id(*id);
+            let lbl = el.map(|e| format!("Tekan elemen #{} ({})", id, e.name)).unwrap_or_else(|| format!("Tekan elemen #{}", id));
+            (lbl, el.map(|e| e.rect))
+        }
+        DslCommand::ClickElem(id) => {
+            let el = table.find_by_id(*id);
+            let lbl = el.map(|e| format!("Klik elemen #{} ({})", id, e.name)).unwrap_or_else(|| format!("Klik elemen #{}", id));
+            (lbl, el.map(|e| e.rect))
+        }
+        DslCommand::TypeElem { id, text } => {
+            let el = table.find_by_id(*id);
+            let lbl = el
+                .map(|e| format!("Ketik '{}' di #{} ({})", text, id, e.name))
+                .unwrap_or_else(|| format!("Ketik '{}' di #{}", text, id));
+            (lbl, el.map(|e| e.rect))
+        }
+        DslCommand::FocusElem(id) => {
+            let el = table.find_by_id(*id);
+            let lbl = el.map(|e| format!("Fokus elemen #{} ({})", id, e.name)).unwrap_or_else(|| format!("Fokus elemen #{}", id));
+            (lbl, el.map(|e| e.rect))
+        }
+        DslCommand::ClickXY(x, y) => (format!("Klik di ({}, {})", x, y), Some((*x - 24, *y - 24, 48, 48))),
+        DslCommand::DoubleClickXY(x, y) => (format!("Klik ganda di ({}, {})", x, y), Some((*x - 24, *y - 24, 48, 48))),
+        DslCommand::DragXY(x1, y1, x2, y2) => (format!("Seret dari ({},{}) ke ({},{})", x1, y1, x2, y2), Some((*x1 - 24, *y1 - 24, 48, 48))),
+        DslCommand::Scroll { dir, amount } => (format!("Scroll {} ({} langkah)", dir, amount), None),
+        DslCommand::Key(k) => (format!("Tekan tombol '{}'", k), None),
+        DslCommand::GuideElem { id, label, .. } => (format!("Panduan #{} {}", id, label), table.find_by_id(*id).map(|e| e.rect)),
+        DslCommand::GuideXY { x, y, label, .. } => (format!("Panduan ({},{}) {}", x, y, label), Some((*x - 32, *y - 32, 64, 64))),
+        DslCommand::GuideClear => ("Hapus panduan".to_string(), None),
+        DslCommand::Point(t) => (format!("Cari target '{}'", t), None),
+        DslCommand::WaitMs(ms) => (format!("Tunggu {}ms", ms), None),
+        DslCommand::Say(s) => (s.clone(), None),
+        DslCommand::Done(s) => (s.clone(), None),
+    }
+}
+
+async fn dispatch_dsl_command(
+    svc: &BackendServices,
+    cmd: &crate::logic::line_dsl::DslCommand,
+    table: &ui_auto::ElementTable,
+    access_mode: &str,
+    control_mode: &str,
+    source: &str,
+) -> Result<String, String> {
+    dispatch_dsl_command_ext(svc, cmd, table, access_mode, control_mode, source, false).await
+}
+
+async fn dispatch_dsl_command_ext(
+    svc: &BackendServices,
+    cmd: &crate::logic::line_dsl::DslCommand,
+    table: &ui_auto::ElementTable,
+    access_mode: &str,
+    control_mode: &str,
+    source: &str,
+    fast_batch_calm: bool,
+) -> Result<String, String> {
+    use crate::logic::line_dsl::DslCommand;
+
+    match cmd {
+        DslCommand::GuideElem { id, label, detail } => {
+            let Some(el) = table.find_by_id(*id) else {
+                return Err(format!("Elemen #{} tidak ditemukan.", id));
+            };
+            let ann = crate::events::GuideAnnotation {
+                id: format!("guide-{}", now_unix_ms()),
+                label: if label.is_empty() { el.name.clone() } else { label.clone() },
+                detail: detail.clone(),
+                step_index: 1,
+                total_steps: 1,
+                rect: el.rect,
+                kind: "rect".to_string(),
+                auto_advance_on_click: true,
+                ..Default::default()
+            };
+            push_guide_annotations(svc, vec![ann.clone()]);
+            return Ok(format!("Panduan ditampilkan pada #{} ({}).", id, ann.label));
+        }
+        DslCommand::GuideXY { x, y, label, detail } => {
+            let ann = crate::events::GuideAnnotation {
+                id: format!("guide-{}", now_unix_ms()),
+                label: if label.is_empty() { "Klik di sini".to_string() } else { label.clone() },
+                detail: detail.clone(),
+                step_index: 1,
+                total_steps: 1,
+                rect: (*x - 32, *y - 32, 64, 64),
+                kind: "pulse".to_string(),
+                auto_advance_on_click: true,
+                ..Default::default()
+            };
+            push_guide_annotations(svc, vec![ann.clone()]);
+            return Ok(format!("Panduan ditampilkan di ({}, {}).", x, y));
+        }
+        DslCommand::GuideClear => {
+            svc.guide_overlay.clear();
+            svc.ui.send(UiEvent::GuideOverlayClear);
+            return Ok("Sorotan panduan dihapus.".to_string());
+        }
+        DslCommand::Point(target) => {
+            let Some(hit) = resolve_target_with_svc(svc, target, table).await else {
+                svc.guide_overlay.hide_pointer();
+                return Err(format!("Target '{}' tidak ditemukan.", target));
+            };
+            let ann = crate::events::GuideAnnotation {
+                id: format!("point-{}", now_unix_ms()),
+                label: target.clone(),
+                detail: format!("tier {} · {}", hit.tier, hit.source),
+                step_index: 1,
+                total_steps: 1,
+                rect: hit.rect,
+                kind: "pulse".to_string(),
+                auto_advance_on_click: true,
+                ..Default::default()
+            };
+            push_guide_annotations(svc, vec![ann]);
+            return Ok(format!("Target '{}' ditemukan di ({}, {}) [{}].", target, hit.x, hit.y, hit.source));
+        }
+        DslCommand::WaitMs(ms) => {
+            tokio::time::sleep(Duration::from_millis((*ms).min(5_000))).await;
+            return Ok(format!("Menunggu {} ms.", ms));
+        }
+        DslCommand::Say(msg) => {
+            say_if_enabled(svc, false, msg);
+            return Ok(msg.clone());
+        }
+        DslCommand::Done(msg) => {
+            svc.guide_overlay.hide_pointer();
+            return Ok(if msg.is_empty() { "Selesai.".to_string() } else { msg.clone() });
+        }
+        _ => {}
+    }
+
+    let verdict = crate::logic::line_dsl::classify_dsl_safety(cmd, Some(table));
+    let (desc, target_rect) = describe_dsl_command(cmd, table);
+    let _cm = control_mode;
+    let _src = source;
+    let target_xy = target_rect
+        .map(|r| (r.0 + r.2 / 2, r.1 + r.3 / 2))
+        .unwrap_or_else(active_screen_center);
+
+    // Freefall-style on-screen Countdown Pill ONLY when action needs confirmation
+    let allowed = approval_gate::check_dsl_with_overlay(
+        &svc.guide_overlay,
+        &svc.ui,
+        &verdict,
+        access_mode,
+        target_xy,
+        &desc,
+    )
+    .await;
+    if !allowed {
+        svc.guide_overlay.hide_pointer();
+        return Err("Aksi dibatalkan oleh pengguna.".to_string());
+    }
+
+    // Show live gliding AI pointer at the target right before executing!
+    svc.guide_overlay.ensure_window_started(svc.ui.clone());
+    svc.voice.hotkeys.set_escape_captured(true);
+    match cmd {
+        DslCommand::Scroll { dir, amount } => {
+            svc.guide_overlay.set_pointer_scrolling_here(dir, *amount);
+        }
+        DslCommand::Key(_) => {
+            svc.guide_overlay.set_pointer_thinking_here(&desc);
+        }
+        _ => {
+            svc.guide_overlay.set_pointer_acting(target_xy.0, target_xy.1, &desc);
+        }
+    }
+
+    // Capture DriveYieldGuard BEFORE before_thumb & background UIA attempt so user mouse/keyboard
+    // movement during setup is genuinely observed (never a 0ns back-to-back check).
+    let yield_guard = ui_auto::DriveYieldGuard::capture();
+    let yield_captured_at = std::time::Instant::now();
+
+    // Lightweight local before/after visual verification (DeskDive `Verify` pattern, 0 cloud cost).
+    let before_thumb = svc.screen_ring.capture_gray_thumb_now();
+    let append_verify = |msg: String, before: Option<[u8; crate::backend::screen_ring::THUMB_LEN]>, ring: &crate::backend::screen_ring::ScreenRingService| -> String {
+        let Some(b) = before else { return msg };
+        let Some(a) = ring.capture_gray_thumb_now() else { return msg };
+        let mad = crate::backend::screen_ring::compute_mad_96x60(&b, &a);
+        if mad >= 0.45 {
+            format!("{} [layar berubah]", msg)
+        } else {
+            format!("{} [layar belum berubah — cek fokus/target]", msg)
+        }
+    };
+
+    // Real OS cursor execution for coordinate clicks, double-clicks, drags, and scrolls
+    // (Chromium/Phi/Electron silently drop `PostMessageW` WM_LBUTTONDOWN/WM_MOUSEWHEEL).
+    // Only native UIA Press/Type/Focus/Key attempt background UIA first and fall back to real OS input.
+    let dive_mode = svc.store.get_settings().dive_mode;
+    let bg_res: Result<String, String> = match cmd {
+        DslCommand::PressElem(id) => {
+            if let Some(el) = table.find_by_id(*id) {
+                ui_auto::bg_press_element(el)
+            } else {
+                Err(format!("Elemen #{} tidak ditemukan.", id))
+            }
+        }
+        DslCommand::ClickElem(id) => {
+            if dive_mode {
+                Err("direct_cursor".to_string())
+            } else if let Some(el) = table.find_by_id(*id) {
+                ui_auto::bg_press_element(el)
+            } else {
+                Err(format!("Elemen #{} tidak ditemukan.", id))
+            }
+        }
+        DslCommand::TypeElem { id, text } => {
+            if let Some(el) = table.find_by_id(*id) {
+                ui_auto::bg_type_element(el, text)
+            } else {
+                Err(format!("Elemen #{} tidak ditemukan.", id))
+            }
+        }
+        DslCommand::FocusElem(id) => {
+            if let Some(el) = table.find_by_id(*id) {
+                ui_auto::bg_focus_element(el)
+            } else {
+                Err(format!("Elemen #{} tidak ditemukan.", id))
+            }
+        }
+        DslCommand::ClickXY(_, _)
+        | DslCommand::DoubleClickXY(_, _)
+        | DslCommand::DragXY(_, _, _, _)
+        | DslCommand::Scroll { .. } => Err("direct_cursor".to_string()),
+        DslCommand::Key(k) => ui_auto::bg_send_key(table.hwnd, table.pid, k),
+        _ => Ok(desc.clone()),
+    };
+
+    if let Ok(msg) = bg_res {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        return Ok(append_verify(msg, before_thumb, &svc.screen_ring));
+    }
+
+    // Real OS cursor execution with DriveYieldGuard (real observation window) + Calm pre-click guard.
+    let needs_calm_guard = matches!(
+        cmd,
+        DslCommand::PressElem(_)
+            | DslCommand::ClickElem(_)
+            | DslCommand::ClickXY(_, _)
+            | DslCommand::DoubleClickXY(_, _)
+            | DslCommand::DragXY(_, _, _, _)
+    );
+    let min_yield_observe_ms: u64 = if needs_calm_guard || dive_mode || fast_batch_calm {
+        25
+    } else {
+        40
+    };
+    let elapsed_ms = yield_captured_at.elapsed().as_millis() as u64;
+    let yield_pad_ms = min_yield_observe_ms.saturating_sub(elapsed_ms);
+    if yield_pad_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(yield_pad_ms)).await;
+    }
+    if yield_guard.user_interfered() {
+        let rx = svc.guide_overlay.set_pointer_paused(
+            target_xy.0,
+            target_xy.1,
+            "Dijeda · Mouse digerakkan",
+        );
+        let resumed = tokio::time::timeout(Duration::from_secs(30), rx)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(false);
+        if !resumed {
+            svc.guide_overlay.hide_pointer();
+            return Err("Dihentikan karena pengguna mengambil alih mouse/keyboard.".to_string());
+        }
+        match cmd {
+            DslCommand::Scroll { dir, amount } => {
+                svc.guide_overlay.set_pointer_scrolling_here(dir, *amount);
+            }
+            DslCommand::Key(_) => {
+                svc.guide_overlay.set_pointer_thinking_here(&desc);
+            }
+            _ => {
+                svc.guide_overlay.set_pointer_acting(target_xy.0, target_xy.1, &desc);
+            }
+        }
+    }
+
+    // Snappy DeskDive `Calm` pre-click guard (45ms on subsequent batch steps, 100ms Dive, 160ms normal),
+    // accounting for any pre-yield wait so total latency never increases.
+    if needs_calm_guard {
+        let total_calm_ms = if fast_batch_calm {
+            45u64
+        } else if dive_mode {
+            100u64
+        } else {
+            160u64
+        };
+        let calm_ms = total_calm_ms.saturating_sub(yield_pad_ms).max(25);
+        let calm_ok = tokio::task::spawn_blocking(move || ui_auto::calm_guard_before_click(calm_ms, 6))
+            .await
+            .unwrap_or(false);
+        if !calm_ok {
+            svc.guide_overlay.hide_pointer();
+            return Err(
+                "Dibatalkan (Calm guard): mouse atau keyboard kamu bergerak sebelum klik."
+                    .to_string(),
+            );
+        }
+    }
+
+    let drive_res = match cmd {
+        DslCommand::PressElem(id) | DslCommand::ClickElem(id) => {
+            let Some(el) = table.find_by_id(*id) else {
+                return Err(format!("Elemen #{} tidak ditemukan.", id));
+            };
+            fg_click_xy(el.cx, el.cy, false)?;
+            Ok(format!("Klik #{} ({}).", id, el.name))
+        }
+        DslCommand::TypeElem { id, text } => {
+            let Some(el) = table.find_by_id(*id) else {
+                return Err(format!("Elemen #{} tidak ditemukan.", id));
+            };
+            fg_click_xy(el.cx, el.cy, false)?;
+            tokio::time::sleep(Duration::from_millis(55)).await;
+            if ui_auto::is_focused_control_editable(table.hwnd) == Some(false) {
+                return Err(format!("Elemen #{} ({}) sedang readonly atau tidak menerima teks.", id, el.name));
+            }
+            if text.chars().count() <= 80 {
+                let text_c = text.clone();
+                tokio::task::spawn_blocking(move || ui_auto::type_text_paced(&text_c))
+                    .await
+                    .map_err(|e| e.to_string())??;
+            } else {
+                win::paste_text(text, svc.ui.get_hwnd())?;
+            }
+            Ok(format!("Mengetik di #{} ({}).", id, el.name))
+        }
+        DslCommand::FocusElem(id) => {
+            let Some(el) = table.find_by_id(*id) else {
+                return Err(format!("Elemen #{} tidak ditemukan.", id));
+            };
+            ui_auto::bg_focus_element(el)
+        }
+        DslCommand::ClickXY(x, y) => {
+            fg_click_xy(*x, *y, false)?;
+            Ok(format!("Klik di ({}, {}).", x, y))
+        }
+        DslCommand::DoubleClickXY(x, y) => {
+            fg_click_xy(*x, *y, true)?;
+            Ok(format!("Klik ganda di ({}, {}).", x, y))
+        }
+        DslCommand::DragXY(x1, y1, x2, y2) => {
+            fg_drag_xy(*x1, *y1, *x2, *y2)?;
+            Ok(format!("Seret ({},{}) -> ({},{}).", x1, y1, x2, y2))
+        }
+        DslCommand::Scroll { dir, amount } => {
+            // Ensure real cursor sits over the active window area so browsers scroll reliably.
+            let _px = crate::backend::screen_ring::PhysicalPixels::enter();
+            let srect = physical_screen_rect_for_svc(svc);
+            if srect.2 > 0 && srect.3 > 0 {
+                let cx = srect.0 + srect.2 / 2;
+                let cy = srect.1 + srect.3 / 2;
+                let mut pt = windows::Win32::Foundation::POINT::default();
+                unsafe {
+                    if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok()
+                        && (pt.x < srect.0 + 40
+                            || pt.y < srect.1 + 80
+                            || pt.x > srect.0 + srect.2 - 40
+                            || pt.y > srect.1 + srect.3 - 60)
+                    {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetCursorPos(cx, cy);
+                    }
+                }
+            }
+            send_mouse_wheel(dir, (*amount).max(1) as f32 * 0.25)?;
+            Ok(format!("Scroll {} {}.", dir, amount))
+        }
+        DslCommand::Key(k) => {
+            win::send_keys(k)?;
+            Ok(format!("Tombol '{}' dikirim.", k))
+        }
+        _ => Ok(desc),
+    };
+    match drive_res {
+        Ok(msg) => {
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            Ok(append_verify(msg, before_thumb, &svc.screen_ring))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn normalize_realtime_act_element_args(
+    args: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut m = args.clone();
+    if !m.contains_key("elem_id") {
+        if let Some(id_val) = m.get("id").cloned() {
+            m.insert("elem_id".to_string(), id_val);
+        }
+    }
+    if let Some(delta) = m.get("delta").and_then(|v| v.as_i64()) {
+        if !m.contains_key("amount") {
+            m.insert("amount".to_string(), json!(delta.unsigned_abs().max(1)));
+        }
+        if !m.contains_key("dir")
+            && m.get("action")
+                .and_then(|v| v.as_str())
+                .is_some_and(|a| a.eq_ignore_ascii_case("scroll"))
+        {
+            m.insert(
+                "dir".to_string(),
+                Value::String(if delta < 0 { "up" } else { "down" }.to_string()),
+            );
+        }
+    }
+    m
+}
+
+pub(crate) fn parse_realtime_instant_action(
+    args: &serde_json::Value,
+) -> Option<crate::logic::intent::InstantDesktopAction> {
+    use crate::logic::intent::InstantDesktopAction;
+    let raw = args
+        .get("command")
+        .or_else(|| args.get("text"))
+        .or_else(|| args.get("action"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let pages = args
+        .get("pages")
+        .and_then(|v| v.as_f64())
+        .map(|p| (p as f32).clamp(0.25, 10.0))
+        .unwrap_or(1.0);
+    let dir_arg = args
+        .get("dir")
+        .and_then(|v| v.as_str())
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| matches!(d.as_str(), "up" | "down" | "left" | "right"));
+    let low = raw.to_ascii_lowercase().replace('-', "_");
+    match low.as_str() {
+        "next_tab" | "tab_next" => Some(InstantDesktopAction::NextTab),
+        "prev_tab" | "previous_tab" | "tab_prev" => Some(InstantDesktopAction::PrevTab),
+        "new_tab" | "open_tab" => Some(InstantDesktopAction::NewTab),
+        "close_tab" => Some(InstantDesktopAction::CloseTab),
+        "zoom_in" => Some(InstantDesktopAction::ZoomIn),
+        "zoom_out" => Some(InstantDesktopAction::ZoomOut),
+        "zoom_reset" => Some(InstantDesktopAction::ZoomReset),
+        "back" | "nav_back" => Some(InstantDesktopAction::NavBack),
+        "forward" | "nav_forward" => Some(InstantDesktopAction::NavForward),
+        "reload" | "refresh" => Some(InstantDesktopAction::Reload),
+        "find" | "find_in_page" => Some(InstantDesktopAction::FindInPage),
+        "maximize" | "full_screen" | "fullscreen" | "maximize_window" => {
+            Some(InstantDesktopAction::MaximizeWindow)
+        }
+        "minimize" | "minimize_window" => Some(InstantDesktopAction::MinimizeWindow),
+        "restore" | "restore_window" | "unmaximize" => {
+            Some(InstantDesktopAction::RestoreWindow)
+        }
+        "stop" | "stop_all" | "cancel" => Some(InstantDesktopAction::StopAll),
+        "repeat" | "repeat_last" => Some(InstantDesktopAction::RepeatLast { scale: pages }),
+        "scroll" => Some(InstantDesktopAction::Scroll {
+            dir: dir_arg.unwrap_or_else(|| "down".to_string()),
+            pages,
+        }),
+        "scroll_up" => Some(InstantDesktopAction::Scroll {
+            dir: "up".to_string(),
+            pages,
+        }),
+        "scroll_down" => Some(InstantDesktopAction::Scroll {
+            dir: "down".to_string(),
+            pages,
+        }),
+        "scroll_left" => Some(InstantDesktopAction::Scroll {
+            dir: "left".to_string(),
+            pages,
+        }),
+        "scroll_right" => Some(InstantDesktopAction::Scroll {
+            dir: "right".to_string(),
+            pages,
+        }),
+        _ => crate::logic::intent::parse_instant_desktop_action(raw).map(|act| match act {
+            InstantDesktopAction::Scroll { dir, pages: parsed_p } => InstantDesktopAction::Scroll {
+                dir: dir_arg.unwrap_or(dir),
+                pages: if args.get("pages").is_some() { pages } else { parsed_p },
+            },
+            other => other,
+        }),
+    }
+}
+
+/// Dispatches tool calls coming from the Gemini Live / OpenAI Realtime duplex voice loop.
+pub async fn execute_realtime_tool(
+    svc: &BackendServices,
+    name: &str,
+    args: &serde_json::Value,
+) -> String {
+    let canon_name = match name.trim().to_ascii_lowercase().as_str() {
+        "open_app" | "open_application" | "launch_app" | "run_app" | "start_app" => "open_app",
+        "open_tab" | "open_url" | "open_website" | "open_site" => "open_tab",
+        "focus_window" | "switch_window" | "activate_window" => "focus_window",
+        "list_windows" | "get_windows" | "open_windows" => "list_windows",
+        "draw_guide" => "draw_guide",
+        "clear_guide" => "clear_guide",
+        "act_element" => "act_element",
+        "click_target" => "click_target",
+        "instant_action" => "instant_action",
+        "inspect_screen" => "inspect_screen",
+        "run_desktop_task" => "run_desktop_task",
+        "delegate_task" => "delegate_task",
+        _ => name.trim(),
+    };
+    let map = args.as_object().cloned().unwrap_or_default();
+    let args_preview: String = args.to_string().chars().take(180).collect();
+    crate::backend::logfile::append(&format!(
+        "[live][tool_call] name={} args={}",
+        canon_name, args_preview
+    ));
+    let res = match canon_name {
+        "open_app" => {
+            let mut m = map;
+            if m.get("app")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                for alias in ["name", "app_name", "application", "target", "query"] {
+                    if let Some(val) = m
+                        .get(alias)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                    {
+                        m.insert("app".to_string(), Value::String(val));
+                        break;
+                    }
+                }
+            }
+            execute_tool_ext(svc, "open_app", &m, false, None).await
+        }
+        "open_tab" => {
+            let mut m = map;
+            if m.get("site")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                for alias in ["url", "website", "target", "query"] {
+                    if let Some(val) = m
+                        .get(alias)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                    {
+                        m.insert("site".to_string(), Value::String(val));
+                        break;
+                    }
+                }
+            }
+            execute_tool_ext(svc, "open_tab", &m, false, None).await
+        }
+        "focus_window" => {
+            let mut m = map;
+            if m.get("target")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                for alias in ["app", "name", "window", "title"] {
+                    if let Some(val) = m
+                        .get(alias)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                    {
+                        m.insert("target".to_string(), Value::String(val));
+                        break;
+                    }
+                }
+            }
+            execute_tool_ext(svc, "focus_window", &m, false, None).await
+        }
+        "draw_guide" => execute_tool_ext(svc, "draw_guide", &map, false, None).await,
+        "clear_guide" => execute_tool_ext(svc, "clear_guide", &map, false, None).await,
+        "act_element" => {
+            let norm = normalize_realtime_act_element_args(&map);
+            let r = execute_tool_ext(svc, "desktop_action", &norm, false, None).await;
+            if svc.store.get_settings().dive_mode {
+                let lbl = match &r {
+                    Ok(s) => format_dive_cursor_summary(s, true),
+                    Err(e) => format_dive_cursor_summary(e, false),
+                };
+                svc.guide_overlay.set_pointer_done_here(lbl, r.is_ok());
+            } else {
+                svc.guide_overlay.hide_pointer();
+            }
+            r
+        }
+        "click_target" => {
+            let mut m = map;
+            let action = m
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("click")
+                .to_string();
+            m.insert("action".to_string(), Value::String(action));
+            let r = execute_tool_ext(svc, "desktop_action", &m, false, None).await;
+            if svc.store.get_settings().dive_mode {
+                let lbl = match &r {
+                    Ok(s) => format_dive_cursor_summary(s, true),
+                    Err(e) => format_dive_cursor_summary(e, false),
+                };
+                svc.guide_overlay.set_pointer_done_here(lbl, r.is_ok());
+            } else {
+                svc.guide_overlay.hide_pointer();
+            }
+            r
+        }
+        "instant_action" => {
+            if let Some(act) = parse_realtime_instant_action(args) {
+                execute_instant_desktop_action_inner(svc, &act, true)
+            } else {
+                let text = args
+                    .get("command")
+                    .or_else(|| args.get("text"))
+                    .or_else(|| args.get("action"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                Err(format!("Perintah instan '{}' tidak dikenali.", text))
+            }
+        }
+        "inspect_screen" => {
+            let include_elements = args
+                .get("include_elements")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let _ = svc.screen_ring.capture_now_if_stale(250);
+            if !include_elements {
+                let wins = tokio::task::spawn_blocking(system::list_visible_windows_info)
+                    .await
+                    .unwrap_or_default();
+                let win_line = wins
+                    .iter()
+                    .take(10)
+                    .map(|(_, stem, title)| {
+                        format!("[{}] {}", stem, title.chars().take(42).collect::<String>())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                Ok(format!(
+                    "Frame layar terbaru sudah dikirim. Jendela terbuka: {}",
+                    if win_line.is_empty() {
+                        "(kosong)".to_string()
+                    } else {
+                        win_line
+                    }
+                ))
+            } else {
+                let mut m = map;
+                m.entry("max_items".to_string()).or_insert_with(|| json!(40));
+                execute_tool_ext(svc, "screen_inspect", &m, false, None).await
+            }
+        }
+        "run_desktop_task" | "delegate_task" => {
+            let task = args
+                .get("task")
+                .or_else(|| args.get("prompt"))
+                .or_else(|| args.get("query"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if task.is_empty() {
+                return "Tugas kosong.".to_string();
+            }
+            let cancel = svc.realtime_live.current_stop_flag();
+            if cancel.load(Ordering::SeqCst) {
+                return "Sesi suara dihentikan.".to_string();
+            }
+            // Run synchronously on SelaBar's full Router/Agent + Dexter-1 executor with `silent = true`
+            // so local TTS never talks over Gemini Live, while live execution steps stream cleanly to the UI.
+            let out = execute_command_inner(
+                svc,
+                &task,
+                &[],
+                true,
+                RouterSurface::Voice,
+                None,
+                None,
+                Some(cancel),
+                false,
+            )
+            .await;
+            let summary = out.text.trim();
+            let final_out = if summary.is_empty() {
+                if out.ok {
+                    "Selesai dikerjakan.".to_string()
+                } else {
+                    "Gagal menjalankan tugas.".to_string()
+                }
+            } else {
+                summary.to_string()
+            };
+            crate::backend::logfile::append(&format!(
+                "[live][tool_res] name={} ok={} cmd=\"{}\" out=\"{}\"",
+                canon_name,
+                out.ok,
+                out.cmd.chars().take(100).collect::<String>(),
+                final_out.chars().take(140).collect::<String>()
+            ));
+            return final_out;
+        }
+        other => execute_tool_ext(svc, other, &map, false, None).await,
+    };
+
+    let out = match res {
+        Ok(msg) => msg,
+        Err(e) => format!("Gagal: {}", e),
+    };
+    crate::backend::logfile::append(&format!(
+        "[live][tool_res] name={} out=\"{}\"",
+        canon_name,
+        out.chars().take(160).collect::<String>()
+    ));
+    out
+}
+
+/// Captures UIA element table + optional hot screenshot, streams DSL commands from the LLM,
+/// and executes each command immediately as soon as its newline arrives.
+pub async fn run_streaming_dsl_task(
+    svc: &BackendServices,
+    goal: &str,
+    cancel: Arc<AtomicBool>,
+) -> Result<String, String> {
+    svc.guide_overlay.ensure_window_started(svc.ui.clone());
+    svc.voice.hotkeys.set_escape_captured(true);
+    svc.guide_overlay.set_pointer_thinking_here("Menganalisis layar...");
+
+    let table = tokio::task::spawn_blocking(|| ui_auto::capture_element_table(None, 80))
+        .await
+        .unwrap_or_default();
+    svc.screen_ring.update_uia_hash(table.hash);
+
+    let s = svc.store.get_settings();
+    let frame_jpeg = if s.ai_screen_stream_enabled {
+        svc.screen_ring
+            .capture_now_if_stale(500)
+            .or_else(|| svc.screen_ring.latest_frame())
+            .map(|f| f.jpeg_bytes)
+    } else {
+        None
+    };
+
+    let sys_prompt = "Kamu adalah eksekutor UI desktop adaptif super cepat (seperti Freefall). Balas HANYA perintah DSL satu baris per langkah (tanpa penjelasan/markdown):\n\
+         PRESS #<id> | CLICK #<id> | TYPE #<id> \"teks\" | FOCUS #<id> | CLICK x y | SCROLL up|down 4 | KEY enter | GUIDE #<id> \"label\" | GUIDE_CLEAR | POINT \"deskripsi\" | WAIT 200 | DONE \"ringkasan singkat\"\n\
+         Gunakan GUIDE otomatis jika pengguna meminta ditunjukkan/dijelaskan, dan PRESS/CLICK/TYPE/SCROLL jika pengguna meminta dieksekusi.";
+    let user_prompt = format!(
+        "Tujuan pengguna: {}\n\nElemen UI aktif:\n{}",
+        goal.trim(),
+        table.format_for_llm(5000)
+    );
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::logic::line_dsl::DslCommand>();
+    let store_c = svc.store.clone();
+    let cancel_c = Arc::clone(&cancel);
+    let stream_handle = svc.rt.spawn(async move {
+        crate::logic::router::chat_stream_lines(
+            &store_c,
+            sys_prompt,
+            &user_prompt,
+            frame_jpeg.as_deref(),
+            tx,
+            Some(cancel_c),
+        )
+        .await
+    });
+
+    let mut logs = Vec::new();
+    let mut last_err: Option<String> = None;
+    let mut ran_any = false;
+    while let Some(cmd) = rx.recv().await {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        ran_any = true;
+        match dispatch_dsl_command(
+            svc,
+            &cmd,
+            &table,
+            &s.dn_ai_access_mode,
+            &s.ai_control_mode,
+            "SelaBar Stream",
+        )
+        .await
+        {
+            Ok(msg) => {
+                if !msg.trim().is_empty() {
+                    logs.push(msg);
+                }
+            }
+            Err(e) => {
+                last_err = Some(e.clone());
+                logs.push(format!("Gagal: {}", e));
+                break;
+            }
+        }
+    }
+
+    svc.guide_overlay.hide_pointer();
+    let stream_res = stream_handle
+        .await
+        .map_err(|e| format!("stream task panicked: {}", e))?;
+
+    if !ran_any {
+        return match stream_res {
+            Ok(txt) if !txt.trim().is_empty() => Ok(txt),
+            Ok(_) => Err("Tidak ada perintah UI yang dihasilkan.".to_string()),
+            Err(e) => Err(e),
+        };
+    }
+
+    if let Some(err) = last_err {
+        if logs.len() <= 1 {
+            return Err(err);
+        }
+    }
+    Ok(logs.last().cloned().unwrap_or_else(|| "Selesai.".to_string()))
+}
+
+fn is_quick_streaming_ui_goal(text: &str) -> bool {
+    let low = text.trim().to_lowercase();
+    if low.len() < 4 || low.len() > 140 || low.contains('?') {
+        return false;
+    }
+    for bad in ["apa ", "bagaimana ", "kenapa ", "mengapa ", "jelaskan ", "cari file", "web ", "berita", "cuaca", "kurs", "jadwal", "todo", "reminder"] {
+        if low.starts_with(bad) || low.contains(bad) {
+            return false;
+        }
+    }
+    [
+        "klik tombol ",
+        "klik ",
+        "pencet ",
+        "tekan tombol ",
+        "tunjukkan ",
+        "sorot ",
+        "guide ke ",
+        "click ",
+        "highlight ",
+    ]
+    .iter()
+    .any(|p| low.starts_with(p))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_command_inner(
     svc: &BackendServices,
     text: &str,
@@ -2729,7 +5385,11 @@ async fn execute_command_inner(
     skip_external_bridges: bool,
 ) -> ExecutionOutput {
     let trimmed = text.trim();
+    let dive_mode = svc.store.get_settings().dive_mode && surface != RouterSurface::Conversation;
     if (trimmed.is_empty() && attachments.is_empty()) || is_cancelled(&cancel) {
+        if dive_mode {
+            svc.guide_overlay.hide_pointer();
+        }
         return ExecutionOutput {
             text: String::new(),
             cmd: String::new(),
@@ -2738,9 +5398,94 @@ async fn execute_command_inner(
         };
     }
 
+    if attachments.is_empty() {
+        if let Some(instant) = crate::logic::intent::parse_instant_desktop_action(trimmed) {
+            let is_stop = matches!(instant, crate::logic::intent::InstantDesktopAction::StopAll);
+            let is_scroll = matches!(instant, crate::logic::intent::InstantDesktopAction::Scroll { .. });
+            match execute_instant_desktop_action_inner(svc, &instant, true) {
+                Ok(msg) => {
+                    let display_msg = if dive_mode {
+                        format_dive_cursor_summary(&msg, true)
+                    } else {
+                        msg
+                    };
+                    if dive_mode && !is_stop && !is_scroll {
+                        svc.guide_overlay
+                            .set_pointer_done_here(&display_msg, true);
+                    }
+                    if !is_stop {
+                        if surface == RouterSurface::Voice {
+                            set_voice_ui_if_active(svc, &cancel, "Selesai", &display_msg, None);
+                        }
+                        if !dive_mode || surface == RouterSurface::Voice {
+                            say_if_enabled_cancellable(svc, silent, &cancel, &display_msg);
+                        }
+                    }
+                    return ExecutionOutput {
+                        text: display_msg,
+                        cmd: "instant_action".to_string(),
+                        cmd_ok: Some(true),
+                        ok: true,
+                    };
+                }
+                Err(err) => {
+                    let display_err = if dive_mode {
+                        format_dive_cursor_summary(&err, false)
+                    } else {
+                        err
+                    };
+                    if dive_mode {
+                        svc.guide_overlay
+                            .set_pointer_done_here(&display_err, false);
+                    }
+                    return ExecutionOutput {
+                        text: display_err,
+                        cmd: "instant_action".to_string(),
+                        cmd_ok: Some(false),
+                        ok: false,
+                    };
+                }
+            }
+        }
+    }
+
     if attachments.is_empty() && prefer_local_parser(surface) {
-        if let Some(out) = try_local_voice_instant(svc, trimmed, silent, &cancel).await {
+        if let Some(mut out) = try_local_voice_instant(svc, trimmed, silent, &cancel).await {
+            if dive_mode {
+                let short_pill = format_dive_cursor_summary(&out.text, out.ok);
+                svc.guide_overlay
+                    .set_pointer_done_here(&short_pill, out.ok);
+                out.text = short_pill;
+            }
             return out;
+        }
+    }
+
+    // Never hijack Dive mode OR Live Voice (Hybrid / Local Live) into legacy single-shot UIA
+    // `run_streaming_dsl_task` — always use Vision-First `run_agent_loop` with norm1000/Dexter-1
+    // and minimal-PowerShell guards!
+    let in_live_voice = surface == RouterSurface::Voice
+        && (svc.voice.hotkeys.is_live() || svc.realtime_live.is_active());
+    if attachments.is_empty()
+        && !dive_mode
+        && !in_live_voice
+        && svc.store.get_settings().ai_streaming_actions
+        && is_quick_streaming_ui_goal(trimmed)
+    {
+        let c = cancel
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        if let Ok(msg) = run_streaming_dsl_task(svc, trimmed, c).await {
+            if !msg.trim().is_empty() {
+                set_voice_ui_if_active(svc, &cancel, "Selesai", &msg, None);
+                say_if_enabled_cancellable(svc, silent, &cancel, &msg);
+                return ExecutionOutput {
+                    text: msg,
+                    cmd: "streaming_dsl".to_string(),
+                    cmd_ok: Some(true),
+                    ok: true,
+                };
+            }
         }
     }
 
@@ -2765,6 +5510,14 @@ async fn execute_command_inner(
             {
                 Ok(reply) if !reply.trim().is_empty() => {
                     let clean_reply = crate::logic::router::clean_markdown(&reply);
+                    let display_reply = if dive_mode {
+                        format_dive_cursor_summary(&clean_reply, true)
+                    } else {
+                        clean_reply
+                    };
+                    if dive_mode {
+                        svc.guide_overlay.set_pointer_done_here(&display_reply, true);
+                    }
                     if let Some(rid) = ask_run_id {
                         svc.ui.send(UiEvent::AskHarnessStep {
                             run_id: rid,
@@ -2774,9 +5527,14 @@ async fn execute_command_inner(
                             ok: true,
                         });
                     }
-                    say_if_enabled_cancellable(svc, silent, &cancel, &clean_reply);
+                    if surface == RouterSurface::Voice {
+                        set_voice_ui_if_active(svc, &cancel, "Selesai", &display_reply, None);
+                    }
+                    if !dive_mode || surface == RouterSurface::Voice {
+                        say_if_enabled_cancellable(svc, silent, &cancel, &display_reply);
+                    }
                     return ExecutionOutput {
-                        text: clean_reply,
+                        text: display_reply,
                         cmd: "openbot".to_string(),
                         cmd_ok: Some(true),
                         ok: true,
@@ -2823,13 +5581,23 @@ async fn try_local_voice_instant(
     if is_cancelled(cancel) {
         return None;
     }
+    let dive_mode = svc.store.get_settings().dive_mode;
     let local = parse_local_action(trimmed)?;
     let cmd_lbl = intent_cmd_label(&local);
-    let msg = run_deterministic_intent_ext(svc, local, silent, None).await.ok()?;
-    set_voice_ui_if_active(svc, cancel, "Selesai", &msg, None);
+    let msg = run_deterministic_intent_ext(svc, local, silent || dive_mode, None)
+        .await
+        .ok()?;
+    let display_msg = if dive_mode {
+        let short = format_dive_cursor_summary(&msg, true);
+        say_if_enabled_cancellable(svc, silent, cancel, &short);
+        short
+    } else {
+        msg
+    };
+    set_voice_ui_if_active(svc, cancel, "Selesai", &display_msg, None);
     let has_cmd = !cmd_lbl.is_empty();
     Some(ExecutionOutput {
-        text: msg,
+        text: display_msg,
         cmd: cmd_lbl,
         cmd_ok: if has_cmd { Some(true) } else { None },
         ok: true,
@@ -2866,6 +5634,504 @@ pub(crate) fn compact_old_snapshot_observations(messages: &mut [Value], keep_rec
     }
 }
 
+fn physical_screen_rect_for_svc(svc: &BackendServices) -> (i32, i32, i32, i32) {
+    if let Some(frame) = svc.screen_ring.latest_frame() {
+        if frame.screen_w > 0 && frame.screen_h > 0 {
+            return (frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
+        }
+    }
+    let _dpi = crate::backend::screen_ring::PhysicalPixels::enter();
+    unsafe {
+        let sw = windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+            windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
+        )
+        .max(640);
+        let sh = windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+            windows::Win32::UI::WindowsAndMessaging::SM_CYSCREEN,
+        )
+        .max(480);
+        (0, 0, sw, sh)
+    }
+}
+
+pub(crate) fn map_norm1000_to_screen_px(
+    nx: i64,
+    ny: i64,
+    screen_rect: (i32, i32, i32, i32),
+) -> Option<(i32, i32)> {
+    let (rx, ry, rw, rh) = screen_rect;
+    if rw <= 0 || rh <= 0 || !(0..=1000).contains(&nx) || !(0..=1000).contains(&ny) {
+        return None;
+    }
+    let px = rx
+        + ((nx as f64 / 1000.0) * (rw - 1).max(0) as f64)
+            .round()
+            .clamp(0.0, (rw - 1).max(0) as f64) as i32;
+    let py = ry
+        + ((ny as f64 / 1000.0) * (rh - 1).max(0) as f64)
+            .round()
+            .clamp(0.0, (rh - 1).max(0) as f64) as i32;
+    Some((px, py))
+}
+
+fn capture_screen_data_url(svc: &BackendServices) -> Option<(String, i32, i32)> {
+    use base64::Engine as _;
+    let frame = svc.screen_ring.capture_now_if_stale(140)?;
+    if frame.jpeg_bytes.is_empty() || frame.screen_w <= 0 || frame.screen_h <= 0 {
+        return None;
+    }
+    let data_url = format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&frame.jpeg_bytes)
+    );
+    Some((data_url, frame.screen_w, frame.screen_h))
+}
+
+fn capture_screen_observation_msg(svc: &BackendServices, caption: &str) -> Option<Value> {
+    let (data_url, sw, sh) = capture_screen_data_url(svc)?;
+    let txt = format!(
+        "{} [Layar {}x{}, grid koordinat norm_x/norm_y 0..1000]",
+        caption, sw, sh
+    );
+    Some(json!({
+        "role": "user",
+        "content": [
+            { "type": "text", "text": txt },
+            { "type": "image_url", "image_url": { "url": data_url } }
+        ]
+    }))
+}
+
+/// Merges a Turn-0 screenshot into the existing `user_msg` so strict OpenAI/Anthropic/Gemini
+/// routers NEVER see two consecutive `role: "user"` messages.
+pub(crate) fn merge_screen_into_user_msg(
+    user_msg: &mut Value,
+    caption: &str,
+    data_url: &str,
+    screen_w: i32,
+    screen_h: i32,
+) {
+    let screen_txt = format!(
+        "{} [Layar {}x{}, grid koordinat norm_x/norm_y 0..1000]",
+        caption, screen_w, screen_h
+    );
+    let img_part = json!({ "type": "image_url", "image_url": { "url": data_url } });
+    if let Some(obj) = user_msg.as_object_mut() {
+        match obj.get_mut("content") {
+            Some(Value::Array(parts)) => {
+                parts.push(json!({ "type": "text", "text": screen_txt }));
+                parts.push(img_part);
+            }
+            Some(Value::String(s)) => {
+                let combined = format!("{}\n\n{}", s, screen_txt);
+                obj.insert(
+                    "content".to_string(),
+                    json!([
+                        { "type": "text", "text": combined },
+                        img_part
+                    ]),
+                );
+            }
+            _ => {
+                obj.insert(
+                    "content".to_string(),
+                    json!([
+                        { "type": "text", "text": screen_txt },
+                        img_part
+                    ]),
+                );
+            }
+        }
+    }
+}
+
+/// Pushes a `role: "user"` message onto `messages`, merging into the trailing `user` message
+/// when `messages.last()` already has `role == "user"` so strict OpenAI/Anthropic/Gemini routers
+/// never see consecutive `role: "user"` turns.
+pub(crate) fn push_or_merge_user_message(messages: &mut Vec<Value>, next_msg: Value) {
+    let is_next_user = next_msg.get("role").and_then(|r| r.as_str()) == Some("user");
+    let is_last_user = messages
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(|r| r.as_str())
+        == Some("user");
+    if !is_next_user || !is_last_user {
+        messages.push(next_msg);
+        return;
+    }
+
+    let next_content = next_msg
+        .get("content")
+        .cloned()
+        .unwrap_or(Value::String(String::new()));
+    let Some(prev_obj) = messages.last_mut().and_then(|m| m.as_object_mut()) else {
+        messages.push(next_msg);
+        return;
+    };
+
+    let prev_content = prev_obj
+        .remove("content")
+        .unwrap_or(Value::String(String::new()));
+
+    let merged = match (prev_content, next_content) {
+        (Value::String(p), Value::String(n)) => {
+            if p.trim().is_empty() {
+                Value::String(n)
+            } else if n.trim().is_empty() {
+                Value::String(p)
+            } else {
+                Value::String(format!("{}\n\n{}", p, n))
+            }
+        }
+        (Value::Array(mut parts), Value::String(n)) => {
+            if !n.trim().is_empty() {
+                parts.push(json!({ "type": "text", "text": n }));
+            }
+            Value::Array(parts)
+        }
+        (Value::String(p), Value::Array(next_parts)) => {
+            let mut parts = Vec::with_capacity(next_parts.len() + 1);
+            if !p.trim().is_empty() {
+                parts.push(json!({ "type": "text", "text": p }));
+            }
+            parts.extend(next_parts);
+            Value::Array(parts)
+        }
+        (Value::Array(mut parts), Value::Array(next_parts)) => {
+            parts.extend(next_parts);
+            Value::Array(parts)
+        }
+        (Value::Null, other) => other,
+        (other, Value::Null) => other,
+        (p, n) => {
+            let ps = p.as_str().map(str::to_string).unwrap_or_else(|| p.to_string());
+            let ns = n.as_str().map(str::to_string).unwrap_or_else(|| n.to_string());
+            Value::String(format!("{}\n\n{}", ps, ns))
+        }
+    };
+    prev_obj.insert("content".to_string(), merged);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VisionErrorDisposition {
+    /// Error is unrelated to images; do not strip images or disable vision.
+    NotImageRelated,
+    /// Error explicitly indicates image/vision/multimodal/media rejection by the provider/model.
+    ExplicitImageRejection,
+    /// Ambiguous HTTP 400/422 while images are present: probe-retry with images stripped,
+    /// and ONLY permanently disable `vision_obs_enabled` if the stripped retry succeeds.
+    ProbeRetryWithoutImages,
+}
+
+pub(crate) fn classify_vision_turn_error(err: &str, has_imgs: bool) -> VisionErrorDisposition {
+    if !has_imgs {
+        return VisionErrorDisposition::NotImageRelated;
+    }
+    let low = err.to_ascii_lowercase();
+    let explicit = low.contains("image")
+        || low.contains("vision")
+        || low.contains("multimodal")
+        || low.contains("media")
+        || low.contains("unsupported mime")
+        || low.contains("invalid_image")
+        || low.contains("image_url")
+        || low.contains("does not support image")
+        || low.contains("expected string")
+        || (low.contains("content")
+            && (low.contains("array") || low.contains("part") || low.contains("type")));
+    if explicit {
+        return VisionErrorDisposition::ExplicitImageRejection;
+    }
+    if low.contains("http 400") || low.contains("http 422") {
+        return VisionErrorDisposition::ProbeRetryWithoutImages;
+    }
+    VisionErrorDisposition::NotImageRelated
+}
+
+pub(crate) fn messages_contain_image(messages: &[Value]) -> bool {
+    messages.iter().any(|msg| {
+        msg.get("content")
+            .and_then(|c| c.as_array())
+            .is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|p| p.get("type").and_then(|t| t.as_str()) == Some("image_url"))
+            })
+    })
+}
+
+pub(crate) fn compact_old_image_observations(messages: &mut [Value], keep_recent_images: usize) {
+    let mut img_indices: Vec<usize> = Vec::new();
+    for (idx, msg) in messages.iter().enumerate() {
+        let Some(parts) = msg.get("content").and_then(|c| c.as_array()) else {
+            continue;
+        };
+        if parts
+            .iter()
+            .any(|p| p.get("type").and_then(|t| t.as_str()) == Some("image_url"))
+        {
+            img_indices.push(idx);
+        }
+    }
+    if img_indices.len() <= keep_recent_images {
+        return;
+    }
+    let drop_n = img_indices.len() - keep_recent_images;
+    for &idx in img_indices.iter().take(drop_n) {
+        if let Some(obj) = messages[idx].as_object_mut() {
+            let text_only = obj
+                .get("content")
+                .and_then(|c| c.as_array())
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|p| {
+                            if p.get("type").and_then(|t| t.as_str()) == Some("text") {
+                                p.get("text").and_then(|s| s.as_str())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            let compact = if text_only.trim().is_empty() {
+                "[Screenshot lama diringkas]".to_string()
+            } else {
+                // Preserve full user prompt text (up to 4000 chars) while dropping old image bytes.
+                format!(
+                    "{} [Screenshot lama diringkas]",
+                    text_only.chars().take(4000).collect::<String>()
+                )
+            };
+            obj.insert("content".to_string(), Value::String(compact));
+        }
+    }
+}
+
+fn strip_all_message_images(messages: &mut [Value]) {
+    compact_old_image_observations(messages, 0);
+}
+
+pub(crate) fn should_attach_turn0_screenshot(
+    text: &str,
+    dive_mode: bool,
+    live_voice_screen_stream: bool,
+) -> bool {
+    if dive_mode || prompt_targets_current_screen(text) {
+        return true;
+    }
+    if live_voice_screen_stream {
+        let low = text.trim().to_ascii_lowercase();
+        const LIVE_DEICTICS: &[&str] = &[
+            "ini", "itu", "sini", "situ", "lihat", "liat", "baca", "jelasin", "jelaskan",
+            "bantu", "error", "eror", "kode", "code", "gambar", "foto", "grafik", "diagram",
+            "tabel", "slide", "video", "youtube", "website", "situs", "tombol", "menu",
+            "tab ", "aplikasi", "jendela", "window", "profil", "profile", "akun", "account",
+            "masuk", "login", "sign in", "log in", "ganti", "pindah", "buka", "pencet",
+            "tekan", "tap", "ketik", "zoom", "chrome", "phi", "edge", "firefox", "zen",
+            "kiri", "kanan", "atas", "bawah", "tengah", "kotak", "ikon", "icon", "warna",
+            "ungu", "biru", "merah", "hijau", "hitam", "putih", "guest", "tamu",
+            // English action/UI phrasing emitted when Hybrid Gemini Live summarizes user turns
+            "select", "pick", "choose", "switch", "open", "click", "press", "type",
+            "scroll", "close", "play", "pause", "skip", "watch", "read", "look", "see",
+            "show", "user", "card", "button", "link", "app", "browser", "screen", "page",
+            "site", "left", "right", "top", "bottom", "center", "middle", "purple",
+            "blue", "green", "red", "black", "white", "this", "that", "here", "there",
+        ];
+        return LIVE_DEICTICS.iter().any(|h| low.contains(h));
+    }
+    false
+}
+
+pub(crate) fn prompt_targets_current_screen(text: &str) -> bool {
+    let low = text.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    const HINTS: &[&str] = &[
+        "layar",
+        "screen",
+        "kuis",
+        "quiz",
+        "soal",
+        "klik",
+        "click",
+        "tombol",
+        "button",
+        "scroll",
+        "gulir",
+        "form",
+        "halaman",
+        "page",
+        "browser",
+        "kerjain",
+        "kerjakan",
+        "jawab",
+        "isi ",
+        "pilih",
+        "select",
+        "pick ",
+        "choose",
+        "switch",
+        "profil",
+        "profile",
+        "akun",
+        "account",
+        "sign in",
+        "log in",
+        "login",
+        "pencet",
+        "tekan",
+        "press ",
+        "tap ",
+        "geser",
+        "kartu",
+        "card",
+        "opsi",
+        "option",
+        "pilihan",
+        "chrome",
+        "tunjukkan",
+        "tunjukin",
+        "highlight",
+        "lingkari",
+        "circle",
+        "tandai",
+        "coret",
+        "annotate",
+        "lanjutin",
+        "lanjutkan",
+        "next",
+        "centang",
+        "ketik di",
+        "type ",
+        "di atas",
+        "paling atas",
+        "top ",
+        "pertama",
+        "first",
+        "kedua",
+        "second",
+        "ketiga",
+        "third",
+        "video",
+        "hasil",
+        "putar",
+        "play",
+        "tutup",
+        "close",
+        "buka yang",
+        "baris",
+        "bagian",
+        "gambar",
+        "foto",
+        "yang ini",
+        "lihat ini",
+        "on screen",
+        "what's on",
+        "what is on",
+    ];
+    HINTS.iter().any(|h| low.contains(h))
+}
+
+pub(crate) fn format_dive_cursor_summary(raw: &str, ok: bool) -> String {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .trim_start_matches(['•', '-', '*', ' ']);
+    if first_line.is_empty() {
+        return if ok {
+            "Selesai".to_string()
+        } else {
+            "Gagal".to_string()
+        };
+    }
+    const MAX_CHARS: usize = 110;
+    if first_line.chars().count() <= MAX_CHARS {
+        return first_line.to_string();
+    }
+    let prefix: String = first_line.chars().take(MAX_CHARS).collect();
+    if let Some(sp) = prefix.rfind(' ') {
+        if sp >= MAX_CHARS / 2 {
+            return format!("{}…", prefix[..sp].trim_end());
+        }
+    }
+    format!("{}…", prefix.trim_end())
+}
+
+fn quantized_tool_sig(name: &str, args: &Map<String, Value>) -> String {
+    if name != "desktop_action" {
+        return format!("{}:{}", name, Value::Object(args.clone()));
+    }
+    let act = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let tgt = args
+        .get("target")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let eid = args.get("elem_id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let nx = args
+        .get("norm_x")
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+        .map(|v| v / 20);
+    let ny = args
+        .get("norm_y")
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+        .map(|v| v / 20);
+    let px = args.get("x").and_then(|v| v.as_i64()).map(|v| v / 30);
+    let py = args.get("y").and_then(|v| v.as_i64()).map(|v| v / 30);
+    let dir = args.get("dir").and_then(|v| v.as_str()).unwrap_or("");
+    let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    format!(
+        "desktop_action:a={act}|t={tgt}|e={eid}|n={nx:?},{ny:?}|p={px:?},{py:?}|d={dir}|txt={}",
+        text.chars().take(24).collect::<String>()
+    )
+}
+
+fn is_desktop_visual_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "open_app"
+            | "focus_window"
+            | "list_windows"
+            | "open_tab"
+            | "screen_inspect"
+            | "inspect_ui_table"
+            | "desktop_action"
+            | "background_act"
+            | "dexter_point"
+            | "draw_guide"
+            | "browser_snapshot"
+            | "browser_act"
+            | "desktop_snapshot"
+            | "desktop_act"
+    )
+}
+
+struct PointerCleanupGuard {
+    overlay: Arc<crate::ui::guide_overlay::GuideOverlayController>,
+    active: Arc<AtomicBool>,
+}
+
+impl Drop for PointerCleanupGuard {
+    fn drop(&mut self) {
+        if self.active.load(Ordering::Relaxed) {
+            self.overlay.hide_pointer_unless_done();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_agent_loop(
     svc: &BackendServices,
     text: &str,
@@ -2881,11 +6147,24 @@ async fn run_agent_loop(
         .unwrap_or_else(|| crate::logic::router::active_session_id(&svc.store));
     let prior_cp = get_session_interrupted(&svc.store, Some(&active_sid));
     let continuing = prior_cp.is_some() && is_continue_prompt(text);
+    // Clear stale interrupted checkpoint as soon as the user issues a fresh command so
+    // old unfinished tasks NEVER hijack new turns or repeat previous actions.
+    if prior_cp.is_some() && !continuing {
+        set_session_interrupted(&svc.store, Some(&svc.ui), Some(&active_sid), None);
+    }
 
-    let mut sys_prompt = build_agent_system_prompt(&svc.store, surface);
-    if let Some(ref cp) = prior_cp {
-        sys_prompt.push_str("\n\n");
-        sys_prompt.push_str(&format_interrupted_context(cp));
+    let settings_now = svc.store.get_settings();
+    let dive_mode = settings_now.dive_mode && surface != RouterSurface::Conversation;
+    let mut sys_prompt = if dive_mode {
+        build_dive_system_prompt(&svc.store)
+    } else {
+        build_agent_system_prompt(&svc.store, surface)
+    };
+    if continuing {
+        if let Some(ref cp) = prior_cp {
+            sys_prompt.push_str("\n\n");
+            sys_prompt.push_str(&format_interrupted_context(cp));
+        }
     }
 
     let mut messages: Vec<Value> = vec![json!({ "role": "system", "content": sys_prompt })];
@@ -2895,15 +6174,58 @@ async fn run_agent_loop(
     } else {
         format!("{} {}", sum, text.trim()).trim().to_string()
     };
-    for entry in convo_recent_for_session(&svc.store, Some(&active_sid), 8) {
+    let hist_limit = if dive_mode {
+        2
+    } else if surface == RouterSurface::Voice {
+        4
+    } else {
+        8
+    };
+    let mut added_history = false;
+    for entry in convo_recent_for_session(&svc.store, Some(&active_sid), hist_limit) {
         if entry.role == "user" && (entry.text.trim() == text.trim() || entry.text.trim() == dedup_str) {
             continue;
         }
-        messages.push(json!({ "role": entry.role, "content": entry.text }));
+        let msg = json!({ "role": entry.role, "content": entry.text });
+        if entry.role == "user" {
+            push_or_merge_user_message(&mut messages, msg);
+        } else {
+            messages.push(msg);
+        }
+        added_history = true;
     }
-    let (user_msg, plain_fallback, used_images) =
-        build_user_message_with_attachments(svc, text, attachments).await;
-    messages.push(user_msg);
+    let prompt_for_turn = if added_history && !continuing && surface != RouterSurface::Conversation {
+        format!(
+            "[PERINTAH BARU GILIRAN INI — JALANKAN HANYA INI, JANGAN ULANGI AKSI/PENCARIAN GILIRAN LAMA]: {}",
+            text.trim()
+        )
+    } else {
+        text.to_string()
+    };
+    let (mut user_msg, plain_fallback, used_images) =
+        build_user_message_with_attachments(svc, &prompt_for_turn, attachments).await;
+
+    // Vision-First Turn 0: merge live screenshot into `user_msg` (NEVER push two consecutive user
+    // messages!) when in Dive mode, screen-targeting prompts, or Live Voice (Hybrid or Local Live).
+    let mut vision_obs_enabled = true;
+    let mut turn0_screen_attached = false;
+    let is_live_voice = surface == RouterSurface::Voice
+        && (svc.voice.hotkeys.is_live() || svc.realtime_live.is_active());
+    let live_voice_stream = is_live_voice
+        && (settings_now.ai_screen_stream_enabled || svc.realtime_live.is_active());
+    if !used_images && should_attach_turn0_screenshot(text, dive_mode, live_voice_stream) {
+        if let Some((data_url, sw, sh)) = capture_screen_data_url(svc) {
+            merge_screen_into_user_msg(
+                &mut user_msg,
+                "Screenshot layar aktif saat ini (baca langsung sebelum/saat aksi; jika target seperti profil Chrome/tombol/kartu terlihat, langsung klik pakai desktop_action tanpa PowerShell!).",
+                &data_url,
+                sw,
+                sh,
+            );
+            turn0_screen_attached = true;
+        }
+    }
+    push_or_merge_user_message(&mut messages, user_msg);
 
     let seed_prompt = if continuing {
         prior_cp
@@ -2945,37 +6267,84 @@ async fn run_agent_loop(
     let mut voice_steps: Vec<VoiceStepStatus> = Vec::new();
     let mut last_err_sig = String::new();
     let mut consecutive_err_count = 0u32;
+    let mut recent_tool_sigs: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut no_change_streak = 0u32;
+    let mut no_change_click_streak = 0u32;
+    let prompt_low_for_loop = text.to_ascii_lowercase();
+    let is_quiz_prompt = ["kuis", "quiz", "soal", "wayground", "quizizz", "attempt", "ujian"]
+        .iter()
+        .any(|k| prompt_low_for_loop.contains(k));
     let mut web_search_calls = 0usize;
     let mut web_fetch_calls = 0usize;
+    let pointer_active = Arc::new(AtomicBool::new(false));
+    let _pointer_guard = PointerCleanupGuard {
+        overlay: Arc::clone(&svc.guide_overlay),
+        active: Arc::clone(&pointer_active),
+    };
+    if dive_mode {
+        pointer_active.store(true, Ordering::Relaxed);
+        svc.guide_overlay.ensure_window_started(svc.ui.clone());
+        svc.voice.hotkeys.set_escape_captured(true);
+        svc.guide_overlay
+            .set_pointer_thinking_here(format!("Dive: {}", format_dive_cursor_summary(text, true)));
+    }
 
     for turn in 0..MAX_STEPS {
         if is_cancelled(&cancel) {
             return cancelled_output();
         }
+        compact_old_image_observations(&mut messages, 1);
         if turn >= 3 {
             compact_old_snapshot_observations(&mut messages, 4);
+        }
+        if pointer_active.load(Ordering::Relaxed) && turn > 0 {
+            svc.guide_overlay.set_pointer_thinking_here(if dive_mode {
+                "Dive..."
+            } else {
+                "AI sedang berpikir..."
+            });
         }
         let mut turn_res = agent_step(&svc.store, Some(&svc.ui), surface, &messages, true).await;
         if is_cancelled(&cancel) {
             return cancelled_output();
         }
-        if turn == 0 && used_images {
-            if let Some(err) = turn_res.error.as_deref() {
-                let low = err.to_lowercase();
-                if low.contains("image")
-                    || low.contains("vision")
-                    || low.contains("multimodal")
-                    || low.contains("content")
-                    || low.contains("http 400")
-                    || low.contains("http 422")
-                {
-                    if let Some(last) = messages.last_mut() {
-                        *last = json!({ "role": "user", "content": plain_fallback });
+        if let Some(err) = turn_res.error.as_deref() {
+            let has_imgs = messages_contain_image(&messages);
+            let disposition = classify_vision_turn_error(err, has_imgs);
+            if disposition != VisionErrorDisposition::NotImageRelated
+                && (used_images || turn0_screen_attached || vision_obs_enabled)
+            {
+                let mut stripped_msgs = messages.clone();
+                strip_all_message_images(&mut stripped_msgs);
+                if turn == 0 && used_images {
+                    if let Some(last_u) = stripped_msgs
+                        .iter_mut()
+                        .rev()
+                        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+                    {
+                        *last_u = json!({ "role": "user", "content": plain_fallback });
                     }
-                    turn_res = agent_step(&svc.store, Some(&svc.ui), surface, &messages, true).await;
-                    if is_cancelled(&cancel) {
-                        return cancelled_output();
+                }
+                let retry_res =
+                    agent_step(&svc.store, Some(&svc.ui), surface, &stripped_msgs, true).await;
+                if is_cancelled(&cancel) {
+                    return cancelled_output();
+                }
+                match disposition {
+                    VisionErrorDisposition::ExplicitImageRejection => {
+                        vision_obs_enabled = false;
+                        messages = stripped_msgs;
+                        turn_res = retry_res;
                     }
+                    VisionErrorDisposition::ProbeRetryWithoutImages => {
+                        // Only permanently disable vision if stripping images actually resolved the 400/422.
+                        if retry_res.error.is_none() {
+                            vision_obs_enabled = false;
+                            messages = stripped_msgs;
+                            turn_res = retry_res;
+                        }
+                    }
+                    VisionErrorDisposition::NotImageRelated => {}
                 }
             }
         }
@@ -2985,15 +6354,31 @@ async fn run_agent_loop(
             }
             guard.failure_reason = Some(err.clone());
             guard.partial_note = executed_cmds.join(" -> ");
+            let short_err = format_dive_cursor_summary(&err, false);
+            if dive_mode {
+                pointer_active.store(false, Ordering::Relaxed);
+                svc.guide_overlay.set_pointer_done_here(&short_err, false);
+            }
             if !(surface == RouterSurface::Voice && is_router_unavailable_err(&err)) {
-                say_if_enabled_cancellable(svc, silent, &cancel, &err);
-                if surface == RouterSurface::Voice {
+                let spoken_or_shown = if dive_mode {
+                    short_err.as_str()
+                } else {
+                    err.as_str()
+                };
+                if !dive_mode {
+                    say_if_enabled_cancellable(svc, silent, &cancel, spoken_or_shown);
+                }
+                if surface == RouterSurface::Voice && !dive_mode {
                     set_voice_ui_if_active(
                         svc,
                         &cancel,
                         "Gagal",
-                        &err,
-                        if voice_steps.is_empty() { None } else { Some(voice_steps) },
+                        spoken_or_shown,
+                        if voice_steps.is_empty() {
+                            None
+                        } else {
+                            Some(voice_steps)
+                        },
                     );
                 }
             }
@@ -3011,18 +6396,34 @@ async fn run_agent_loop(
             }
             guard.finished_ok = true;
             let final_text = clean_markdown(&turn_res.content);
-            say_if_enabled_cancellable(svc, silent, &cancel, &final_text);
-            if surface == RouterSurface::Voice {
+            let short_pill = format_dive_cursor_summary(&final_text, true);
+            if dive_mode {
+                pointer_active.store(false, Ordering::Relaxed);
+                svc.guide_overlay.set_pointer_done_here(&short_pill, true);
+            }
+            let voice_display = if dive_mode {
+                short_pill.as_str()
+            } else {
+                final_text.as_str()
+            };
+            if !dive_mode {
+                say_if_enabled_cancellable(svc, silent, &cancel, voice_display);
+            }
+            if surface == RouterSurface::Voice && !dive_mode {
                 set_voice_ui_if_active(
                     svc,
                     &cancel,
                     "Selesai",
-                    &final_text,
-                    if voice_steps.is_empty() { None } else { Some(voice_steps) },
+                    voice_display,
+                    if voice_steps.is_empty() {
+                        None
+                    } else {
+                        Some(voice_steps)
+                    },
                 );
             }
             return ExecutionOutput {
-                text: final_text,
+                text: if dive_mode { short_pill } else { final_text },
                 cmd: executed_cmds.join(" && "),
                 cmd_ok: if executed_cmds.is_empty() {
                     None
@@ -3038,6 +6439,8 @@ async fn run_agent_loop(
         }
 
         let mut text_observations: Vec<String> = Vec::new();
+        let mut ran_visual_tool = false;
+        let mut loop_detected_this_turn = false;
 
         for tc in &turn_res.tool_calls {
             if is_cancelled(&cancel) {
@@ -3054,6 +6457,35 @@ async fn run_agent_loop(
                     text_observations.push(format!("[HASIL {}]: {}", tc.name, block_msg));
                 }
                 continue;
+            }
+            if tc.name == "shell" {
+                let shell_cmd = tc
+                    .args
+                    .get("cmd")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if let Some(block_msg) =
+                    should_block_shell_in_live_voice(is_live_voice, text, shell_cmd)
+                {
+                    crate::backend::logfile::append(&format!(
+                        "[live][shell_blocked] live={} cmd=\"{}\"",
+                        is_live_voice,
+                        shell_cmd.chars().take(120).collect::<String>()
+                    ));
+                    // Trigger a fresh live screenshot observation so the model immediately clicks visually!
+                    ran_visual_tool = true;
+                    if turn_res.used_native_tools {
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": block_msg,
+                        }));
+                    } else {
+                        text_observations.push(format!("[HASIL shell]: {}", block_msg));
+                    }
+                    continue;
+                }
             }
             if tc.name == "web_search" {
                 if web_search_calls >= MAX_WEB_SEARCHES_PER_TURN {
@@ -3100,7 +6532,13 @@ async fn run_agent_loop(
             let access_mode = svc.store.get_settings().dn_ai_access_mode;
             if let Some((title, detail)) = step_needs_approval(&step, &access_mode) {
                 if surface == RouterSurface::Voice {
-                    set_voice_ui_if_active(svc, &cancel, "Menunggu Izin...", &title, Some(voice_steps.clone()));
+                    set_voice_ui_if_active(
+                        svc,
+                        &cancel,
+                        "Menunggu Izin...",
+                        &title,
+                        if dive_mode { None } else { Some(voice_steps.clone()) },
+                    );
                 } else if surface == RouterSurface::Conversation {
                     svc.ui.send(UiEvent::ConvoHarnessStep {
                         cmd: label.clone(),
@@ -3118,8 +6556,14 @@ async fn run_agent_loop(
                     });
                 }
 
-                let approved = if let Some(rid) = ask_run_id {
-                    request_ask_inline_approval(svc, rid, &tc.name, &title, &detail).await
+                // In Dive mode the Ask popup auto-dismisses on submit, so inline Ask approval would be
+                // invisible and deadlock — always route Dive approvals to the visible standalone approval card.
+                let approved = if !dive_mode {
+                    if let Some(rid) = ask_run_id {
+                        request_ask_inline_approval(svc, rid, &tc.name, &title, &detail).await
+                    } else {
+                        request_user_approval(svc, &tc.name, &title, &detail).await
+                    }
                 } else {
                     request_user_approval(svc, &tc.name, &title, &detail).await
                 };
@@ -3173,6 +6617,41 @@ async fn run_agent_loop(
             if is_cancelled(&cancel) {
                 return cancelled_output();
             }
+            if is_desktop_visual_tool(&tc.name) {
+                ran_visual_tool = true;
+                pointer_active.store(true, Ordering::Relaxed);
+                svc.guide_overlay.ensure_window_started(svc.ui.clone());
+                svc.voice.hotkeys.set_escape_captured(true);
+                if dive_mode
+                    || matches!(
+                        tc.name.as_str(),
+                        "open_app"
+                            | "focus_window"
+                            | "list_windows"
+                            | "open_tab"
+                            | "screen_inspect"
+                            | "inspect_ui_table"
+                            | "browser_snapshot"
+                            | "desktop_snapshot"
+                    )
+                {
+                    svc.guide_overlay
+                        .set_pointer_thinking_here(label.chars().take(36).collect::<String>());
+                }
+            }
+            let call_sig = quantized_tool_sig(&tc.name, &tc.args);
+            let repeat_hits = recent_tool_sigs.iter().filter(|s| **s == call_sig).count();
+            let alternating_cycle = recent_tool_sigs.len() >= 3
+                && recent_tool_sigs.get(recent_tool_sigs.len() - 2) == Some(&call_sig)
+                && recent_tool_sigs.get(recent_tool_sigs.len() - 3)
+                    == recent_tool_sigs.back();
+            if (repeat_hits >= 1 || alternating_cycle) && is_desktop_visual_tool(&tc.name) {
+                loop_detected_this_turn = true;
+            }
+            recent_tool_sigs.push_back(call_sig);
+            while recent_tool_sigs.len() > 10 {
+                recent_tool_sigs.pop_front();
+            }
             voice_steps[v_idx].state = StepProgress::Active;
             if let Some(rid) = ask_run_id {
                 svc.ui.send(UiEvent::AskHarnessStep {
@@ -3188,7 +6667,7 @@ async fn run_agent_loop(
                     running: true,
                     ok: None,
                 });
-            } else if surface == RouterSurface::Voice {
+            } else if surface == RouterSurface::Voice && !dive_mode {
                 set_voice_ui_if_active(svc, &cancel, "Menjalankan...", &label, Some(voice_steps.clone()));
             }
 
@@ -3240,14 +6719,30 @@ async fn run_agent_loop(
                     running: false,
                     ok: Some(ok),
                 });
-            } else if surface == RouterSurface::Voice {
+            } else if surface == RouterSurface::Voice && !dive_mode {
                 set_voice_ui_if_active(svc, &cancel, "Menjawab", "", Some(voice_steps.clone()));
             }
 
+            let is_click_like = tc.name == "desktop_action"
+                && matches!(
+                    tc.args.get("action").and_then(|v| v.as_str()).unwrap_or(""),
+                    "click" | "press" | "double_click" | "click_xy"
+                );
             let mut obs_raw = match exec_res {
                 Ok(s) => {
                     last_err_sig.clear();
                     consecutive_err_count = 0;
+                    if s.contains("[layar belum berubah") {
+                        no_change_streak = no_change_streak.saturating_add(1);
+                        if is_click_like {
+                            no_change_click_streak = no_change_click_streak.saturating_add(1);
+                        }
+                    } else if is_desktop_visual_tool(&tc.name) {
+                        no_change_streak = 0;
+                        if is_click_like {
+                            no_change_click_streak = 0;
+                        }
+                    }
                     s
                 }
                 Err(e) => {
@@ -3258,9 +6753,10 @@ async fn run_agent_loop(
                         last_err_sig = sig;
                         consecutive_err_count = 1;
                     }
-                    if consecutive_err_count >= 3 {
+                    if consecutive_err_count >= 2 {
+                        loop_detected_this_turn = true;
                         format!(
-                            "ERROR: {} (gagal {}x berulang; segera scroll atau panggil browser_snapshot(include_text=true) baru, jangan ulangi argumen persis yang sama!)",
+                            "ERROR: {} (gagal {}x berulang; JANGAN ulangi argumen sama — baca screenshot terbaru lalu pakai desktop_action dengan norm_x/norm_y atau scroll!)",
                             e, consecutive_err_count
                         )
                     } else {
@@ -3268,6 +6764,9 @@ async fn run_agent_loop(
                     }
                 }
             };
+            if no_change_streak >= 2 {
+                loop_detected_this_turn = true;
+            }
             if obs_raw.chars().count() > 6000 {
                 obs_raw = obs_raw.chars().take(6000).collect();
             }
@@ -3285,23 +6784,83 @@ async fn run_agent_loop(
         }
 
         if !turn_res.used_native_tools && !text_observations.is_empty() {
-            messages.push(json!({
-                "role": "user",
-                "content": format!(
-                    "Hasil eksekusi nyata:\n{}\n\nLanjutkan langkah tool berikutnya jika perlu, atau berikan jawaban final ke pengguna.",
-                    text_observations.join("\n\n")
-                )
-            }));
+            push_or_merge_user_message(
+                &mut messages,
+                json!({
+                    "role": "user",
+                    "content": format!(
+                        "Hasil eksekusi nyata:\n{}\n\nLanjutkan langkah tool berikutnya jika perlu, atau berikan jawaban final ke pengguna.",
+                        text_observations.join("\n\n")
+                    )
+                }),
+            );
+        }
+
+        // Hard circuit breaker: if 6+ consecutive clicks produced zero screen change
+        // (e.g., clicking read-only Wayground quiz review cards or an unavailable submenu),
+        // stop immediately and synthesize a clean report instead of looping for minutes!
+        if no_change_click_streak >= 6 {
+            crate::backend::logfile::append(
+                "[agent][anti_loop] breaking loop after 6 consecutive no-change clicks",
+            );
+            break;
+        }
+
+        // Vision-First loop: after any screen/browser/desktop action, attach ONE fresh live screenshot
+        // so the model actually SEES the updated UI (quiz navigation, Next page, radio selections, etc.)!
+        // Always merge into the trailing `user` message if one already exists (non-native tool path).
+        if ran_visual_tool && vision_obs_enabled && !is_cancelled(&cancel) {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let caption = if no_change_click_streak >= 4 {
+                "[ANTI-LOOP KRITIS] Sudah 4+ klik berturut-turut tetapi layar TIDAK berubah sama sekali! Periksa screenshot ini dengan teliti: (1) Jika kuis SUDAH disubmit / menampilkan halaman Hasil/Skor/Review (read-only), ATAU tugas sudah selesai, BERHENTI memanggil tool sekarang juga dan berikan jawaban final! (2) Jika menu dropdown/effort tidak berubah saat diklik, coba desktop_action(action=\"hover\", ...) pada item/panah submenu atau screen_inspect — jika opsi memang tidak tersedia, BERHENTI dan jelaskan ke pengguna."
+            } else if loop_detected_this_turn {
+                if is_quiz_prompt {
+                    "[ANTI-LOOP] Aksi sebelumnya berulang atau layar belum berubah! PERIKSA DULU screenshot ini: jika kuis SUDAH disubmit atau menampilkan halaman Hasil/Skor/Review (tanda benar/salah, Play Again/Finish review), itu READ-ONLY — BERHENTI segera dan laporkan hasilnya! Jika kuis masih berlangsung, DILARANG klik soal/opsi yang sama lagi; scroll bawah (dir=\"down\", amount=7) lalu klik 'Next page' atau nomor soal kosong di Quiz Navigation."
+                } else {
+                    "[ANTI-LOOP] Aksi sebelumnya berulang atau layar belum berubah! DILARANG mengulang klik target yang sama. Periksa screenshot terbaru ini: (1) Jika tugas sebenarnya sudah selesai, langsung beri jawaban final. (2) Jika sedang membuka submenu/effort model (mis. Low/Medium/High), coba desktop_action(action=\"hover\", norm_x=..., norm_y=...) pada baris item atau panah `>`, atau panggil screen_inspect untuk melihat elemen popup. (3) Jika mengetik di kotak chat/pencarian, gunakan screen_inspect lalu desktop_action(action=\"type\", elem_id=..., submit=true)."
+                }
+            } else if is_quiz_prompt {
+                "Screenshot layar terbaru setelah aksi. Periksa: jika kuis SUDAH disubmit atau menampilkan halaman Hasil/Skor/Review (read-only), BERHENTI segera dan laporkan hasilnya; jika masih ada soal belum terjawab, langsung lanjutkan aksi berikutnya."
+            } else {
+                "Screenshot layar terbaru setelah aksi. Periksa apakah tujuan pengguna sudah tercapai; jika sudah selesai, langsung berikan jawaban final — jika belum, lanjutkan langkah berikutnya."
+            };
+            if let Some(screen_msg) = capture_screen_observation_msg(svc, caption) {
+                push_or_merge_user_message(&mut messages, screen_msg);
+            } else if loop_detected_this_turn {
+                push_or_merge_user_message(
+                    &mut messages,
+                    json!({
+                        "role": "user",
+                        "content": caption
+                    }),
+                );
+            }
+        } else if loop_detected_this_turn {
+            push_or_merge_user_message(
+                &mut messages,
+                json!({
+                    "role": "user",
+                    "content": "[ANTI-LOOP] Hindari mengulangi langkah yang sama; jika tugas sudah selesai (atau halaman read-only), berhenti dan jawab pengguna — jika belum, gunakan pendekatan lain (hover submenu / screen_inspect / norm_x,norm_y)."
+                }),
+            );
         }
     }
 
     if is_cancelled(&cancel) {
         return cancelled_output();
     }
-    messages.push(json!({
-        "role": "user",
-        "content": "Langkah eksekusi selesai. Ringkas semua hasil nyata yang sudah kamu temukan di atas dalam bahasa Indonesia yang jelas untuk pengguna (tanpa memanggil tool lagi)."
-    }));
+    compact_old_image_observations(&mut messages, 1);
+    push_or_merge_user_message(
+        &mut messages,
+        json!({
+            "role": "user",
+            "content": if dive_mode {
+                "Langkah eksekusi selesai. Balas HANYA 2-8 kata ringkas untuk pil kursor (tanpa markdown)."
+            } else {
+                "Langkah eksekusi selesai. Ringkas semua hasil nyata yang sudah kamu temukan di atas dalam bahasa Indonesia yang jelas untuk pengguna (tanpa memanggil tool lagi)."
+            }
+        }),
+    );
     let synth = agent_step(&svc.store, Some(&svc.ui), surface, &messages, false).await;
     if is_cancelled(&cancel) {
         return cancelled_output();
@@ -3320,18 +6879,35 @@ async fn run_agent_loop(
     if !synth_failed {
         guard.finished_ok = true;
     }
-    say_if_enabled_cancellable(svc, silent, &cancel, &out);
-    if surface == RouterSurface::Voice {
+    let short_pill = format_dive_cursor_summary(&out, !synth_failed);
+    if dive_mode {
+        pointer_active.store(false, Ordering::Relaxed);
+        svc.guide_overlay
+            .set_pointer_done_here(&short_pill, !synth_failed);
+    }
+    let voice_display = if dive_mode {
+        short_pill.as_str()
+    } else {
+        out.as_str()
+    };
+    if !dive_mode {
+        say_if_enabled_cancellable(svc, silent, &cancel, voice_display);
+    }
+    if surface == RouterSurface::Voice && !dive_mode {
         set_voice_ui_if_active(
             svc,
             &cancel,
             if synth_failed { "Gagal" } else { "Selesai" },
-            &out,
-            if voice_steps.is_empty() { None } else { Some(voice_steps) },
+            voice_display,
+            if voice_steps.is_empty() {
+                None
+            } else {
+                Some(voice_steps)
+            },
         );
     }
     ExecutionOutput {
-        text: out,
+        text: if dive_mode { short_pill } else { out },
         cmd: executed_cmds.join(" && "),
         cmd_ok: last_ok.or(Some(!synth_failed)),
         ok: if synth_failed {
@@ -3342,6 +6918,7 @@ async fn run_agent_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_ai_text_internal(
     svc: &BackendServices,
     text: &str,
@@ -3355,9 +6932,15 @@ async fn handle_ai_text_internal(
     if is_cancelled(&cancel) {
         return cancelled_output();
     }
+    let dive_mode = svc.store.get_settings().dive_mode && surface != RouterSurface::Conversation;
     let sid = session_id.unwrap_or_else(|| crate::logic::router::active_session_id(&svc.store));
     if surface == RouterSurface::Voice {
-        set_voice_ui_if_active(svc, &cancel, "Menjawab", text, None);
+        let initial_txt = if dive_mode {
+            format_dive_cursor_summary(text, true)
+        } else {
+            text.to_string()
+        };
+        set_voice_ui_if_active(svc, &cancel, "Menjawab", &initial_txt, None);
     }
 
     let mut res = run_agent_loop(
@@ -3375,11 +6958,22 @@ async fn handle_ai_text_internal(
         return cancelled_output();
     }
     if surface == RouterSurface::Voice && !res.ok && is_router_unavailable_err(&res.text) {
-        if let Some(local_out) = try_local_voice_instant(svc, text, silent, &cancel).await {
+        if let Some(mut local_out) = try_local_voice_instant(svc, text, silent, &cancel).await {
+            if dive_mode {
+                let short_local = format_dive_cursor_summary(&local_out.text, local_out.ok);
+                svc.guide_overlay
+                    .set_pointer_done_here(&short_local, local_out.ok);
+                local_out.text = short_local;
+            }
             res = local_out;
         } else {
-            say_if_enabled_cancellable(svc, silent, &cancel, &res.text);
-            set_voice_ui_if_active(svc, &cancel, "Gagal", &res.text, None);
+            let err_display = if dive_mode {
+                format_dive_cursor_summary(&res.text, false)
+            } else {
+                res.text.clone()
+            };
+            say_if_enabled_cancellable(svc, silent, &cancel, &err_display);
+            set_voice_ui_if_active(svc, &cancel, "Gagal", &err_display, None);
         }
     }
     if surface == RouterSurface::Voice && !res.text.trim().is_empty() {
@@ -3635,15 +7229,40 @@ fn start_voice_session_turn(
     turn_idx: u32,
     empty_retries: u32,
 ) {
+    let settings = svc.store.get_settings();
+    if is_live_loop
+        && mode == PttMode::Command
+        && turn_idx == 0
+        && empty_retries == 0
+        && settings.live_voice_engine.eq_ignore_ascii_case("realtime_duplex")
+    {
+        let svc_tool = svc.clone();
+        let tool_handler: crate::voice::realtime_live::ToolDispatchFn = Arc::new(move |name, args| {
+            let s = svc_tool.clone();
+            Box::pin(async move { execute_realtime_tool(&s, &name, &args).await })
+        });
+        match svc.realtime_live.start(svc.clone(), tool_handler) {
+            Ok(()) => return,
+            Err(msg) => {
+                set_voice_ui(
+                    &svc,
+                    "Fallback",
+                    &format!("Realtime tidak aktif ({}) — memakai Live Lokal.", msg),
+                    None,
+                );
+            }
+        }
+    }
+
     if !crate::voice::whisper::is_available() {
-        svc.voice.cancel_all_voice();
+        svc.stop_all_voice();
         svc.ui.send(UiEvent::VoiceLiveActive(false));
         svc.ui.send(UiEvent::WhisperDownloadPrompt);
         return;
     }
 
     if turn_idx == 0 && empty_retries == 0 {
-        svc.voice.cancel_all_voice();
+        svc.stop_all_voice();
     }
 
     let settings = svc.store.get_settings();
@@ -3653,6 +7272,7 @@ fn start_voice_session_turn(
         say_if_enabled(&svc, false, msg);
         svc.voice.hotkeys.set_busy(false);
         svc.voice.hotkeys.set_live(false);
+        svc.screen_ring.stop_session();
         svc.ui.send(UiEvent::VoiceLiveActive(false));
         return;
     }
@@ -3660,6 +7280,9 @@ fn start_voice_session_turn(
     let hwnd = svc.ui.get_hwnd();
     win::capture_paste_target(hwnd);
     let live_active = is_live_loop && mode == PttMode::Command;
+    if live_active && settings.ai_screen_stream_enabled && turn_idx == 0 && empty_retries == 0 {
+        svc.screen_ring.start_session(settings.ai_private_window_mode);
+    }
     svc.voice.hotkeys.set_live(live_active);
     svc.ui.send(UiEvent::VoiceLiveActive(live_active));
 
@@ -3718,6 +7341,7 @@ fn start_voice_session_turn(
                         return;
                     }
                     svc_async.voice.hotkeys.set_live(false);
+                    svc_async.screen_ring.stop_session();
                     svc_async.ui.send(UiEvent::VoiceLiveActive(false));
                     svc_async.voice.hotkeys.set_busy(false);
                     release_voice_mem(&svc_async);
@@ -3734,6 +7358,7 @@ fn start_voice_session_turn(
                         return;
                     }
                     svc_async.voice.hotkeys.set_live(false);
+                    svc_async.screen_ring.stop_session();
                     svc_async.ui.send(UiEvent::VoiceLiveActive(false));
                     svc_async.voice.hotkeys.set_busy(false);
                     release_voice_mem(&svc_async);
@@ -3769,6 +7394,7 @@ fn start_voice_session_turn(
                             return;
                         }
                         svc_async.voice.hotkeys.set_live(false);
+                        svc_async.screen_ring.stop_session();
                         svc_async.ui.send(UiEvent::VoiceLiveActive(false));
                         set_voice_ui_gen(&svc_async, my_gen, "Gagal", &e, None);
                         svc_async.voice.hotkeys.set_busy(false);
@@ -3826,6 +7452,7 @@ fn start_voice_session_turn(
                                 return;
                             }
                             svc_async.voice.hotkeys.set_live(false);
+                            svc_async.screen_ring.stop_session();
                             svc_async.ui.send(UiEvent::VoiceLiveActive(false));
                             say_if_enabled_cancellable(
                                 &svc_async,
@@ -3839,8 +7466,14 @@ fn start_voice_session_turn(
                             return;
                         }
 
-                        set_voice_ui_gen(&svc_async, my_gen, "Menjawab", &transcript, None);
-                        let reply = execute_command_inner(
+                        let voice_dive = svc_async.store.get_settings().dive_mode;
+                        let voice_q_preview = if voice_dive {
+                            format_dive_cursor_summary(&transcript, true)
+                        } else {
+                            transcript.clone()
+                        };
+                        set_voice_ui_gen(&svc_async, my_gen, "Menjawab", &voice_q_preview, None);
+                        let reply_out = execute_command_inner(
                             &svc_async,
                             &transcript,
                             &[],
@@ -3851,13 +7484,18 @@ fn start_voice_session_turn(
                             Some(Arc::clone(&cancel_task)),
                             false,
                         )
-                        .await
-                        .text;
+                        .await;
+                        let reply = if voice_dive {
+                            format_dive_cursor_summary(&reply_out.text, reply_out.ok)
+                        } else {
+                            reply_out.text
+                        };
                         if is_stale() {
                             return;
                         }
                         if is_goodbye_reply(&reply) {
                             svc_async.voice.hotkeys.set_live(false);
+                            svc_async.screen_ring.stop_session();
                             svc_async.ui.send(UiEvent::VoiceLiveActive(false));
                             set_voice_ui_gen(&svc_async, my_gen, "Selesai", &reply, None);
                             svc_async.voice.hotkeys.set_busy(false);
@@ -3866,19 +7504,63 @@ fn start_voice_session_turn(
                         }
 
                         if svc_async.voice.hotkeys.is_live() && !is_stale() {
-                            if svc_async.voice.is_speaking() {
+                            if voice_dive {
+                                // Dive mode: NO TTS voice, show short text right beside the real OS cursor,
+                                // then immediately re-arm live recording so the loop feels instant.
+                                svc_async.guide_overlay.ensure_window_started(svc_async.ui.clone());
+                                svc_async.guide_overlay.set_pointer_done_here(&reply, reply_out.ok);
+                                svc_async.voice.hotkeys.set_busy(false);
+                                release_voice_mem(&svc_async);
+                                tokio::time::sleep(Duration::from_millis(350)).await;
+                                if svc_async.voice.hotkeys.is_live() && !is_stale() {
+                                    start_voice_session_turn(
+                                        svc_async.clone(),
+                                        PttMode::Command,
+                                        true,
+                                        turn_idx + 1,
+                                        0,
+                                    );
+                                    return;
+                                }
+                            } else if svc_async.voice.is_speaking() {
                                 set_voice_ui_gen(&svc_async, my_gen, "Berbicara", &reply, None);
-                                for _ in 0..150 {
-                                    if !svc_async.voice.is_speaking()
+                                let barged_in = Arc::new(AtomicBool::new(false));
+                                let barge_mic = if svc_async.store.get_settings().realtime_barge_in {
+                                    let bf = Arc::clone(&barged_in);
+                                    let voice_c = Arc::clone(&svc_async.voice);
+                                    svc_async
+                                        .voice
+                                        .start_barge_in_monitor(move || {
+                                            bf.store(true, Ordering::SeqCst);
+                                            voice_c.stop_speech();
+                                        })
+                                        .ok()
+                                } else {
+                                    None
+                                };
+                                // Wait up to 60s so longer spoken responses NEVER overlap with the next mic turn.
+                                for _ in 0..600 {
+                                    if barged_in.load(Ordering::Relaxed)
+                                        || !svc_async.voice.is_speaking()
                                         || !svc_async.voice.hotkeys.is_live()
                                         || is_stale()
                                     {
                                         break;
                                     }
-                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                }
+                                if let Some(cap) = barge_mic {
+                                    cap.stop();
+                                    drop(cap);
                                 }
                                 if svc_async.voice.hotkeys.is_live() && !is_stale() {
-                                    tokio::time::sleep(Duration::from_millis(450)).await;
+                                    // Acoustic echo-drain pause so residual TTS speaker audio cannot leak into Whisper.
+                                    let drain_ms = if barged_in.load(Ordering::Relaxed) {
+                                        300
+                                    } else {
+                                        450
+                                    };
+                                    tokio::time::sleep(Duration::from_millis(drain_ms)).await;
                                     if svc_async.voice.hotkeys.is_live() && !is_stale() {
                                         start_voice_session_turn(
                                             svc_async.clone(),
@@ -3948,6 +7630,7 @@ fn start_voice_session_turn(
             set_voice_ui(&svc, "Gagal", &e, None);
             svc.voice.hotkeys.set_busy(false);
             svc.voice.hotkeys.set_live(false);
+            svc.screen_ring.stop_session();
             svc.ui.send(UiEvent::VoiceLiveActive(false));
         }
     }
@@ -4192,5 +7875,373 @@ mod tests {
         };
         assert!(super::step_needs_approval(&integ_status, "manual").is_none());
         assert!(super::step_needs_approval(&integ_status, "auto").is_none());
+    }
+
+    #[test]
+    fn blocks_powershell_ui_hacks_and_normalizes_phi_browser() {
+        let hack = "$sig = @'\nusing System;\n[DllImport(\"user32.dll\")]\npublic static extern bool SetForegroundWindow(IntPtr hWnd);\n'@; Add-Type -MemberDefinition $sig";
+        assert!(super::is_powershell_ui_hack(hack));
+        let wshell_hack = "$wshell = New-Object -ComObject WScript.Shell; $wshell.AppActivate('Phi')";
+        assert!(super::is_powershell_ui_hack(wshell_hack));
+        let forms_hack = "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('^l')";
+        assert!(super::is_powershell_ui_hack(forms_hack));
+        assert!(!super::is_powershell_ui_hack("Get-ChildItem C:\\Users"));
+
+        for cmd in [hack, wshell_hack, forms_hack] {
+            let hack_step = crate::logic::router::PlanStep {
+                tool: "shell".to_string(),
+                args: [("cmd".to_string(), serde_json::json!(cmd))].into_iter().collect(),
+            };
+            assert!(super::step_needs_approval(&hack_step, "auto").is_none());
+            assert!(super::step_needs_approval(&hack_step, "manual").is_none());
+        }
+
+        let terms = crate::logic::intent::normalize_app_query("aplikasi phi browser");
+        assert!(terms.iter().any(|t| t == "phi"));
+    }
+
+    #[test]
+    fn blocks_browser_install_probes_without_approval_popup() {
+        let probes = [
+            "$c = Get-Content 'C:\\Program Files\\Phi Browser\\resources\\app.asar'",
+            "Select-String -Path 'C:\\Program Files\\Phi Browser\\resources\\index.js' -Pattern 'tab'",
+            "Get-ChildItem 'C:\\Program Files\\Phi Browser\\resources'",
+            "Get-ChildItem 'C:\\Program Files\\Google\\Chrome\\Application'",
+            "Get-ChildItem 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application'",
+            "Get-ChildItem 'C:\\Program Files\\Mozilla Firefox'",
+            "Get-ChildItem 'C:\\Program Files\\Zen Browser'",
+            "Get-Content \"$env:ProgramFiles\\Phi Browser\\resources\\app.asar\"",
+            "dir \"C:/Program Files/Phi Browser/resources\"",
+        ];
+        for cmd in probes {
+            assert!(super::is_browser_install_probe(cmd), "expected probe block: {cmd}");
+            let step = crate::logic::router::PlanStep {
+                tool: "shell".to_string(),
+                args: [("cmd".to_string(), serde_json::json!(cmd))].into_iter().collect(),
+            };
+            assert!(super::step_needs_approval(&step, "auto").is_none(), "no popup in auto: {cmd}");
+            assert!(super::step_needs_approval(&step, "manual").is_none(), "no popup in manual: {cmd}");
+        }
+
+        let benign = [
+            "Get-ChildItem C:\\Users\\Demo\\Documents",
+            "Select-String -Path 'C:\\Users\\Demo\\notes.txt' -Pattern 'chrome'",
+            "Get-Process | Where-Object { $_.ProcessName -match 'phi' } | Select-Object Name",
+            "sls -Path C:\\Users\\Demo\\app.log -Pattern 'error'",
+        ];
+        for cmd in benign {
+            assert!(!super::is_browser_install_probe(cmd), "false positive: {cmd}");
+            assert!(super::is_read_only_shell(cmd), "expected read-only safe: {cmd}");
+        }
+    }
+
+    #[test]
+    fn trigger_emergency_kill_switch_clears_overlay_and_emits_event() {
+        let src = include_str!("executor.rs");
+        let start = src.find("pub fn trigger_emergency_kill_switch").expect("fn exists");
+        let body = &src[start..start + 450];
+        assert!(body.contains("svc.guide_overlay.clear();"));
+        assert!(body.contains("svc.ui.send(UiEvent::GuideOverlayClear);"));
+    }
+
+    #[test]
+    fn vision_first_norm1000_image_compaction_and_dive_summary() {
+        assert_eq!(
+            super::map_norm1000_to_screen_px(500, 250, (0, 0, 1920, 1200)),
+            Some((960, 300))
+        );
+        assert_eq!(
+            super::map_norm1000_to_screen_px(0, 1000, (100, 50, 1001, 501)),
+            Some((100, 550))
+        );
+        assert_eq!(
+            super::map_norm1000_to_screen_px(-1, 500, (0, 0, 1920, 1200)),
+            None
+        );
+        assert_eq!(
+            super::map_norm1000_to_screen_px(1001, 500, (0, 0, 1920, 1200)),
+            None
+        );
+
+        assert!(super::prompt_targets_current_screen("kerjain kuis ini sampai nomor 15"));
+        assert!(super::prompt_targets_current_screen("klik tombol Next page"));
+        assert!(!super::prompt_targets_current_screen("berapa 2 + 2?"));
+
+        assert_eq!(super::format_dive_cursor_summary("", true), "Selesai");
+        assert_eq!(super::format_dive_cursor_summary("  \n• 15 soal terjawab\nDetail panjang", true), "15 soal terjawab");
+
+        let mut msgs = vec![
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "Frame 1" },
+                    { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,AAA" } }
+                ]
+            }),
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "Frame 2" },
+                    { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,BBB" } }
+                ]
+            }),
+        ];
+        super::compact_old_image_observations(&mut msgs, 1);
+        assert!(msgs[0]["content"].as_str().unwrap().contains("Screenshot lama diringkas"));
+        assert!(msgs[1]["content"].is_array());
+
+        // Turn-0 screenshot merges into existing user_msg (zero consecutive user messages)
+        let mut umsg = serde_json::json!({ "role": "user", "content": "kerjakan kuis 1-15" });
+        super::merge_screen_into_user_msg(&mut umsg, "Layar", "data:image/jpeg;base64,XYZ", 1920, 1200);
+        assert!(umsg["content"].is_array());
+        assert!(super::messages_contain_image(&[umsg.clone()]));
+        assert!(umsg["content"][0]["text"].as_str().unwrap().contains("kerjakan kuis 1-15"));
+
+        // Preserves long user prompt when compacting old Turn-0 screenshot
+        let long_prompt = "A".repeat(400);
+        let mut umsg_long = serde_json::json!({ "role": "user", "content": long_prompt.clone() });
+        super::merge_screen_into_user_msg(&mut umsg_long, "Layar", "data:image/jpeg;base64,111", 1920, 1200);
+        let mut pair = vec![umsg_long, msgs[1].clone()];
+        super::compact_old_image_observations(&mut pair, 1);
+        assert!(pair[0]["content"].as_str().unwrap().contains(&long_prompt));
+
+        // UIA table skipping for Vision-First direct actions & batch
+        let mut m_norm = serde_json::Map::new();
+        m_norm.insert("action".into(), serde_json::json!("click"));
+        m_norm.insert("norm_x".into(), serde_json::json!(500));
+        m_norm.insert("norm_y".into(), serde_json::json!(600));
+        assert!(!super::action_needs_uia_table(&m_norm));
+        let mut m_tgt = serde_json::Map::new();
+        m_tgt.insert("action".into(), serde_json::json!("click"));
+        m_tgt.insert("target".into(), serde_json::json!("Next page"));
+        assert!(!super::action_needs_uia_table(&m_tgt));
+        let mut m_elem = serde_json::Map::new();
+        m_elem.insert("action".into(), serde_json::json!("click"));
+        m_elem.insert("elem_id".into(), serde_json::json!(7));
+        assert!(super::action_needs_uia_table(&m_elem));
+
+        // Realtime Live act_element & instant_action normalization
+        let mut rt_act = serde_json::Map::new();
+        rt_act.insert("id".into(), serde_json::json!(12));
+        rt_act.insert("action".into(), serde_json::json!("scroll"));
+        rt_act.insert("delta".into(), serde_json::json!(-4));
+        let norm_rt = super::normalize_realtime_act_element_args(&rt_act);
+        assert_eq!(norm_rt.get("elem_id").and_then(|v| v.as_u64()), Some(12));
+        assert_eq!(norm_rt.get("amount").and_then(|v| v.as_u64()), Some(4));
+        assert_eq!(norm_rt.get("dir").and_then(|v| v.as_str()), Some("up"));
+
+        assert!(matches!(
+            super::parse_realtime_instant_action(&serde_json::json!({"action": "next_tab"})),
+            Some(crate::logic::intent::InstantDesktopAction::NextTab)
+        ));
+        assert!(matches!(
+            super::parse_realtime_instant_action(&serde_json::json!({"action": "scroll", "dir": "up", "pages": 2.5})),
+            Some(crate::logic::intent::InstantDesktopAction::Scroll { ref dir, pages }) if dir == "up" && (pages - 2.5).abs() < 0.01
+        ));
+
+        // Local Live voice screen deictics
+        assert!(super::should_attach_turn0_screenshot("apa ini?", false, true));
+        assert!(!super::should_attach_turn0_screenshot("berapa 2 + 2?", false, true));
+        assert!(super::should_attach_turn0_screenshot("berapa 2 + 2?", true, false));
+    }
+
+    #[test]
+    fn push_or_merge_user_message_prevents_consecutive_user_roles() {
+        // 1) String + String merges cleanly with \n\n
+        let mut msgs = vec![
+            serde_json::json!({ "role": "system", "content": "sys" }),
+            serde_json::json!({ "role": "user", "content": "obs 1" }),
+        ];
+        super::push_or_merge_user_message(
+            &mut msgs,
+            serde_json::json!({ "role": "user", "content": "obs 2" }),
+        );
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1]["content"].as_str(), Some("obs 1\n\nobs 2"));
+
+        // 2) String (non-native text_observations) + Array (screen_msg) merges into single multipart user
+        super::push_or_merge_user_message(
+            &mut msgs,
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "Screenshot terbaru" },
+                    { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,AAA" } }
+                ]
+            }),
+        );
+        assert_eq!(msgs.len(), 2);
+        let parts = msgs[1]["content"].as_array().expect("merged array");
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0]["text"].as_str(), Some("obs 1\n\nobs 2"));
+        assert_eq!(parts[1]["text"].as_str(), Some("Screenshot terbaru"));
+        assert_eq!(parts[2]["type"].as_str(), Some("image_url"));
+
+        // 3) Array (screen_msg) + String (post-loop synthesis prompt) merges into single user message
+        super::push_or_merge_user_message(
+            &mut msgs,
+            serde_json::json!({ "role": "user", "content": "Langkah eksekusi selesai." }),
+        );
+        assert_eq!(msgs.len(), 2);
+        let parts = msgs[1]["content"].as_array().expect("merged array");
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[3]["text"].as_str(), Some("Langkah eksekusi selesai."));
+
+        // 4) Compacting old images preserves all merged text parts
+        super::compact_old_image_observations(&mut msgs, 0);
+        let compacted = msgs[1]["content"].as_str().expect("compacted string");
+        assert!(compacted.contains("obs 1"));
+        assert!(compacted.contains("Langkah eksekusi selesai."));
+
+        // 5) Non-user last message pushes a new user message normally
+        msgs.push(serde_json::json!({ "role": "assistant", "content": "ok" }));
+        super::push_or_merge_user_message(
+            &mut msgs,
+            serde_json::json!({ "role": "user", "content": "next turn" }),
+        );
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[3]["role"].as_str(), Some("user"));
+        assert_eq!(msgs[3]["content"].as_str(), Some("next turn"));
+
+        // 6) Array + Array concatenates cleanly
+        let mut arr_msgs = vec![serde_json::json!({
+            "role": "user",
+            "content": [{ "type": "text", "text": "a" }]
+        })];
+        super::push_or_merge_user_message(
+            &mut arr_msgs,
+            serde_json::json!({
+                "role": "user",
+                "content": [{ "type": "text", "text": "b" }]
+            }),
+        );
+        assert_eq!(arr_msgs.len(), 1);
+        assert_eq!(arr_msgs[0]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn classify_vision_turn_error_avoids_overly_eager_permanent_disable() {
+        use super::VisionErrorDisposition as D;
+
+        // Without images attached, never classify as image-related
+        assert_eq!(
+            super::classify_vision_turn_error("HTTP 400: model does not support image_url", false),
+            D::NotImageRelated
+        );
+
+        // Explicit image/vision/multimodal/media errors
+        assert_eq!(
+            super::classify_vision_turn_error("OpenAI (HTTP 400: model does not support image_url)", true),
+            D::ExplicitImageRejection
+        );
+        assert_eq!(
+            super::classify_vision_turn_error("Groq (HTTP 422: multimodal input not supported)", true),
+            D::ExplicitImageRejection
+        );
+        assert_eq!(
+            super::classify_vision_turn_error("Router (HTTP 400: unsupported media type)", true),
+            D::ExplicitImageRejection
+        );
+        assert_eq!(
+            super::classify_vision_turn_error("Router (HTTP 400: messages[1].content expected string, got array)", true),
+            D::ExplicitImageRejection
+        );
+
+        // Generic HTTP 400/422 or unrelated content policy must probe-retry instead of blindly blinding vision
+        assert_eq!(
+            super::classify_vision_turn_error("OpenRouter (HTTP 400: invalid tool_call_id)", true),
+            D::ProbeRetryWithoutImages
+        );
+        assert_eq!(
+            super::classify_vision_turn_error("Provider (HTTP 422: content policy filter triggered)", true),
+            D::ProbeRetryWithoutImages
+        );
+
+        // Server/network/rate-limit errors must not strip images at all
+        assert_eq!(
+            super::classify_vision_turn_error("OpenAI (HTTP 502: bad gateway)", true),
+            D::NotImageRelated
+        );
+        assert_eq!(
+            super::classify_vision_turn_error("Timeout waiting for response", true),
+            D::NotImageRelated
+        );
+    }
+
+    #[test]
+    fn synthetic_input_helpers_stamp_selabar_tag() {
+        let src = include_str!("executor.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        assert!(
+            !prod.contains("dwExtraInfo: 0"),
+            "all SendInput sites in executor.rs must stamp SELABAR_SYNTHETIC_INPUT_TAG"
+        );
+        let sys_src = include_str!("../backend/system.rs");
+        let sys_prod = &sys_src[..sys_src.find("#[cfg(test)]").unwrap_or(sys_src.len())];
+        assert!(
+            !sys_prod.contains("dwExtraInfo: 0"),
+            "all SendInput sites in system.rs must stamp SELABAR_SYNTHETIC_INPUT_TAG"
+        );
+    }
+
+    #[test]
+    fn blocks_chrome_profile_env_probes_and_minimizes_powershell_in_live_mode() {
+        let profile_probes = [
+            "Get-Content \"$env:LOCALAPPDATA\\Google\\Chrome\\User Data\\Local State\"",
+            "Get-Content \"$env:LOCALAPPDATA\\Google\\Chrome\\User Data\\Local State\" | ConvertFrom-Json",
+            "Get-ChildItem \"$env:LOCALAPPDATA\\Google\"",
+            "Get-ChildItem \"$env:LOCALAPPDATA\\Microsoft\\Edge\\User Data\"",
+            "Get-Content 'C:\\Users\\Asus\\AppData\\Local\\Google\\Chrome\\User Data\\Local State'",
+            "Get-ChildItem 'C:\\Users\\Asus\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles'",
+            "Start-Process chrome.exe '--profile-directory=Profile 3'",
+        ];
+        for cmd in profile_probes {
+            assert!(
+                super::is_browser_install_probe(cmd),
+                "expected Chrome/browser profile probe block: {cmd}"
+            );
+            let step = crate::logic::router::PlanStep {
+                tool: "shell".to_string(),
+                args: [("cmd".to_string(), serde_json::json!(cmd))].into_iter().collect(),
+            };
+            assert!(
+                super::step_needs_approval(&step, "auto").is_none(),
+                "browser profile probe must never pop approval card: {cmd}"
+            );
+            assert!(super::should_block_shell_in_live_voice(true, "pilih profile zacky", cmd).is_some());
+            assert!(super::should_block_shell_in_live_voice(false, "pilih profile zacky", cmd).is_some());
+        }
+
+        // In Live Voice mode, UI commands (including clicking Download/Install, opening Download tab,
+        // or mentioning "desktop" in a non-folder context) MUST still block PowerShell!
+        assert!(super::should_block_shell_in_live_voice(true, "pilih profile zacky", "Get-Process").is_some());
+        assert!(super::should_block_shell_in_live_voice(true, "Select Chrome Profile 'zacky'", "Get-Process").is_some());
+        assert!(super::should_block_shell_in_live_voice(true, "klik video paling atas", "Get-ChildItem").is_some());
+        assert!(super::should_block_shell_in_live_voice(true, "buka chrome profil kedua", "dir C:\\").is_some());
+        assert!(super::should_block_shell_in_live_voice(true, "klik tombol download", "Invoke-WebRequest https://example.com").is_some());
+        assert!(super::should_block_shell_in_live_voice(true, "klik download di kanan atas", "Invoke-WebRequest https://example.com").is_some());
+        assert!(super::should_block_shell_in_live_voice(true, "klik install", "winget list").is_some());
+        assert!(super::should_block_shell_in_live_voice(true, "buka tab download di chrome", "Get-ChildItem").is_some());
+        assert!(super::should_block_shell_in_live_voice(true, "tutup jendela di desktop", "Stop-Process").is_some());
+        assert!(super::should_block_shell_in_live_voice(true, "restart browser", "Stop-Process").is_some());
+
+        // In Live Voice mode, explicit folder/download/install/terminal tasks STILL allow benign PowerShell
+        assert!(super::should_block_shell_in_live_voice(true, "cari folder project di D:\\", "Get-ChildItem D:\\").is_none());
+        assert!(super::should_block_shell_in_live_voice(true, "tolong download file itu ke downloads", "Invoke-WebRequest https://example.com").is_none());
+        assert!(super::should_block_shell_in_live_voice(true, "install ffmpeg pakai winget", "winget install Gyan.FFmpeg").is_none());
+        assert!(super::should_block_shell_in_live_voice(true, "cek git status di terminal", "git status").is_none());
+        assert!(super::should_block_shell_in_live_voice(true, "find folder projects", "Get-ChildItem").is_none());
+
+        // Outside Live Voice mode, normal non-probe shell commands are not blocked by live rule
+        assert!(super::should_block_shell_in_live_voice(false, "cek proses", "Get-Process").is_none());
+
+        // Turn-0 screenshot attaches for both Indonesian AND English Hybrid Gemini Live tasks!
+        assert!(super::should_attach_turn0_screenshot("pilih profile zacky", false, true));
+        assert!(super::should_attach_turn0_screenshot("Select Chrome Profile 'zacky'", false, true));
+        assert!(super::should_attach_turn0_screenshot("Select Zacky", false, true));
+        assert!(super::should_attach_turn0_screenshot("Switch to user Zacky", false, true));
+        assert!(super::should_attach_turn0_screenshot("masuk ke akun muhammad zacky", false, true));
+        assert!(super::should_attach_turn0_screenshot("ganti profil chrome", false, true));
+        assert!(!super::should_attach_turn0_screenshot("berapa 2 + 2?", false, true));
     }
 }

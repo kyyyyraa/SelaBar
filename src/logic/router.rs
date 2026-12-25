@@ -5,25 +5,57 @@ use chrono::{Datelike, Local};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const GEMINI_OPENAI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+pub const GEMINI_AUTO_MODEL: &str = "auto";
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
 const FALLBACK_MODEL: &str = "gpt-4o-mini";
 const RATE_LIMIT_COOLDOWN_MS: u64 = 60_000;
+const GEMINI_RPM_COOLDOWN_MS: u64 = 65_000;
+const GEMINI_RPD_COOLDOWN_MS: u64 = 15 * 60_000;
+const GEMINI_ZERO_QUOTA_COOLDOWN_MS: u64 = 30 * 60_000;
+const GEMINI_SERVER_ERR_COOLDOWN_MS: u64 = 5 * 60_000;
+const GEMINI_MODELS_CACHE_TTL_MS: u64 = 15 * 60_000;
+const MAX_GEMINI_ROUTE_CANDIDATES: usize = 10;
+
+const GEMINI_STATIC_FALLBACK_MODELS: &[&str] = &[
+    "gemini-3.6-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-4-hydrogen",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-flash-latest",
+    "gemini-flash-lite-latest",
+];
 
 pub const GEMINI_CURATED_MODELS: &[(&str, &str)] = &[
-    ("gemini-2.5-flash", "Gemini 2.5 Flash · Disarankan"),
-    ("gemini-2.5-pro", "Gemini 2.5 Pro · Paling Pintar"),
+    ("auto", "Auto · Routing Otomatis (Disarankan)"),
+    ("gemini-3.6-flash", "Gemini 3.6 Flash · Cepat"),
+    ("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite · Kuota Besar"),
+    ("gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite · Kuota Besar"),
+    ("gemini-3-flash-preview", "Gemini 3 Flash · Cepat"),
+    ("gemini-4-hydrogen", "Gemini 4 Hydrogen · Ringan"),
+    ("gemini-2.5-flash", "Gemini 2.5 Flash · Stabil"),
     ("gemini-2.5-flash-lite", "Gemini 2.5 Flash Lite · Hemat Kuota"),
-    ("gemini-2.0-flash", "Gemini 2.0 Flash · Stabil"),
 ];
+
+pub fn is_gemini_auto_model(raw: &str) -> bool {
+    let t = raw.trim();
+    t.is_empty() || t.eq_ignore_ascii_case(GEMINI_AUTO_MODEL)
+}
 
 pub fn normalize_model_id(kind: AiProviderKind, raw: &str) -> String {
     let t = raw.trim();
     if kind == AiProviderKind::Gemini {
+        if t.eq_ignore_ascii_case(GEMINI_AUTO_MODEL) {
+            return GEMINI_AUTO_MODEL.to_string();
+        }
         if let Some(rest) = t.strip_prefix("models/") {
             return rest.trim().to_string();
         }
@@ -32,6 +64,540 @@ pub fn normalize_model_id(kind: AiProviderKind, raw: &str) -> String {
         }
     }
     t.to_string()
+}
+
+/// Returns true for Gemini text/multimodal chat models suitable for SelaBar's AI brain
+/// (excluding Live native-audio, TTS, image/video generators, embeddings, and robotics models).
+pub fn is_chat_capable_gemini_model(id: &str) -> bool {
+    let low = id.trim().to_ascii_lowercase();
+    if !low.starts_with("gemini-") {
+        return false;
+    }
+    const EXCLUDED: &[&str] = &[
+        "embedding",
+        "imagen",
+        "veo",
+        "aqa",
+        "-tts",
+        "tts-",
+        "native-audio",
+        "-live",
+        "live-",
+        "computer-use",
+        "robotics",
+        "bisection",
+        "deep-research",
+        "image-generation",
+        "image-preview",
+        "-image",
+        "audio-",
+        "-audio",
+        "transcribe",
+        "moderation",
+        "learnlm",
+        "nano-banana",
+        "lyria",
+        "chirp",
+        "decision",
+        "-omni",
+        "omni-",
+        "customtools",
+        "extended-thinking",
+    ];
+    !EXCLUDED.iter().any(|bad| low.contains(bad))
+}
+
+/// Extracts `(major, minor)` version tuple from IDs like `gemini-3.8-flash` -> `(3, 8)`
+/// or `gemini-4-hydrogen` -> `(4, 0)`.
+pub(crate) fn parse_gemini_version_key(id: &str) -> (u32, u32) {
+    let low = id.trim().to_ascii_lowercase();
+    let Some(rest) = low.strip_prefix("gemini-") else {
+        return (0, 0);
+    };
+    let tok = rest.split('-').next().unwrap_or("");
+    if let Some((maj_s, min_s)) = tok.split_once('.') {
+        let maj = maj_s.parse::<u32>().unwrap_or(0);
+        let min = min_s.parse::<u32>().unwrap_or(0);
+        return (maj, min);
+    }
+    if let Ok(maj) = tok.parse::<u32>() {
+        return (maj, 0);
+    }
+    (0, 0)
+}
+
+fn gemini_has_date_or_rev_suffix(low: &str) -> bool {
+    low.split('-').skip(2).any(|seg| {
+        (seg.len() == 3 && seg.chars().all(|c| c.is_ascii_digit()))
+            || (seg.len() == 4 && seg.chars().all(|c| c.is_ascii_digit()))
+    })
+}
+
+fn gemini_model_bucket(low: &str) -> u8 {
+    let is_latest = low.ends_with("-latest");
+    let is_lite = low.contains("flash-lite") || low.contains("lite");
+    let is_flash = low.contains("flash") && !is_lite;
+    let is_hydrogen = low.contains("hydrogen");
+    let is_heavy_or_pro = low.contains("-pro")
+        || low.contains("pro-")
+        || low.contains("neon")
+        || low.contains("carbon")
+        || low.contains("ultra")
+        || low.contains("deep-think");
+    if is_latest {
+        if is_heavy_or_pro { 5 } else { 4 }
+    } else if is_flash && !is_heavy_or_pro {
+        0
+    } else if is_lite && !is_heavy_or_pro {
+        1
+    } else if is_hydrogen && !is_heavy_or_pro {
+        2
+    } else if !is_heavy_or_pro {
+        3
+    } else {
+        5
+    }
+}
+
+/// Ranks discovered Gemini chat/multimodal models for automatic Free-Tier & quota-aware routing:
+/// 0: concrete Flash models (newest first)
+/// 1: concrete Flash-Lite models (newest first — large 500 RPD pool)
+/// 2: light Free-Tier general models (`gemini-4-hydrogen`, newest first)
+/// 3: other non-Pro general Gemini models (`argon`/`helium`, newest first)
+/// 4: rolling `-latest` aliases (`gemini-flash-latest`, `gemini-flash-lite-latest`)
+/// 5: Pro / Carbon / Neon / Ultra / Deep-Think models (often 0/0 on Free Tier; kept as fallback)
+pub fn rank_gemini_auto_models(ids: &[String]) -> Vec<String> {
+    let mut unique: Vec<String> = Vec::new();
+    for raw in ids {
+        let clean = normalize_model_id(AiProviderKind::Gemini, raw);
+        if is_chat_capable_gemini_model(&clean)
+            && !unique.iter().any(|u| u.eq_ignore_ascii_case(&clean))
+        {
+            unique.push(clean);
+        }
+    }
+
+    unique.sort_by(|a, b| {
+        let key = |s: &str| {
+            let low = s.to_ascii_lowercase();
+            let bucket = gemini_model_bucket(&low);
+            let is_latest = low.ends_with("-latest");
+            let is_lite = low.contains("flash-lite") || low.contains("lite");
+            let is_flash = low.contains("flash") && !is_lite;
+            let (maj, min) = parse_gemini_version_key(&low);
+            let is_exp = if low.contains("-exp") || low.contains("experimental") { 1u8 } else { 0u8 };
+            let is_preview = if low.contains("-preview") { 1u8 } else { 0u8 };
+            let is_dated = if gemini_has_date_or_rev_suffix(&low) { 1u8 } else { 0u8 };
+            let latest_sub: u8 = if is_latest {
+                if is_flash { 0 } else if is_lite { 1 } else { 2 }
+            } else {
+                0
+            };
+            (
+                bucket,
+                std::cmp::Reverse(maj),
+                std::cmp::Reverse(min),
+                is_exp,
+                is_preview,
+                is_dated,
+                latest_sub,
+                low,
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+    unique
+}
+
+pub(crate) fn is_auth_error(status: u16, body: &str) -> bool {
+    if status == 401 {
+        return true;
+    }
+    let low = body.to_ascii_lowercase();
+    if (status == 400 || status == 403)
+        && (low.contains("api key not valid")
+            || low.contains("api_key_invalid")
+            || low.contains("invalid api key")
+            || low.contains("api key expired")
+            || low.contains("api_key_expired")
+            || low.contains("unauthenticated"))
+    {
+        return true;
+    }
+    // Only treat 403 PERMISSION_DENIED as a global API-key auth failure when it is NOT a
+    // per-model access/quota restriction on a single preview/gated model.
+    status == 403
+        && low.contains("permission_denied")
+        && !low.contains("model")
+        && !low.contains("quota")
+        && !low.contains("not available")
+}
+
+fn parse_gemini_retry_delay_ms(body: &str) -> Option<u64> {
+    static RETRY_DELAY_RE: OnceLock<Regex> = OnceLock::new();
+    let re = RETRY_DELAY_RE
+        .get_or_init(|| Regex::new(r#""retryDelay"\s*:\s*"(\d+)(?:\.\d+)?s""#).unwrap());
+    let secs = re
+        .captures(body)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<u64>().ok())?;
+    Some(
+        secs.saturating_mul(1000)
+            .clamp(GEMINI_RPM_COOLDOWN_MS, GEMINI_ZERO_QUOTA_COOLDOWN_MS),
+    )
+}
+
+pub(crate) fn gemini_cooldown_ms_for_error(status: u16, body: &str) -> u64 {
+    if status == 404 || status == 403 {
+        return GEMINI_ZERO_QUOTA_COOLDOWN_MS;
+    }
+    if status >= 500 {
+        return GEMINI_SERVER_ERR_COOLDOWN_MS;
+    }
+    let low = body.to_ascii_lowercase();
+    if low.contains("limit: 0")
+        || low.contains("limit\": 0")
+        || low.contains("quota of 0")
+        || low.contains("free_tier_requests, limit: 0")
+        || low.contains("not available in your country")
+        || low.contains("deprecated")
+        || low.contains("no longer available")
+        || low.contains("not supported for generatecontent")
+    {
+        return GEMINI_ZERO_QUOTA_COOLDOWN_MS;
+    }
+    if let Some(delay_ms) = parse_gemini_retry_delay_ms(body) {
+        if delay_ms >= GEMINI_RPD_COOLDOWN_MS {
+            return delay_ms;
+        }
+    }
+    if low.contains("per day")
+        || low.contains("perday")
+        || low.contains("daily")
+        || low.contains("rpd")
+        || low.contains("requestsperday")
+    {
+        return GEMINI_RPD_COOLDOWN_MS;
+    }
+    parse_gemini_retry_delay_ms(body).unwrap_or(GEMINI_RPM_COOLDOWN_MS)
+}
+
+fn is_gemini_model_unavailable_err(status: u16, body: &str) -> bool {
+    if status == 404 || status >= 500 || (status == 403 && !is_auth_error(status, body)) {
+        return true;
+    }
+    if status != 400 {
+        return false;
+    }
+    let low = body.to_ascii_lowercase();
+    low.contains("deprecated")
+        || low.contains("no longer available")
+        || low.contains("not supported for generatecontent")
+        || low.contains("model is not found")
+        || low.contains("not found for api version")
+        || low.contains("does not have access")
+}
+
+static GEMINI_MODEL_COOLDOWNS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+static GEMINI_DISCOVERED_MODELS: OnceLock<Mutex<(u64, Vec<String>)>> = OnceLock::new();
+static LAST_GEMINI_ROUTED_MODEL: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn gemini_model_cooldown_store() -> &'static Mutex<HashMap<String, u64>> {
+    GEMINI_MODEL_COOLDOWNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn gemini_discovered_store() -> &'static Mutex<(u64, Vec<String>)> {
+    GEMINI_DISCOVERED_MODELS.get_or_init(|| Mutex::new((0, Vec::new())))
+}
+
+pub fn mark_gemini_model_cooldown(model: &str, duration_ms: u64) {
+    let key = normalize_model_id(AiProviderKind::Gemini, model).to_ascii_lowercase();
+    if key.is_empty() || key == GEMINI_AUTO_MODEL {
+        return;
+    }
+    let until = (now_unix_ms() as u64).saturating_add(duration_ms);
+    if let Ok(mut g) = gemini_model_cooldown_store().lock() {
+        let entry = g.entry(key.clone()).or_insert(0);
+        if until > *entry {
+            *entry = until;
+        }
+    }
+    // Clear sticky active model if it just entered cooldown so the next turn routes cleanly.
+    if let Some(lock) = LAST_GEMINI_ROUTED_MODEL.get() {
+        if let Ok(mut active) = lock.lock() {
+            if active.eq_ignore_ascii_case(&key) {
+                active.clear();
+            }
+        }
+    }
+}
+
+pub fn clear_gemini_model_cooldown(model: &str) {
+    let key = normalize_model_id(AiProviderKind::Gemini, model).to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = gemini_model_cooldown_store().lock() {
+        g.remove(&key);
+    }
+}
+
+pub fn last_gemini_routed_model() -> Option<String> {
+    let lock = LAST_GEMINI_ROUTED_MODEL.get_or_init(|| Mutex::new(String::new()));
+    lock.lock()
+        .ok()
+        .map(|s| s.clone())
+        .filter(|s| !s.is_empty())
+}
+
+fn record_last_gemini_routed_model(model: &str) {
+    let lock = LAST_GEMINI_ROUTED_MODEL.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut g) = lock.lock() {
+        if *g != model {
+            *g = model.to_string();
+            crate::backend::logfile::append(&format!("[ai][gemini-route] active_model={}", model));
+        }
+    }
+}
+
+pub fn cache_discovered_gemini_models(models: &[String]) {
+    let ranked = rank_gemini_auto_models(models);
+    if ranked.is_empty() {
+        return;
+    }
+    let now = now_unix_ms() as u64;
+    if let Ok(mut g) = gemini_discovered_store().lock() {
+        *g = (now, ranked);
+    }
+}
+
+fn get_cached_gemini_models_fresh() -> Option<Vec<String>> {
+    let now = now_unix_ms() as u64;
+    let g = gemini_discovered_store().lock().ok()?;
+    if !g.1.is_empty() && now.saturating_sub(g.0) < GEMINI_MODELS_CACHE_TTL_MS {
+        Some(g.1.clone())
+    } else {
+        None
+    }
+}
+
+/// Interleaves top tiers (up to 3 Flash -> up to 2 Flash-Lite 500 RPD -> up to 1 Hydrogen -> rest)
+/// so a cluster of overloaded/exhausted Flash models NEVER starves high-RPD Flash-Lite or Hydrogen.
+fn diversify_gemini_ready_pool(ready: Vec<String>, prefer_lite_first: bool) -> Vec<String> {
+    if prefer_lite_first || ready.len() <= 3 {
+        return ready;
+    }
+    let mut flash = Vec::new();
+    let mut lite = Vec::new();
+    let mut hydro = Vec::new();
+    let mut rest = Vec::new();
+    for m in ready {
+        match gemini_model_bucket(&m.to_ascii_lowercase()) {
+            0 => flash.push(m),
+            1 => lite.push(m),
+            2 => hydro.push(m),
+            _ => rest.push(m),
+        }
+    }
+    let mut out = Vec::with_capacity(flash.len() + lite.len() + hydro.len() + rest.len());
+    let mut flash_it = flash.into_iter();
+    let mut lite_it = lite.into_iter();
+    let mut hydro_it = hydro.into_iter();
+    for _ in 0..3 {
+        if let Some(m) = flash_it.next() {
+            out.push(m);
+        }
+    }
+    for _ in 0..2 {
+        if let Some(m) = lite_it.next() {
+            out.push(m);
+        }
+    }
+    if let Some(m) = hydro_it.next() {
+        out.push(m);
+    }
+    out.extend(flash_it);
+    out.extend(lite_it);
+    out.extend(hydro_it);
+    out.extend(rest);
+    out
+}
+
+/// Resolves ordered Gemini candidate models plus whether additional ready models remain beyond
+/// `max_candidates`. Honors `sticky_good` (last working model) first when in `auto` mode or when
+/// `preferred` is cooled down, so subsequent turns skip overloaded/503 models immediately.
+pub(crate) fn resolve_gemini_candidate_models_ext(
+    preferred: &str,
+    sticky_good: Option<&str>,
+    discovered: &[String],
+    cooldowns: &HashMap<String, u64>,
+    now_ms: u64,
+    prefer_lite_first: bool,
+    max_candidates: usize,
+) -> (Vec<String>, bool) {
+    let mut ranked = rank_gemini_auto_models(discovered);
+    if ranked.is_empty() {
+        ranked = GEMINI_STATIC_FALLBACK_MODELS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+    } else {
+        for alias in ["gemini-flash-latest", "gemini-flash-lite-latest"] {
+            if !ranked.iter().any(|m| m.eq_ignore_ascii_case(alias)) {
+                ranked.push(alias.to_string());
+            }
+        }
+    }
+
+    if prefer_lite_first {
+        ranked.sort_by_key(|m| {
+            let low = m.to_ascii_lowercase();
+            if low.contains("flash-lite") && !low.ends_with("-latest") {
+                0u8
+            } else if low.contains("flash-lite") {
+                1u8
+            } else if low.contains("flash") {
+                2u8
+            } else {
+                3u8
+            }
+        });
+    }
+
+    let is_cooled = |m: &str| -> Option<u64> {
+        let key = m.to_ascii_lowercase();
+        let until = cooldowns.get(&key).copied().unwrap_or(0);
+        (now_ms < until).then_some(until)
+    };
+
+    let mut head_ready: Vec<String> = Vec::new();
+    let mut tail_ready: Vec<String> = Vec::new();
+    let mut cooled: Vec<(u64, String)> = Vec::new();
+
+    let pref_clean = normalize_model_id(AiProviderKind::Gemini, preferred);
+    if !is_gemini_auto_model(&pref_clean) {
+        if let Some(until) = is_cooled(&pref_clean) {
+            cooled.push((until, pref_clean.clone()));
+        } else {
+            head_ready.push(pref_clean.clone());
+        }
+    }
+
+    if !prefer_lite_first {
+        if let Some(sg) = sticky_good {
+            let sg_clean = normalize_model_id(AiProviderKind::Gemini, sg);
+            if is_chat_capable_gemini_model(&sg_clean)
+                && is_cooled(&sg_clean).is_none()
+                && !head_ready.iter().any(|x| x.eq_ignore_ascii_case(&sg_clean))
+            {
+                head_ready.push(sg_clean);
+            }
+        }
+    }
+
+    for m in ranked {
+        if head_ready.iter().any(|x| x.eq_ignore_ascii_case(&m))
+            || tail_ready.iter().any(|x| x.eq_ignore_ascii_case(&m))
+            || cooled.iter().any(|(_, x)| x.eq_ignore_ascii_case(&m))
+        {
+            continue;
+        }
+        if let Some(until) = is_cooled(&m) {
+            cooled.push((until, m));
+        } else {
+            tail_ready.push(m);
+        }
+    }
+
+    let mut ready = head_ready;
+    ready.extend(diversify_gemini_ready_pool(tail_ready, prefer_lite_first));
+
+    if !ready.is_empty() {
+        let cap = max_candidates.max(1);
+        let has_more_ready = ready.len() > cap;
+        ready.truncate(cap);
+        (ready, has_more_ready)
+    } else {
+        // Every model is in cooldown: try only the soonest-expiring model once before provider failover.
+        cooled.sort_by_key(|(until, _)| *until);
+        (
+            cooled.into_iter().take(1).map(|(_, m)| m).collect(),
+            false,
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_gemini_candidate_models(
+    preferred: &str,
+    discovered: &[String],
+    cooldowns: &HashMap<String, u64>,
+    now_ms: u64,
+    prefer_lite_first: bool,
+    max_candidates: usize,
+) -> Vec<String> {
+    resolve_gemini_candidate_models_ext(
+        preferred,
+        None,
+        discovered,
+        cooldowns,
+        now_ms,
+        prefer_lite_first,
+        max_candidates,
+    )
+    .0
+}
+
+async fn fetch_or_cached_gemini_models(models_url: &str, api_key: &str) -> Vec<String> {
+    if let Some(fresh) = get_cached_gemini_models_fresh() {
+        return fresh;
+    }
+    if api_key.trim().is_empty() || !is_allowed_router_url(models_url) {
+        return Vec::new();
+    }
+    match send_with_hiccup_retry(
+        reqwest::Method::GET,
+        models_url,
+        api_key,
+        None,
+        false,
+        Some(Duration::from_secs(6)),
+    )
+    .await
+    {
+        Ok((status, body)) if (200..300).contains(&status) => {
+            let ids = parse_models_response(AiProviderKind::Gemini, &body);
+            cache_discovered_gemini_models(&ids);
+            ids
+        }
+        _ => gemini_discovered_store()
+            .lock()
+            .map(|g| g.1.clone())
+            .unwrap_or_default(),
+    }
+}
+
+async fn gemini_candidates_for_endpoint(
+    ep: &AiProviderEndpoint,
+    prefer_lite_first: bool,
+    max_candidates: usize,
+) -> (Vec<String>, bool) {
+    let discovered = fetch_or_cached_gemini_models(&ep.models_url, &ep.api_key).await;
+    let now_ms = now_unix_ms() as u64;
+    let cooldowns = gemini_model_cooldown_store()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let sticky = last_gemini_routed_model();
+    resolve_gemini_candidate_models_ext(
+        &ep.model,
+        sticky.as_deref(),
+        &discovered,
+        &cooldowns,
+        now_ms,
+        prefer_lite_first,
+        max_candidates,
+    )
 }
 
 pub fn extract_api_error_message(body: &str) -> Option<String> {
@@ -363,14 +929,14 @@ pub fn resolve_configured_providers(
         if let Some((chat_url, models_url)) = build_endpoint_urls(GEMINI_OPENAI_BASE_URL) {
             let norm_gem = normalize_model_id(AiProviderKind::Gemini, &s.dn_gemini_model);
             let gem_model = if norm_gem.is_empty() {
-                DEFAULT_GEMINI_MODEL.to_string()
+                GEMINI_AUTO_MODEL.to_string()
             } else {
                 norm_gem
             };
             let fb_model = if gem_model != DEFAULT_GEMINI_MODEL {
                 Some(DEFAULT_GEMINI_MODEL.to_string())
             } else {
-                Some("gemini-2.0-flash".to_string())
+                Some("gemini-2.5-flash-lite".to_string())
             };
             candidates.push(AiProviderEndpoint {
                 kind: AiProviderKind::Gemini,
@@ -598,29 +1164,7 @@ pub fn parse_models_response(kind: AiProviderKind, body: &str) -> Vec<String> {
 
     let mut out = Vec::new();
     if kind == AiProviderKind::Gemini {
-        // Put curated recommended Gemini chat models that appear or are standard at the top
-        for (cur, _) in GEMINI_CURATED_MODELS {
-            if raw_ids.iter().any(|r| r == cur) && !out.iter().any(|x| x == cur) {
-                out.push((*cur).to_string());
-            }
-        }
-        for id in raw_ids {
-            let low = id.to_ascii_lowercase();
-            if !low.starts_with("gemini-")
-                || low.contains("embedding")
-                || low.contains("imagen")
-                || low.contains("veo")
-                || low.contains("aqa")
-                || low.contains("-tts")
-                || low.contains("native-audio")
-                || low.contains("computer-use")
-            {
-                continue;
-            }
-            if !out.contains(&id) {
-                out.push(id);
-            }
-        }
+        out = rank_gemini_auto_models(&raw_ids);
     } else {
         for id in raw_ids {
             if !out.contains(&id) {
@@ -709,6 +1253,9 @@ pub async fn probe_single_provider(
         Ok((status, body)) if (200..300).contains(&status) => {
             clear_provider_cooldown(ep.kind);
             let ids = parse_models_response(ep.kind, &body);
+            if ep.kind == AiProviderKind::Gemini {
+                cache_discovered_gemini_models(&ids);
+            }
             let cnt = ids.len();
             (
                 true,
@@ -763,6 +1310,9 @@ async fn probe_all_providers(
         {
             Ok((status, body)) if (200..300).contains(&status) => {
                 let ids = parse_models_response(ep.kind, &body);
+                if ep.kind == AiProviderKind::Gemini {
+                    cache_discovered_gemini_models(&ids);
+                }
                 clear_provider_cooldown(ep.kind);
                 any_ok = true;
                 let count = ids.len();
@@ -888,6 +1438,95 @@ where
     let mut errors = Vec::new();
 
     for ep in providers {
+        if ep.kind == AiProviderKind::Gemini {
+            let (candidates, has_more_ready) =
+                gemini_candidates_for_endpoint(ep, false, MAX_GEMINI_ROUTE_CANDIDATES).await;
+            let mut attempted = 0usize;
+            let mut rate_limited = 0usize;
+            let mut last_err = String::new();
+            for cand in candidates {
+                attempted += 1;
+                let body = build_body(&cand);
+                let (status, resp_text) = match send_with_hiccup_retry(
+                    reqwest::Method::POST,
+                    &ep.chat_url,
+                    &ep.api_key,
+                    Some(&body),
+                    allow_retry && attempted == 1,
+                    None,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("[SelaBar][AI] {} koneksi gagal ({}), cek fallback", ep.label, e);
+                        last_err = format!("{} ({})", ep.label, e);
+                        break;
+                    }
+                };
+
+                if is_auth_error(status, &resp_text) {
+                    let detail = extract_api_error_message(&resp_text)
+                        .map(|m| format!(": {}", m))
+                        .unwrap_or_default();
+                    last_err = format!("{} (HTTP {}{})", ep.label, status, detail);
+                    break;
+                }
+
+                if is_rate_limit_or_quota(status, &resp_text) {
+                    rate_limited += 1;
+                    let cd = gemini_cooldown_ms_for_error(status, &resp_text);
+                    mark_gemini_model_cooldown(&cand, cd);
+                    crate::backend::logfile::append(&format!(
+                        "[ai][gemini-route] model={} status={} limit cooldown={}s -> next",
+                        cand,
+                        status,
+                        cd / 1000
+                    ));
+                    last_err = format!("{} {} (HTTP {} limit)", ep.label, cand, status);
+                    continue;
+                }
+
+                if is_gemini_model_unavailable_err(status, &resp_text) {
+                    let cd = gemini_cooldown_ms_for_error(status, &resp_text);
+                    mark_gemini_model_cooldown(&cand, cd);
+                    crate::backend::logfile::append(&format!(
+                        "[ai][gemini-route] model={} status={} cooldown={}s -> next",
+                        cand,
+                        status,
+                        cd / 1000
+                    ));
+                    last_err = format!("{} {} (HTTP {})", ep.label, cand, status);
+                    continue;
+                }
+
+                if !(200..300).contains(&status) {
+                    let detail = extract_api_error_message(&resp_text)
+                        .map(|m| format!(": {}", m))
+                        .unwrap_or_default();
+                    last_err = format!("{} {} (HTTP {}{})", ep.label, cand, status, detail);
+                    continue;
+                }
+
+                if require_non_empty_content && extract_content(&resp_text).trim().is_empty() {
+                    last_err = format!("{} {} (respons kosong)", ep.label, cand);
+                    continue;
+                }
+
+                clear_gemini_model_cooldown(&cand);
+                clear_provider_cooldown(ep.kind);
+                record_last_gemini_routed_model(&cand);
+                return Ok((ep.clone(), cand, resp_text));
+            }
+            if !has_more_ready && attempted > 0 && rate_limited == attempted {
+                mark_provider_rate_limited(ep.kind);
+            }
+            if !last_err.is_empty() {
+                errors.push(last_err);
+            }
+            continue;
+        }
+
         let mut used_model = ep.model.clone();
         let body = build_body(&used_model);
         let (mut status, mut resp_text) = match send_with_hiccup_retry(
@@ -1172,16 +1811,19 @@ fn fn_schema(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
             }
         })
     } else {
+        let mut params = json!({
+            "type": "object",
+            "properties": props,
+        });
+        if !required.is_empty() {
+            params["required"] = json!(required);
+        }
         json!({
             "type": "function",
             "function": {
                 "name": name,
                 "description": desc,
-                "parameters": {
-                    "type": "object",
-                    "properties": props,
-                    "required": required,
-                }
+                "parameters": params
             }
         })
     }
@@ -1189,56 +1831,228 @@ fn fn_schema(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
 
 pub fn build_openai_tools_schema() -> Value {
     Value::Array(vec![
+        // --- Desktop, Window, Visual Grounding (Dexter) & Guide Overlay tools FIRST ---
         fn_schema(
-            "shell",
-            "Jalankan perintah PowerShell di laptop Windows pengguna untuk inspeksi sistem, baca file/folder, atau otomasi sistem (perintah ubah/hapus otomatis meminta izin user).",
-            json!({ "cmd": { "type": "string", "description": "Satu perintah PowerShell Windows yang valid." } }),
-            &["cmd"],
+            "open_app",
+            "Fokuskan aplikasi yang SUDAH TERBUKA lebih dulu (misal Phi Browser, Chrome, Zen, Discord, Spotify, VS Code, Explorer), atau luncurkan jika belum terbuka. SELALU gunakan ini daripada shell/PowerShell untuk membuka atau berpindah aplikasi.",
+            json!({ "app": { "type": "string", "description": "Nama aplikasi atau browser, misal 'phi', 'phi browser', 'chrome', 'vscode', 'discord'." } }),
+            &["app"],
         ),
         fn_schema(
-            "search_file",
-            "Cari file secara rekursif di Desktop, Documents, Downloads, OneDrive, dan D:\\ (opsional filter hint). Gunakan add_to_shelf=true HANYA jika user meminta menaruh ke shelf.",
-            json!({
-                "query": { "type": "string", "description": "Kata kunci nama file, misal 'cv' atau 'laporan'." },
-                "hint": { "type": "string", "enum": ["desktop", "documents", "downloads"] },
-                "add_to_shelf": { "type": "boolean", "description": "Set true hanya jika user minta menaruh file ke shelf notch." }
-            }),
-            &["query"],
-        ),
-        fn_schema(
-            "shelf_add",
-            "Tambahkan satu path file lengkap yang sudah ada ke Shelf SelaBar.",
-            json!({ "path": { "type": "string", "description": "Path file lengkap di Windows." } }),
-            &["path"],
-        ),
-        fn_schema(
-            "delete_file",
-            "Hapus file (mencari nama file lalu pindahkan ke Recycle Bin; selalu meminta izin user).",
-            json!({
-                "query": { "type": "string" },
-                "hint": { "type": "string", "enum": ["desktop", "documents", "downloads"] }
-            }),
-            &["query"],
-        ),
-        fn_schema(
-            "diagnose_system",
-            "Cek CPU, RAM, Disk C bebas, dan proses teratas yang memakai memori terbanyak di laptop.",
+            "list_windows",
+            "Lihat daftar semua jendela/aplikasi yang sedang terbuka di desktop Windows lengkap dengan ID exact HWND (`0x...`), nama proses, dan judulnya (jendela PiP/mengambang ditandai `[PiP/floating]`).",
             json!({}),
             &[],
         ),
         fn_schema(
-            "open_app",
-            "Buka atau fokuskan aplikasi desktop terinstal di Windows (misal Discord, Spotify, VS Code, Explorer).",
-            json!({ "app": { "type": "string" } }),
-            &["app"],
+            "focus_window",
+            "Pindah fokus dan pulihkan (restore) jendela aplikasi yang sudah terbuka berdasarkan ID exact HWND `0x...` dari `list_windows` (paling akurat), nama aplikasi, atau potongan judul jendela.",
+            json!({ "target": { "type": "string", "description": "ID exact HWND mis. '0x507ea' dari list_windows, atau nama aplikasi/judul jendela mis. 'phi', 'chrome', 'VS Code'." } }),
+            &["target"],
         ),
         fn_schema(
+            "screen_inspect",
+            "Inspeksi menyeluruh layar aktif: daftar jendela terbuka, judul jendela aktif, serta tabel elemen UI interaktif (#1, #2, ...) dengan koordinat dan hash perubahan.",
+            json!({
+                "max_items": { "type": "integer", "description": "Maksimum jumlah elemen UI (default 80)." }
+            }),
+            &[],
+        ),
+        fn_schema(
+            "desktop_action",
+            "Tool kontrol desktop Vision-First serba bisa (seperti DeskDive & Freefall): klik, klik ganda, klik kanan, tekan, ketik, fokus, scroll, drag, zoom_in/out/reset, next/prev/new/close_tab, back/forward/reload/find, key, wait, atau batch banyak langkah sekaligus menggunakan kursor OS asli. Kamu bisa memberi target natural (`target` -> Dexter-1 / Vision), koordinat grid screenshot `norm_x`/`norm_y` (0..1000), koordinat piksel `x`/`y`, atau `elem_id` — JANGAN pernah pakai PowerShell Add-Type/WScript.Shell untuk kontrol UI.",
+            json!({
+                "action": {
+                    "type": "string",
+                    "enum": ["click", "double_click", "right_click", "press", "type", "focus", "scroll", "drag", "zoom_in", "zoom_out", "zoom_reset", "next_tab", "prev_tab", "new_tab", "close_tab", "back", "forward", "reload", "find", "key", "wait", "batch"]
+                },
+                "elem_id": { "type": "integer", "description": "Nomor elemen #N dari screen_inspect (opsional)." },
+                "target": { "type": "string", "description": "Deskripsi visual atau label tombol/opsi/kolom (otomatis dicari via Dexter-1 CUDA -> Vision -> UIA fallback)." },
+                "norm_x": { "type": "integer", "description": "Koordinat X ternormalisasi 0..1000 langsung dari screenshot layar terbaru (0=kiri, 1000=kanan)." },
+                "norm_y": { "type": "integer", "description": "Koordinat Y ternormalisasi 0..1000 langsung dari screenshot layar terbaru (0=atas, 1000=bawah)." },
+                "text": { "type": "string", "description": "Teks untuk action=type." },
+                "x": { "type": "integer", "description": "Koordinat X piksel layar." },
+                "y": { "type": "integer", "description": "Koordinat Y piksel layar." },
+                "to_x": { "type": "integer", "description": "Koordinat X piksel tujuan untuk action=drag." },
+                "to_y": { "type": "integer", "description": "Koordinat Y piksel tujuan untuk action=drag." },
+                "to_norm_x": { "type": "integer", "description": "Koordinat X ternormalisasi tujuan (0..1000) untuk action=drag." },
+                "to_norm_y": { "type": "integer", "description": "Koordinat Y ternormalisasi tujuan (0..1000) untuk action=drag." },
+                "dir": { "type": "string", "enum": ["up", "down", "left", "right"], "description": "Arah untuk action=scroll (opsional kombinasikan dengan norm_x/norm_y untuk scroll panel tertentu)." },
+                "amount": { "type": "integer", "description": "Jumlah langkah scroll (default 5) atau milidetik untuk wait." },
+                "key": { "type": "string", "description": "Kombinasi tombol, misal 'enter', 'ctrl+l', 'ctrl+t'." },
+                "actions": {
+                    "type": "array",
+                    "description": "Daftar langkah berurutan untuk action=batch (hingga 15 langkah).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["click", "double_click", "right_click", "press", "type", "focus", "scroll", "drag", "zoom_in", "zoom_out", "zoom_reset", "next_tab", "prev_tab", "new_tab", "close_tab", "back", "forward", "reload", "find", "key", "wait"]
+                            },
+                            "elem_id": { "type": "integer" },
+                            "target": { "type": "string" },
+                            "norm_x": { "type": "integer" },
+                            "norm_y": { "type": "integer" },
+                            "text": { "type": "string" },
+                            "x": { "type": "integer" },
+                            "y": { "type": "integer" },
+                            "to_x": { "type": "integer" },
+                            "to_y": { "type": "integer" },
+                            "to_norm_x": { "type": "integer" },
+                            "to_norm_y": { "type": "integer" },
+                            "dir": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                            "amount": { "type": "integer" },
+                            "key": { "type": "string" }
+                        },
+                        "required": ["action"]
+                    }
+                }
+            }),
+            &["action"],
+        ),
+        fn_schema(
+            "dexter_point",
+            "Cari koordinat piksel elemen visual di layar memakai cascade Vision-First (Dexter-1 0.8B CUDA lokal -> Vision Cloud ROI -> strict UIA fallback) dan opsional langsung mengklik.",
+            json!({
+                "target": { "type": "string", "description": "Deskripsi visual atau label elemen yang dicari." },
+                "act": { "type": "boolean", "description": "Set true untuk langsung menjalankan klik setelah ditemukan." }
+            }),
+            &["target"],
+        ),
+        fn_schema(
+            "draw_guide",
+            "Gambar coretan/sorotan panduan click-through langsung di atas layar TANPA mengklik (kotak, lingkaran, panah, garis bawah, coret-coret bebas freehand, atau teks callout). Gunakan otomatis saat pengguna meminta penjelasan, menunjukkan letak tombol, melingkari bagian gambar/diagram, atau coret-coret perhitungan (JANGAN panggil desktop_act/click dulu!). Untuk coret-coretan matematika/perhitungan: pakai beberapa panggilan kind='text' singkat dengan notasi matematis bersih (mis. '50 L / 10 mnt = 5 L/mnt', '32 × 5 L = 160 L'), spasi vertikal rapi (y naik +52px tiap baris: 120, 172, 224, 276 di x yang sama), baris pertama append=false lalu append=true & persistent=true, ditambah kind='underline'/'arrow'/'freehand' opsional (via points) untuk menggarisbawahi/melingkari hasil akhir.",
+            json!({
+                "target": { "type": "string", "description": "Referensi elemen '#14' atau deskripsi natural seperti 'tombol Export'." },
+                "x": { "type": "integer", "description": "Koordinat X piksel layar opsional." },
+                "y": { "type": "integer", "description": "Koordinat Y piksel layar opsional." },
+                "w": { "type": "integer", "description": "Lebar kotak sorotan opsional (default 80)." },
+                "h": { "type": "integer", "description": "Tinggi kotak sorotan opsional (default 40)." },
+                "points": {
+                    "type": "array",
+                    "description": "Daftar titik koordinat [{\"x\": 100, \"y\": 200}, ...] untuk kind=freehand (coret-coret bebas) atau kind=arrow (dari titik awal ke tujuan).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "integer" },
+                            "y": { "type": "integer" }
+                        },
+                        "required": ["x", "y"]
+                    }
+                },
+                "label": { "type": "string", "description": "Judul singkat langkah atau catatan." },
+                "detail": { "type": "string", "description": "Penjelasan singkat tambahan." },
+                "kind": { "type": "string", "enum": ["rect", "circle", "pulse", "arrow", "underline", "freehand", "text"], "description": "Jenis gambar/coretan overlay." },
+                "color": { "type": "string", "enum": ["sky", "amber", "emerald", "rose", "white"], "description": "Warna anotasi." },
+                "append": { "type": "boolean", "description": "Set true untuk menambah coretan baru tanpa menghapus coretan yang sudah ada di layar." },
+                "persistent": { "type": "boolean", "description": "Set true agar coretan tetap tampil sampai dihapus atau pengguna menekan Esc×2." },
+                "step_index": { "type": "integer", "description": "Nomor langkah saat ini (1-based)." },
+                "total_steps": { "type": "integer", "description": "Total langkah panduan." },
+                "auto_advance_on_click": { "type": "boolean", "description": "Otomatis lanjut saat pengguna mengklik area sorotan (cocok untuk panduan interaktif)." }
+            }),
+            &[],
+        ),
+        fn_schema(
+            "clear_guide",
+            "Hapus semua coretan dan sorotan panduan (Guide Overlay) dari layar.",
+            json!({}),
+            &[],
+        ),
+        fn_schema(
+            "browser_snapshot",
+            "Fallback UIA sekunder untuk membaca teks tersembunyi halaman web (@b1, @b2, ...). Untuk klik tombol/kuis/form, UTAMAKAN membaca screenshot langsung & memanggil `desktop_action` Vision-First.",
+            json!({
+                "browser": { "type": "string", "description": "Browser target opsional (phi, chrome, zen, edge, firefox)." },
+                "query": { "type": "string", "description": "Filter opsional kata kunci nama tombol/link/kolom." },
+                "include_text": { "type": "boolean", "description": "Set true untuk membaca teks halaman yang tidak terlihat jelas." }
+            }),
+            &[],
+        ),
+        fn_schema(
+            "browser_act",
+            "Fallback UIA sekunder khusus skip iklan YouTube (`skip_ad`), shortcut pemutar YouTube (`key`), atau navigasi URL. Untuk klik opsi kuis/form/tombol web multi-halaman, SELALU utamakan `desktop_action` Vision-First (norm_x/norm_y atau target Dexter).",
+            json!({
+                "action": { "type": "string", "enum": ["skip_ad", "click", "type", "key", "scroll", "navigate", "batch"] },
+                "browser": { "type": "string", "description": "Browser target opsional (phi, chrome, zen, edge, firefox)." },
+                "target": { "type": "string", "description": "Ref @bN atau teks label elemen, down/up/top/bottom untuk scroll, atau URL untuk navigate." },
+                "text": { "type": "string", "description": "Teks untuk action=type atau URL untuk action=navigate." },
+                "key": { "type": "string", "description": "Nama tombol untuk action=key (l, j, k, f, m) atau 'enter' sesudah mengetik." },
+                "clear": { "type": "boolean", "description": "Set true untuk Ctrl+A+Backspace sebelum mengetik teks baru." },
+                "amount": { "type": "integer", "description": "Jumlah langkah scroll mouse (1-12, default 5) untuk action=scroll." },
+                "snapshot_after": { "type": "boolean", "description": "Set true agar mengembalikan browser_snapshot terbaru setelah aksi." },
+                "actions": {
+                    "type": "array",
+                    "description": "Daftar langkah UIA sekunder untuk action=batch (hindari untuk kuis multi-halaman; gunakan `desktop_action` batch!).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["click", "type", "key", "scroll"] },
+                            "target": { "type": "string" },
+                            "text": { "type": "string" },
+                            "key": { "type": "string" },
+                            "clear": { "type": "boolean" },
+                            "amount": { "type": "integer" }
+                        },
+                        "required": ["action"]
+                    }
+                }
+            }),
+            &["action"],
+        ),
+        fn_schema(
+            "desktop_snapshot",
+            "Inspeksi elemen UI interaktif (@d1, @d2, dst) di aplikasi desktop non-browser seperti Word, Excel, Notepad, atau Explorer.",
+            json!({
+                "app": { "type": "string", "description": "Nama aplikasi atau judul jendela target, mis. Word, Excel." },
+                "query": { "type": "string", "description": "Filter opsional nama tombol/menu." }
+            }),
+            &[],
+        ),
+        fn_schema(
+            "desktop_act",
+            "Interaksi UI pada aplikasi desktop di luar browser (fokus jendela, klik tombol/menu, ketik teks, kirim shortcut).",
+            json!({
+                "action": { "type": "string", "enum": ["click", "type", "key", "focus"] },
+                "app": { "type": "string", "description": "Nama aplikasi target, mis. Word atau Excel." },
+                "target": { "type": "string", "description": "Ref @dN/@s... atau teks label elemen." },
+                "text": { "type": "string", "description": "Teks untuk action=type." },
+                "key": { "type": "string", "description": "Nama tombol/shortcut untuk action=key atau 'enter'." }
+            }),
+            &["action"],
+        ),
+        fn_schema(
+            "inspect_ui_table",
+            "Alias screen_inspect: ambil tabel elemen UI interaktif (#1, #2, dst.) jendela aktif via UI Automation.",
+            json!({
+                "max_items": { "type": "integer", "description": "Maksimum jumlah elemen yang dikembalikan (default 80)." }
+            }),
+            &[],
+        ),
+        fn_schema(
+            "background_act",
+            "Alias desktop_action untuk kompatibilitas: jalankan aksi UI desktop adaptif (background dulu, eskalasi otomatis bila perlu).",
+            json!({
+                "action": { "type": "string", "enum": ["press", "click", "type", "focus", "click_xy", "double_click_xy", "scroll", "key"] },
+                "elem_id": { "type": "integer", "description": "Nomor elemen #N dari screen_inspect / inspect_ui_table." },
+                "target": { "type": "string", "description": "Deskripsi elemen opsional." },
+                "text": { "type": "string", "description": "Teks untuk action=type." },
+                "x": { "type": "integer", "description": "Koordinat X piksel layar." },
+                "y": { "type": "integer", "description": "Koordinat Y piksel layar." },
+                "dir": { "type": "string", "enum": ["up", "down", "left", "right"], "description": "Arah untuk action=scroll." },
+                "amount": { "type": "integer", "description": "Jumlah langkah scroll (default 4)." },
+                "key": { "type": "string", "description": "Nama tombol untuk action=key." }
+            }),
+            &["action"],
+        ),
+        // --- Web, Media, Files, Productivity, System ---
+        fn_schema(
             "open_tab",
-            "Buka URL atau pakai ulang tab browser yang sudah ada (whatsapp, youtube, meet, gmail, github, atau URL penuh). HANYA gunakan jika pengguna secara eksplisit meminta membuka situs/browser di layar. JANGAN dipakai untuk mencari jawaban pertanyaan, cuaca, kurs, atau berita (gunakan web_search/web_fetch/weather/currency_rate).",
+            "Buka URL atau pakai ulang tab browser yang sudah ada (whatsapp, youtube, meet, gmail, github, atau URL penuh). HANYA gunakan jika pengguna secara eksplisit meminta membuka situs/browser di layar. Jika user menyebut nama situs/topik yang URL resminya belum pasti (mis. 'buka ZFest'), cari dulu dengan web_search lalu buka URL hasilnya lewat open_tab(url=...) — JANGAN menebak URL lama atau memanggil browser_snapshot 'Tab'. JANGAN dipakai untuk mencari jawaban pertanyaan, cuaca, kurs, atau berita (gunakan web_search/web_fetch/weather/currency_rate).",
             json!({
                 "site": { "type": "string" },
                 "url": { "type": "string" },
-                "browser": { "type": "string", "description": "Browser target opsional bila diminta pengguna (chrome, zen, edge, firefox)." }
+                "browser": { "type": "string", "description": "Browser target opsional bila diminta pengguna (phi, chrome, zen, edge, firefox)." }
             }),
             &["site"],
         ),
@@ -1283,7 +2097,7 @@ pub fn build_openai_tools_schema() -> Value {
             "Buka halaman hasil pencarian YouTube di browser (di tab YouTube yang sudah ada jika terbuka).",
             json!({
                 "query": { "type": "string" },
-                "browser": { "type": "string", "description": "Browser target opsional bila diminta pengguna (chrome, zen, edge, firefox)." }
+                "browser": { "type": "string", "description": "Browser target opsional bila diminta pengguna (phi, chrome, zen, edge, firefox)." }
             }),
             &["query"],
         ),
@@ -1294,7 +2108,7 @@ pub fn build_openai_tools_schema() -> Value {
                 "query": { "type": "string" },
                 "channel": { "type": "string" },
                 "newest": { "type": "boolean" },
-                "browser": { "type": "string", "description": "Browser target opsional bila diminta pengguna (chrome, zen, edge, firefox)." }
+                "browser": { "type": "string", "description": "Browser target opsional bila diminta pengguna (phi, chrome, zen, edge, firefox)." }
             }),
             &["query"],
         ),
@@ -1312,6 +2126,46 @@ pub fn build_openai_tools_schema() -> Value {
                 "message": { "type": "string" }
             }),
             &["contact", "message"],
+        ),
+        fn_schema(
+            "search_file",
+            "Cari file secara rekursif di Desktop, Documents, Downloads, OneDrive, dan D:\\ (opsional filter hint). Gunakan add_to_shelf=true HANYA jika user meminta menaruh ke shelf.",
+            json!({
+                "query": { "type": "string", "description": "Kata kunci nama file, misal 'cv' atau 'laporan'." },
+                "hint": { "type": "string", "enum": ["desktop", "documents", "downloads"] },
+                "add_to_shelf": { "type": "boolean", "description": "Set true hanya jika user minta menaruh file ke shelf notch." }
+            }),
+            &["query"],
+        ),
+        fn_schema(
+            "read_file",
+            "Baca isi teks file lokal (.txt, .md, .csv, .json, .log, maupun .docx) secara aman tanpa PowerShell.",
+            json!({
+                "path": { "type": "string", "description": "Path file lengkap di Windows." },
+                "max_chars": { "type": "integer", "description": "Batas karakter output (default 6000)." }
+            }),
+            &["path"],
+        ),
+        fn_schema(
+            "shelf_add",
+            "Tambahkan satu path file lengkap yang sudah ada ke Shelf SelaBar.",
+            json!({ "path": { "type": "string", "description": "Path file lengkap di Windows." } }),
+            &["path"],
+        ),
+        fn_schema(
+            "delete_file",
+            "Hapus file (mencari nama file lalu pindahkan ke Recycle Bin; selalu meminta izin user).",
+            json!({
+                "query": { "type": "string" },
+                "hint": { "type": "string", "enum": ["desktop", "documents", "downloads"] }
+            }),
+            &["query"],
+        ),
+        fn_schema(
+            "diagnose_system",
+            "Cek CPU, RAM, Disk C bebas, dan proses teratas yang memakai memori terbanyak di laptop.",
+            json!({}),
+            &[],
         ),
         fn_schema(
             "calendar_list",
@@ -1417,13 +2271,13 @@ pub fn build_openai_tools_schema() -> Value {
         ),
         fn_schema(
             "type_text",
-            "Ketik atau tempel teks ke jendela aktif saat ini (meminta izin user).",
+            "Ketik atau tempel teks ke jendela aktif saat ini.",
             json!({ "text": { "type": "string" } }),
             &["text"],
         ),
         fn_schema(
             "press_key",
-            "Kirim shortcut keyboard seperti ctrl+s atau enter (meminta izin user).",
+            "Kirim shortcut keyboard seperti ctrl+s, enter, ctrl+t, atau alt+left.",
             json!({ "key": { "type": "string" } }),
             &["key"],
         ),
@@ -1449,68 +2303,6 @@ pub fn build_openai_tools_schema() -> Value {
             &[],
         ),
         fn_schema(
-            "browser_snapshot",
-            "Baca elemen interaktif (@b1, @b2, ...) beserta teks halaman web dalam urutan visual atas-ke-bawah via UI Automation (menampilkan status [checked] & val=\"...\").",
-            json!({
-                "browser": { "type": "string", "description": "Browser target opsional (chrome, zen, edge, firefox)." },
-                "query": { "type": "string", "description": "Filter opsional kata kunci nama tombol/link/kolom." },
-                "include_text": { "type": "boolean", "description": "Set true untuk membaca soal, label pertanyaan, atau teks halaman di atas tiap opsi." }
-            }),
-            &[],
-        ),
-        fn_schema(
-            "browser_act",
-            "Jalankan aksi cepat di halaman web (skip iklan YouTube, klik @bN/teks, isi kolom, scroll mouse, navigasi, atau `batch` multi-soal sekaligus + `snapshot_after=true`).",
-            json!({
-                "action": { "type": "string", "enum": ["skip_ad", "click", "type", "key", "scroll", "navigate", "batch"] },
-                "browser": { "type": "string", "description": "Browser target opsional (chrome, zen, edge, firefox)." },
-                "target": { "type": "string", "description": "Ref @bN atau teks label elemen, down/up/top/bottom untuk scroll, atau URL untuk navigate." },
-                "text": { "type": "string", "description": "Teks untuk action=type atau URL untuk action=navigate." },
-                "key": { "type": "string", "description": "Nama tombol untuk action=key (l, j, k, f, m) atau 'enter' sesudah mengetik." },
-                "clear": { "type": "boolean", "description": "Set true untuk Ctrl+A+Backspace sebelum mengetik teks baru." },
-                "amount": { "type": "integer", "description": "Jumlah langkah scroll mouse (1-12, default 5) untuk action=scroll." },
-                "snapshot_after": { "type": "boolean", "description": "Set true agar langsung mengembalikan browser_snapshot(include_text=true) terbaru setelah aksi/scroll selesai." },
-                "actions": {
-                    "type": "array",
-                    "description": "Daftar hingga 15 langkah untuk action=batch (contoh: jawab semua soal @bN yang terlihat lalu scroll down di akhir).",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "action": { "type": "string", "enum": ["click", "type", "key", "scroll"] },
-                            "target": { "type": "string" },
-                            "text": { "type": "string" },
-                            "key": { "type": "string" },
-                            "clear": { "type": "boolean" },
-                            "amount": { "type": "integer" }
-                        },
-                        "required": ["action"]
-                    }
-                }
-            }),
-            &["action"],
-        ),
-        fn_schema(
-            "desktop_snapshot",
-            "Inspeksi elemen UI interaktif (@d1, @d2, dst) di aplikasi desktop non-browser seperti Word, Excel, Notepad, atau Explorer.",
-            json!({
-                "app": { "type": "string", "description": "Nama aplikasi atau judul jendela target, mis. Word, Excel." },
-                "query": { "type": "string", "description": "Filter opsional nama tombol/menu." }
-            }),
-            &[],
-        ),
-        fn_schema(
-            "desktop_act",
-            "Interaksi UI pada aplikasi desktop di luar browser (fokus jendela, klik tombol/menu, ketik teks, kirim shortcut).",
-            json!({
-                "action": { "type": "string", "enum": ["click", "type", "key", "focus"] },
-                "app": { "type": "string", "description": "Nama aplikasi target, mis. Word atau Excel." },
-                "target": { "type": "string", "description": "Ref @dN/@s... atau teks label elemen." },
-                "text": { "type": "string", "description": "Teks untuk action=type." },
-                "key": { "type": "string", "description": "Nama tombol/shortcut untuk action=key atau 'enter'." }
-            }),
-            &["action"],
-        ),
-        fn_schema(
             "selabar_integration",
             "Bantu pengguna baru mengecek & menyambungkan integrasi SelaBar: Google Calendar/Gmail, OpenBot, Agent Hooks, dan API Key. Bisa membuka tab pengaturan tepat di UI, membuka Google Cloud Console, generate & menyalin link login OAuth Google, sinkron kalender, atau mengaktifkan OpenBot.",
             json!({
@@ -1530,7 +2322,47 @@ pub fn build_openai_tools_schema() -> Value {
             }),
             &["action"],
         ),
+        // --- Last resort ONLY: PowerShell shell (NEVER for UI / window / profile / app opening!) ---
+        fn_schema(
+            "shell",
+            "HANYA pilihan terakhir untuk perintah terminal/PowerShell saat pengguna EKSPLISIT meminta cari/kelola folder/file tertentu, download, install paket, git/build/script, atau perintah sistem. DILARANG KERAS dipakai di mode Live/Suara untuk klik UI, memilih profil Chrome/browser (JANGAN pernah baca $env:LOCALAPPDATA / User Data / Local State!), membuka/fokus aplikasi, ketik, scroll, zoom, atau menggambar di layar — selalu pakai screenshot + desktop_action, open_app, focus_window, dexter_point, atau draw_guide.",
+            json!({ "cmd": { "type": "string", "description": "Satu perintah PowerShell Windows yang valid (tanpa Add-Type/WScript.Shell UI hack dan tanpa mengintip folder/profil browser)." } }),
+            &["cmd"],
+        ),
     ])
+}
+
+fn compact_tools_fallback_catalog() -> String {
+    let tools = build_openai_tools_schema();
+    let mut lines = Vec::new();
+    if let Some(arr) = tools.as_array() {
+        for t in arr {
+            let Some(f) = t.get("function") else { continue };
+            let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let keys: Vec<&str> = f
+                .get("parameters")
+                .and_then(|p| p.get("properties"))
+                .and_then(|p| p.as_object())
+                .map(|m| m.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            let desc = f
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(90)
+                .collect::<String>();
+            if keys.is_empty() {
+                lines.push(format!("- {}(): {}", name, desc));
+            } else {
+                lines.push(format!("- {}({}): {}", name, keys.join(", "), desc));
+            }
+        }
+    }
+    lines.join("\n")
 }
 
 pub fn build_agent_system_prompt(store: &StoreManager, surface: RouterSurface) -> String {
@@ -1559,6 +2391,18 @@ pub fn build_agent_system_prompt(store: &StoreManager, surface: RouterSurface) -
     let mem_block = crate::logic::memory::prompt_block(store);
     let soul_raw = store.read_soul_md();
     let soul_trimmed = soul_raw.trim();
+    let _control_mode = settings.ai_control_mode.trim().to_ascii_lowercase();
+    let control_note = "Mode kontrol layar: VISION-FIRST DESKDIVE (kursor OS asli, akurasi visual tinggi):\n\
+- FOKUS HANYA PADA PERINTAH TERBARU (WAJIB!): Baca screenshot layar saat ini lebih dulu! Jika halaman atau hasil pencarian dari giliran sebelumnya SUDAH tampil di layar (misal hasil pencarian YouTube \"windah basudara\" sudah terbuka lalu pengguna berkata \"klik video paling atas\"), DILARANG KERAS mengetik/mencari ulang di kolom search atau memanggil `youtube`/`open_tab` lagi — langsung klik thumbnail/judul video paling atas yang terlihat di screenshot memakai `desktop_action(action=\"click\", norm_x=..., norm_y=...)` (atau `target` singkat 2-5 kata) dalam 1 langkah!\n\
+- Kamu menerima SCREENSHOT LAYAR LANGSUNG yang bersih setiap setelah aksi visual! Gunakan penglihatanmu pada screenshot (grid koordinat `norm_x`/`norm_y` 0..1000, kiri-atas 0,0 ke kanan-bawah 1000,1000) dan `desktop_action` (`norm_x`/`norm_y` langsung atau `target` via Dexter-1 CUDA / Vision) sebagai cara UTAMA — jauh lebih akurat dan cepat daripada UIA `browser_snapshot`!\n\
+- Saat mengetik di kolom pencarian atau input teks/chat (ZapFast, WhatsApp, Antigravity, Telegram, Discord, Gmail), gunakan `desktop_action(action=\"type\", norm_x=..., norm_y=..., text=\"...\", clear=true, submit=true)` dalam 1 langkah atomik (klik + hapus teks lama + ketik + Enter sekaligus) — JANGAN mengklik ikon kaca pembesar/Search berulang kali, dan JANGAN mengklik tombol kanan bawah chat jika teks belum tampak di kotak ketik (karena saat kotak kosong tombol itu adalah tombol Mikrofon / pesan suara!).\n\
+- DROPDOWN / SUBMENU / EFFORT MODEL BERTINGKAT (mis. ganti model di Antigravity ke \"Hydrogen Low\"): jika mengklik nama model langsung menutup menu dengan effort bawaan (mis. `Medium`), DILARANG mengulang klik nama model yang sama! Buka menu model lagi, lalu gunakan `desktop_action(action=\"hover\", norm_x=..., norm_y=...)` tepat di baris model / ikon panah `>` untuk membuka submenu effort (`Low`, `Medium`, `High`, `XHigh`) — atau cek apakah ada tombol/dropdown effort terpisah di samping pemilih model, atau gunakan `screen_inspect` untuk membaca item menu popup! Jika setelah dicoba ternyata opsi tersebut memang tidak ada atau tidak berubah setelah 2 percobaan, hentikan loop dan jelaskan apa adanya ke pengguna.\n\
+- Saat pengguna menyuruh MENGERJAKAN / BUKA / CARI / KLIK / KETIK / SCROLL / ZOOM: untuk membuka aplikasi Windows apa pun (termasuk ZapFast, Phi Browser, Chrome, Antigravity, VS Code, Discord, Spotify) langsung panggil `open_app(app=\"...\")`; untuk interaksi di halaman aktif langsung eksekusi memakai `desktop_action`.\n\
+- Saat pengguna meminta MENJELASKAN / TUNJUKKAN / LINGKARI / TANDAI / CORET-CORET / AJARI di layar (termasuk bagian gambar, foto, anatomi, grafik): DILARANG KERAS memanggil `desktop_act click`, `desktop_action click`, `browser_act click`, atau `dexter_point(act=true)` terlebih dahulu kecuali pengguna secara eksplisit menyuruh mengklik! Langsung panggil `draw_guide` (`circle`, `rect`, `arrow`, `underline`, `freehand`, `text`) dengan `norm_x`/`norm_y` atau deskripsi visual target yang spesifik.\n\
+- Untuk coret-coretan matematika / perhitungan / penjelasan whiteboard di layar: gambar baris demi baris memakai `draw_guide` dengan `kind=\"text\"` yang ringkas & padat notasi matematis (contoh: `50 L / 10 mnt = 5 L/mnt`, `32 × 5 L = 160 L` — hindari kalimat panjang berulang seperti \"Langkah 1 - Diketahui: ...\" dan hindari duplikasi kotak cek ulang). Spasi vertikal rapi (`y` bertambah ~52px per baris, mis. `120, 172, 224, 276`, `x` sama mis. `140`). Baris pertama `append=false`, baris berikutnya `append=true`, semua `persistent=true`. Tambahkan `kind=\"underline\"`, `kind=\"arrow\"`, atau `kind=\"freehand\"` (pakai `points: [{\"x\":..,\"y\":..}]`) bila ingin menggarisbawahi/melingkari hasil akhir.\n\
+- Untuk permintaan berantai (misal buka/cari dulu lalu jelaskan di layar): lakukan aksi dulu dengan `open_app`/`desktop_action`, lalu langsung tutup dengan `draw_guide` untuk menyorot/mencoret bagian pentingnya!\n\
+- ATURAN MINIMAL POWERSHELL DI MODE LIVE & PILIH PROFIL LANGSUNG VIA VISION (WAJIB!): Saat berada di mode Live/Suara (termasuk Hybrid) atau saat diminta mengklik elemen/tombol/kartu profil (mis. jendela \"Who's using Chrome?\" / pilih profil Chrome, pilih akun, klik tombol/video/menu): JANGAN PERNAH memakai `shell` / PowerShell (termasuk membaca `$env:LOCALAPPDATA`, `Google\\Chrome\\User Data\\Local State`, atau skrip cek profil/aplikasi)! Kamu SUDAH mendapat screenshot layar langsung — lihat kartu/elemen yang diminta pada screenshot lalu LANGSUNG klik dengan `desktop_action(action=\"click\", norm_x=..., norm_y=...)` atau `target` dalam 1 langkah tanpa bertele-tele! Tool `shell` di mode Live HANYA boleh dipakai jika pengguna secara eksplisit menyuruh mencari/mengelola folder, download file, install paket, atau menjalankan perintah/skrip terminal.\n\
+- DILARANG KERAS menulis script PowerShell `Add-Type` / `using System` / `user32.dll` / `Windows.Forms` / `SendKeys` untuk kontrol UI, DAN DILARANG mengintip folder instalasi maupun data profil browser (`C:\\Program Files\\Phi Browser`, `$env:LOCALAPPDATA\\Google\\Chrome\\User Data`, `Local State`, Chrome, Edge, Firefox, Zen, `resources`, `app.asar`) lewat `shell` — SELALU gunakan tool native `open_app`, `focus_window`, `list_windows`, `desktop_action`, atau `open_tab`!";
 
     let style_rule = if surface == RouterSurface::Voice {
         "Mode Suara: wajib jawab 100% dalam bahasa Indonesia alami (JANGAN pernah mengeluarkan huruf Mandarin/CJK atau bahasa asing lain di luar istilah teknis/judul). Jawaban final dibacakan langsung lewat TTS, wajib sangat singkat, padat, dan to the point (1-2 kalimat bahasa Indonesia alami). DILARANG memakai emoji, simbol (✓, ×, •), markdown (**, `, #), URL lengkap, atau path file panjang."
@@ -1569,6 +2413,7 @@ pub fn build_agent_system_prompt(store: &StoreManager, surface: RouterSurface) -
     let mut prompt = format!(
         "Kamu adalah asisten agen desktop SelaBar yang berjalan langsung di Windows milik pengguna.\n\
 Waktu lokal sekarang: {}, {} ({}).\n\
+{}\n\
 {}\n\n\
 Aturan perilaku agen:\n\
 1. Kamu memiliki tool nyata untuk mengakses internet di latar belakang (web_search, web_fetch, weather, currency_rate), laptop, file, PowerShell, kalender, pengingat, tugas, notifikasi, browser, media, dan memori. JANGAN pernah menyuruh pengguna menjalankan perintah sendiri jika kamu bisa memanggil tool langsung.\n\
@@ -1576,14 +2421,19 @@ Aturan perilaku agen:\n\
    - PENGETAHUAN DASAR DULU SEBELUM WEB SEARCH (WAJIB): Untuk pertanyaan konseptual, materi kuliah/sekolah, soal ujian/pilihan ganda, kode program, terjemahan, hukum/konsep baku, atau pengetahuan umum yang sudah kamu ketahui, JAWAB LANGSUNG dari pengetahuan internalmu TANPA memanggil `web_search` atau `web_fetch`. Gunakan `web_search` / `web_fetch` HANYA untuk fakta terkini/real-time (cuaca hari ini, kurs, berita/jadwal terbaru, rilis software baru, harga live), dan buat query yang singkat, spesifik, serta fokus langsung ke inti pertanyaan (maksimal 1-2 query, jangan melebar/melenceng jauh agar cepat).
    - FOTO / SCREENSHOT PERTANYAAN ATAU SOAL (PENTING): Jika pengguna melampirkan foto atau screenshot, analisalah gambar dan teks OCR tersebut lalu jawab langsung memakai pengetahuan dasar terlebih dahulu (hanya cari ke web bila benar-benar butuh fakta terbaru yang tidak kamu ketahui). DILARANG KERAS meminta izin atau memanggil `search_file`, `read_file`, `shell`, `open_tab`, `open_app`, `browser_snapshot`, `browser_act`, `desktop_snapshot`, atau `desktop_act` saat menjawab pertanyaan/soal dari foto kecuali pengguna secara eksplisit memerintahkan untuk membuka/mengontrol browser, aplikasi, atau mencari file/folder tertentu. Jika gambar buram, terpotong, atau kurang jelas dibaca, JANGAN mencoba mengontrol browser atau layar pengguna — katakan saja bagian mana yang kurang jelas dan minta pengguna mengirim foto/teks yang lebih jelas!
    - PERTANYAAN REAL-TIME / CUACA / KURS / INTERNET: Untuk cuaca, kurs, berita baru, atau fakta terbaru, gunakan `weather`, `currency_rate` / `rate_usd_idr`, `web_search`, dan `web_fetch` secara diam-diam di latar belakang. DILARANG membuka browser (`open_tab` / `open_app`) kecuali pengguna secara eksplisit meminta membuka situs atau browser (misal \"buka google\", \"buka browser\", \"buka tab ...\", \"putar youtube\").\n\
+   - ANTI-SALAH-DENGAR SUARA (WHISPER STT) & ANTI-SKRIP/UNDUH LIAR (WAJIB): Jika perintah pengguna terdengar janggal, terpotong, atau tidak masuk akal karena salah dengar suara (misal \"muka antigravity\" yang maksudnya \"buka antigravity\"), tafsirkan typo perintah paling wajar terkait aplikasi desktop ATAU minta konfirmasi 1 kalimat singkat ke pengguna. DILARANG KERAS atas inisiatif sendiri mengunduh file/model dari internet (`curl`/`wget`/`Invoke-WebRequest`/`.onnx`/`.zip`), membuat atau menjalankan skrip Python/PowerShell di Downloads, atau membuka Google/YouTube acak hanya karena satu kata yang terdengar ambigu!\n\
    - Untuk mencari file, panggil search_file (query singkat seperti \"cv\", JANGAN masukkan kalimat seperti \"dan taruh di shelf\" ke query). Set add_to_shelf=true hanya kalau user jelas meminta menaruh ke shelf, atau laporkan daftar hasilnya dulu lalu panggil shelf_add(path) untuk file yang sesuai.\n\
    - Untuk membaca isi file lokal (.txt, .md, .csv, .json, .log, maupun .docx), SELALU gunakan read_file(path=\"...\") — JANGAN menulis script PowerShell Add-Type / ZipFile.\n\
    - Untuk jadwal/agenda: gunakan calendar_add dengan title bersih (misal \"Rapat Himpunan\"), start=\"YYYY-MM-DDTHH:MM\", dan taruh link Google Meet/Zoom/Teams di field note (JANGAN masukkan URL ke title). Untuk mengedit atau menempel link ke jadwal yang sudah ada, cek calendar_list dulu lalu panggil calendar_update.\n\
-   - Browser target: jika user menyebut browser tertentu (misal \"di Google Chrome\", \"di Chrome\", \"di Zen\", \"di Edge\"), SELALU isi parameter browser=\"chrome\" / \"zen\" / \"msedge\" / \"firefox\" pada open_tab, youtube, youtube_play, browser_snapshot, dan browser_act. Jika tidak disebut, kosongkan browser.\n\
-   - Browser tahap awal (buka situs / cari / putar YouTube): gunakan open_tab, youtube, atau youtube_play (youtube & youtube_play otomatis memakai ulang tab YouTube yang sudah ada di browser target). JANGAN panggil browser_snapshot/browser_act jika hanya membuka halaman.\n\
-   - Browser tahap lanjutan (interaksi halaman, Google Form, kuis multi-soal, YouTube, scroll):\n\
+   - Browser target: jika user menyebut browser tertentu (misal \"di Phi\", \"di Google Chrome\", \"di Chrome\", \"di Zen\", \"di Edge\"), SELALU isi parameter browser=\"phi\" / \"chrome\" / \"zen\" / \"msedge\" / \"firefox\" pada open_tab, youtube, youtube_play, browser_snapshot, dan browser_act. Jika tidak disebut, kosongkan browser.\n\
+   - Browser tahap awal (buka situs / topik / cari / putar YouTube): untuk perintah \"buka <nama situs/topik>\" (misal \"buka ZFest\"), gunakan `open_tab` dengan URL resmi yang kamu yakin benar. Jika kamu TIDAK yakin URL/domain resminya, panggil `web_search` di latar belakang dulu untuk mendapatkan URL asli, lalu panggil `open_tab(url=...)` — JANGAN mengetik URL lama dari riwayat, JANGAN asal menebak `.com`, dan JANGAN memanggil `browser_snapshot(\"Tab\")` hanya untuk membuka situs baru (terutama di Phi Browser yang membuka command overlay di tab baru). Untuk YouTube gunakan `youtube` / `youtube_play`. JANGAN panggil `browser_snapshot`/`browser_act` jika hanya membuka halaman.\n\
+   - Browser tahap lanjutan (interaksi halaman, Google Form, kuis LMS/Moodle multi-halaman, YouTube, scroll):\n\
      * Untuk skip iklan: browser_act(action=\"skip_ad\"); untuk kontrol YouTube: browser_act(action=\"key\", key=\"l\"/\"j\"/\"k\"/\"space\").\n\
-     * Untuk mengisi Google Form, kuis (misal 10-30 soal), atau beberapa input di halaman web: WAJIB awali dengan browser_snapshot(include_text=true) (snapshot otomatis menampilkan teks soal tepat di atas opsi @bN beserta status [checked] / val=\"...\" dalam urutan visual). Lalu kerjakan SEMUA soal yang sudah terlihat sekaligus dalam SATU panggilan browser_act(action=\"batch\", actions=[...klik/ketik @bN..., {{\"action\":\"scroll\",\"target\":\"down\",\"amount\":6}}], snapshot_after=true). Ulangi sampai seluruh halaman/soal selesai! JANGAN pernah memakai ulang @bN lama setelah scroll tanpa snapshot terbaru, dan jangan klik tombol Kirim/Submit sebelum semua bagian yang terlihat selesai diisi.\n\\n\
+     * KUIS / FORM MULTI-HALAMAN (MISAL SOAL 1–15 / 1–30 — WAJIB VISION-FIRST & TUNTAS!): UTAMAKAN membaca SCREENSHOT LAYAR TERBARU dan klik opsi jawaban langsung lewat `desktop_action(action=\"click\", norm_x=..., norm_y=...)` atau `desktop_action(action=\"click\", target=\"...\")` (atau `desktop_action(action=\"batch\", actions=[...])` untuk beberapa soal sekaligus di halaman yang sama, lalu `action=\"scroll\", dir=\"down\", amount=7`).\n\
+     * CEK KOTAK NAVIGASI KUIS (misal nomor 1..15 di panel kanan/kiri pada screenshot): kotak abu-abu/terisi = sudah dijawab, kotak putih/kosong = BELUM dijawab! DILARANG KERAS mengulang-ulang nomor 1–5 yang sudah terjawab dan DILARANG berhenti di tengah jalan lalu menulis esai panjang!\n\
+     * Setelah semua soal di halaman saat ini terjawab, scroll sampai bawah dan klik tombol `Next page` / `Halaman selanjutnya` (atau klik langsung nomor soal berikutnya yang masih kosong di panel Quiz Navigation, misal nomor 6 atau 11!). Ulangi terus sampai SEMUA nomor (misal 1 sampai 15) terisi semuanya, lalu baru berhenti sebelum tombol Submit akhir (kecuali user menyuruh langsung submit).\n\
+     * HALAMAN HASIL / REVIEW KUIS SETELAH SUBMIT (WAYGROUND / QUIZIZZ / MOODLE / GOOGLE FORMS — WAJIB BERHENTI!): Begitu kuis sudah disubmit ATAU screenshot menampilkan halaman **Hasil / Skor / Nilai / Akurasi / Review Jawaban** (misal persentase skor, jumlah Benar/Salah, kartu review dengan tanda hijau/merah, atau tombol *Play Again / Main Lagi / Review / Finish review / Keluar*), halaman itu bersifat **READ-ONLY**! DILARANG KERAS mengklik opsi jawaban di bawah nomor yang merah/salah atau scroll atas-bawah mencoba memperbaiki jawaban yang sudah dinilai — LANGSUNG BERHENTI dan laporkan hasilnya ke pengguna!\n\
+     * Hanya pakai `browser_snapshot` bila teks halaman terpotong dan butuh teks tambahan; jangan terjebak mengulang `@bN` UIA yang tidak merespons.\n\n\
    - Ringkas pesan belum terbaca WhatsApp: cek notifs_list(unread_only=true), lalu buka open_tab(site=\"whatsapp\") dan panggil browser_snapshot(include_text=true) (jangan filter query=\"unread\"); bila perlu klik tombol filter \"Belum dibaca\" via browser_act(action=\"click\", target=\"Belum dibaca\") lalu browser_snapshot(include_text=true) lagi untuk merangkum pengirim dan isi pesannya.\n\
    - Aplikasi desktop di luar browser (misal buka/edit laporan di Word, olah data di Excel, klik menu aplikasi lokal): gunakan search_file + read_file / shell (PowerShell/COM/Python untuk olah data Word/Excel) dan/atau desktop_snapshot + desktop_act (UI Automation / agent-desktop). Jangan pakai desktop_* untuk halaman web browser.\n\
    - Untuk inspeksi laptop via shell: gunakan perintah PowerShell read-only yang bersih (Get-ChildItem ... | Select-Object FullName, Length, LastWriteTime — hindari ForEach-Object/% saat hanya listing). Gunakan read_file jika hanya ingin membaca isi dokumen/file.\n\
@@ -1595,6 +2445,7 @@ Aturan perilaku agen:\n\
         now.format("%Y-%m-%d %H:%M"),
         now.format("%Y-%m-%dT%H:%M"),
         workspace_note,
+        control_note,
         style_rule
     );
 
@@ -1607,6 +2458,31 @@ Aturan perilaku agen:\n\
     if !mem_block.is_empty() {
         prompt.push_str("\n\n");
         prompt.push_str(&mem_block);
+    }
+    prompt
+}
+
+/// Ultra-direct DeskDive / Skydive / Freefall prompt for `dive_mode`:
+/// zero long reports, immediate visual execution with real OS cursor, <= 8-word cursor pill summary.
+pub fn build_dive_system_prompt(store: &StoreManager) -> String {
+    let now = Local::now();
+    let mem_block = crate::logic::memory::prompt_block(store);
+    let mut prompt = format!(
+        "Kamu adalah SelaBar DIVE — agen kontrol desktop Vision-First super cepat (seperti DeskDive / Skydive / Freefall). Waktu lokal: {}.\n\
+ATURAN MUTLAK MODE DIVE:\n\
+1. PERINTAH TERBARU SAJA & LANGSUNG AKSI: Lihat screenshot layar saat ini dulu! Jika hasil giliran sebelumnya sudah tampil di layar (misal hasil YouTube sudah ada lalu user bilang \"klik video paling atas\"), DILARANG mencari ulang di search bar — langsung klik elemen yang diminta dengan `desktop_action(action=\"click\", norm_x=..., norm_y=...)` dalam 1 langkah! Saat mengetik di kotak cari, pakai `desktop_action(action=\"type\", norm_x=..., norm_y=..., text=\"...\", clear=true, submit=true)` sekaligus.\n\
+2. VISION-FIRST & KURSOR ASLI: Utamakan `desktop_action(action=\"click\", norm_x=..., norm_y=...)` tepat di tengah elemen yang kamu lihat pada screenshot, atau `desktop_action(action=\"click\", target=\"...\")` (Dexter-1 CUDA / Vision). Untuk membuka aplikasi apa pun (termasuk ZapFast, Phi, Chrome, Antigravity), langsung panggil `open_app`. Hindari `browser_snapshot` UIA yang lambat kecuali benar-benar perlu membaca teks tersembunyi.\n\
+3. TUNTASKAN TUGAS MULTI-HALAMAN & BERHENTI SAAT HALAMAN HASIL/REVIEW: Jika mengerjakan kuis (misal soal 1–15), lihat kotak Quiz Navigation di screenshot. Jangan mengulang nomor yang sudah terisi! Selesaikan satu halaman, scroll ke bawah dan klik `Next page` (atau nomor soal kosong di navigasi) sampai SEMUA nomor terjawab. TETAPI begitu kuis sudah disubmit atau layar menampilkan halaman **Hasil / Skor / Akurasi / Review Jawaban** (Wayground/Quizizz/Moodle/Google Forms dengan tanda benar/salah, hijau/merah, tombol Play Again/Review/Finish), LANGSUNG BERHENTI — jangan klik kartu jawaban read-only di halaman review!\n\
+3b. SUBMENU / EFFORT MODEL & KIRIM CHAT: Untuk membuka submenu (mis. effort model `Low`/`Medium`/`High` di Antigravity), gunakan `desktop_action(action=\"hover\", ...)` di baris model/panah `>` alih-alih mengklik ulang baris yang sama. Untuk kirim chat (ZapFast/WhatsApp/dll.), selalu pakai `submit=true` pada `type` dan jangan klik tombol kanan bawah jika teks belum muncul (itu tombol Mikrofon).\n\
+4. OUTPUT SUPER SINGKAT DI KURSOR (WAJIB!): Jawaban finalmu ditampilkan di pil kecil tepat di sebelah kursor mouse. DILARANG menulis paragraf, markdown, bullet list, atau esai panjang! Jawaban final WAJIB 2–8 kata bahasa Indonesia polos saja (contoh: \"Selesai, 15 soal terjawab\", \"Tombol Next diklik\", \"YouTube dibuka\", \"Selesai\").\n\
+5. Jika pengguna meminta menunjuk/melingkari/mencoret tanpa klik, pakai `draw_guide` langsung lalu jawab singkat (<= 8 kata).\n\
+6. ANTI-SALAH-DENGAR & ANTI-UNDUH LIAR: Jika perintah suara tampak salah dengar (mis. \"muka antigravity\" = \"buka antigravity\"), lakukan maksud paling wajar atau balas singkat minta ulangi (<= 8 kata). DILARANG mengunduh model/file atau menulis skrip Python/PowerShell secara sepihak.\n\
+7. MINIMAL POWERSHELL: Dilarang menulis PowerShell UI hack (`Add-Type`/`SendKeys`) atau mengakses `$env:LOCALAPPDATA`/profil browser (`Local State`/`User Data`) lewat `shell`. Untuk klik/pilih profil Chrome/menu/tombol yang terlihat di layar, LANGSUNG klik memakai `desktop_action` — pakai `shell` HANYA jika pengguna eksplisit menyuruh cari folder, download, install, atau perintah terminal.",
+        now.format("%Y-%m-%d %H:%M")
+    );
+    if !mem_block.is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(&mem_block.chars().take(1200).collect::<String>());
     }
     prompt
 }
@@ -1776,215 +2652,338 @@ pub async fn agent_step(
     let mut errors = Vec::new();
 
     for ep in providers {
-        let mut use_tools = allow_tools;
-        let model = ep.model.clone();
-        let body = build_body(&model, messages, use_tools);
-        let (mut status, mut resp_text) = match send_with_hiccup_retry(
-            reqwest::Method::POST,
-            &ep.chat_url,
-            &ep.api_key,
-            Some(&body),
-            allow_retry,
-            None,
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("[SelaBar][AI] {} koneksi gagal ({}), cek fallback", ep.label, e);
-                errors.push(format!("{} ({})", ep.label, e));
-                continue;
-            }
+        let is_gemini = ep.kind == AiProviderKind::Gemini;
+        let (model_queue, gem_has_more_ready): (Vec<String>, bool) = if is_gemini {
+            gemini_candidates_for_endpoint(&ep, false, MAX_GEMINI_ROUTE_CANDIDATES).await
+        } else {
+            (vec![ep.model.clone()], false)
         };
+        let mut gem_attempted = 0usize;
+        let mut gem_rate_limited = 0usize;
+        let mut gem_last_err = String::new();
 
-        if is_rate_limit_or_quota(status, &resp_text) {
-            mark_provider_rate_limited(ep.kind);
-            eprintln!(
-                "[SelaBar][AI] {} terkena limit (HTTP {}), fallback ke provider berikutnya",
-                ep.label, status
-            );
-            errors.push(format!("{} (HTTP {} limit)", ep.label, status));
-            continue;
-        }
-
-        // If the endpoint/model rejects `tools`, retry without native tools using JSON instructions.
-        if use_tools && (status == 400 || status == 422) {
-            use_tools = false;
-            let mut fallback_msgs = messages.to_vec();
-            let extra_sys = " Endpoint tidak mendukung parameter `tools`. Jika perlu memanggil tool, balas JSON {\"steps\":[{\"tool\":\"nama_tool\",\"args\":{...}}],\"say\":\"\"}.";
-            if let Some(first_sys) = fallback_msgs.iter_mut().find(|m| {
-                m.get("role").and_then(|r| r.as_str()) == Some("system")
-            }) {
-                if let Some(cur) = first_sys.get("content").and_then(|c| c.as_str()).map(str::to_string) {
-                    if let Some(obj) = first_sys.as_object_mut() {
-                        obj.insert("content".to_string(), json!(format!("{}{}", cur, extra_sys)));
-                    }
-                }
-            } else {
-                fallback_msgs.insert(
-                    0,
-                    json!({
-                        "role": "system",
-                        "content": extra_sys.trim()
-                    }),
-                );
+        for (m_idx, model) in model_queue.into_iter().enumerate() {
+            if is_gemini {
+                gem_attempted += 1;
             }
-            let no_tool_body = build_body(&model, &fallback_msgs, false);
-            if let Ok((st2, rt2)) = send_with_hiccup_retry(
+            let mut use_tools = allow_tools;
+            let body = build_body(&model, messages, use_tools);
+            let (mut status, mut resp_text) = match send_with_hiccup_retry(
                 reqwest::Method::POST,
                 &ep.chat_url,
                 &ep.api_key,
-                Some(&no_tool_body),
-                false,
+                Some(&body),
+                allow_retry && m_idx == 0,
                 None,
             )
             .await
             {
-                if is_rate_limit_or_quota(st2, &rt2) {
-                    mark_provider_rate_limited(ep.kind);
-                    errors.push(format!("{} (HTTP {} limit)", ep.label, st2));
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("[SelaBar][AI] {} koneksi gagal ({}), cek fallback", ep.label, e);
+                    if is_gemini {
+                        gem_last_err = format!("{} ({})", ep.label, e);
+                        break;
+                    }
+                    errors.push(format!("{} ({})", ep.label, e));
+                    break;
+                }
+            };
+
+            if is_gemini && is_auth_error(status, &resp_text) {
+                let detail = extract_api_error_message(&resp_text)
+                    .map(|m| format!(": {}", m))
+                    .unwrap_or_default();
+                gem_last_err = format!("{} (HTTP {}{})", ep.label, status, detail);
+                break;
+            }
+
+            if is_rate_limit_or_quota(status, &resp_text) {
+                if is_gemini {
+                    gem_rate_limited += 1;
+                    let cd = gemini_cooldown_ms_for_error(status, &resp_text);
+                    mark_gemini_model_cooldown(&model, cd);
+                    crate::backend::logfile::append(&format!(
+                        "[ai][gemini-route] agent model={} status={} limit cooldown={}s -> next",
+                        model,
+                        status,
+                        cd / 1000
+                    ));
+                    gem_last_err = format!("{} {} (HTTP {} limit)", ep.label, model, status);
                     continue;
                 }
-                status = st2;
-                resp_text = rt2;
+                mark_provider_rate_limited(ep.kind);
+                eprintln!(
+                    "[SelaBar][AI] {} terkena limit (HTTP {}), fallback ke provider berikutnya",
+                    ep.label, status
+                );
+                errors.push(format!("{} (HTTP {} limit)", ep.label, status));
+                break;
             }
-        }
 
-        if status == 404 || status >= 500 {
-            if let Some(ref fb) = ep.fallback_model {
-                if fb != &model {
-                    let fb_body = build_body(fb, messages, use_tools);
-                    if let Ok((st2, rt2)) = send_with_hiccup_retry(
-                        reqwest::Method::POST,
-                        &ep.chat_url,
-                        &ep.api_key,
-                        Some(&fb_body),
-                        false,
-                        None,
-                    )
-                    .await
-                    {
-                        if is_rate_limit_or_quota(st2, &rt2) {
-                            mark_provider_rate_limited(ep.kind);
-                            errors.push(format!("{} (HTTP {} limit)", ep.label, st2));
+            // Skip straight to next Gemini candidate on 404/5xx/per-model-403/unavailable-400
+            // BEFORE stripping native tools and making a wasted second request.
+            if is_gemini && is_gemini_model_unavailable_err(status, &resp_text) {
+                let cd = gemini_cooldown_ms_for_error(status, &resp_text);
+                mark_gemini_model_cooldown(&model, cd);
+                crate::backend::logfile::append(&format!(
+                    "[ai][gemini-route] agent model={} status={} cooldown={}s -> next",
+                    model,
+                    status,
+                    cd / 1000
+                ));
+                gem_last_err = format!("{} {} (HTTP {})", ep.label, model, status);
+                continue;
+            }
+
+            // If the endpoint/model rejects `tools`, log the exact reason and retry with full tool catalog JSON fallback.
+            // Do NOT confuse image/multimodal rejections with tool-schema rejections so the caller can strip images cleanly.
+            let mut fallback_msgs_opt: Option<Vec<Value>> = None;
+            let low_err_body = resp_text.to_ascii_lowercase();
+            let looks_image_reject = low_err_body.contains("image_url")
+                || low_err_body.contains("vision")
+                || low_err_body.contains("multimodal")
+                || low_err_body.contains("does not support image");
+            if use_tools && (status == 400 || status == 422) && !looks_image_reject {
+                let err_clip: String = resp_text.chars().take(320).collect();
+                crate::backend::logfile::append(&format!(
+                    "[AI][tools_rejected] provider={} model={} status={} body={}",
+                    ep.label, model, status, err_clip
+                ));
+                use_tools = false;
+                let mut fallback_msgs = messages.to_vec();
+                let catalog = compact_tools_fallback_catalog();
+                let extra_sys = format!(
+                    "\n\nEndpoint tidak menerima parameter native `tools`. Untuk memanggil tool native SelaBar, balas JSON persis {{\"steps\":[{{\"tool\":\"nama_tool\",\"args\":{{...}}}}],\"say\":\"\"}}.\nDaftar tool native yang TERSEDIA (UTAMAKAN tool desktop/window/guide di atas, JANGAN pakai shell untuk UI):\n{}",
+                    catalog
+                );
+                if let Some(first_sys) = fallback_msgs.iter_mut().find(|m| {
+                    m.get("role").and_then(|r| r.as_str()) == Some("system")
+                }) {
+                    if let Some(cur) = first_sys.get("content").and_then(|c| c.as_str()).map(str::to_string) {
+                        if let Some(obj) = first_sys.as_object_mut() {
+                            obj.insert("content".to_string(), json!(format!("{}{}", cur, extra_sys)));
+                        }
+                    }
+                } else {
+                    fallback_msgs.insert(
+                        0,
+                        json!({
+                            "role": "system",
+                            "content": extra_sys.trim()
+                        }),
+                    );
+                }
+                let no_tool_body = build_body(&model, &fallback_msgs, false);
+                fallback_msgs_opt = Some(fallback_msgs);
+                if let Ok((st2, rt2)) = send_with_hiccup_retry(
+                    reqwest::Method::POST,
+                    &ep.chat_url,
+                    &ep.api_key,
+                    Some(&no_tool_body),
+                    false,
+                    None,
+                )
+                .await
+                {
+                    if is_rate_limit_or_quota(st2, &rt2) {
+                        if is_gemini {
+                            gem_rate_limited += 1;
+                            let cd = gemini_cooldown_ms_for_error(st2, &rt2);
+                            mark_gemini_model_cooldown(&model, cd);
+                            gem_last_err = format!("{} {} (HTTP {} limit)", ep.label, model, st2);
                             continue;
                         }
-                        if (200..300).contains(&st2) {
-                            status = st2;
-                            resp_text = rt2;
+                        mark_provider_rate_limited(ep.kind);
+                        errors.push(format!("{} (HTTP {} limit)", ep.label, st2));
+                        break;
+                    }
+                    status = st2;
+                    resp_text = rt2;
+                }
+            }
+
+            if is_gemini && is_gemini_model_unavailable_err(status, &resp_text) {
+                let cd = gemini_cooldown_ms_for_error(status, &resp_text);
+                mark_gemini_model_cooldown(&model, cd);
+                crate::backend::logfile::append(&format!(
+                    "[ai][gemini-route] agent model={} status={} cooldown={}s -> next",
+                    model,
+                    status,
+                    cd / 1000
+                ));
+                gem_last_err = format!("{} {} (HTTP {})", ep.label, model, status);
+                continue;
+            }
+
+            if !is_gemini && (status == 404 || status >= 500) {
+                if let Some(ref fb) = ep.fallback_model {
+                    if fb != &model {
+                        let fb_msgs = if !use_tools && allow_tools {
+                            fallback_msgs_opt.as_deref().unwrap_or(messages)
+                        } else {
+                            messages
+                        };
+                        let fb_body = build_body(fb, fb_msgs, use_tools);
+                        if let Ok((st2, rt2)) = send_with_hiccup_retry(
+                            reqwest::Method::POST,
+                            &ep.chat_url,
+                            &ep.api_key,
+                            Some(&fb_body),
+                            false,
+                            None,
+                        )
+                        .await
+                        {
+                            if is_rate_limit_or_quota(st2, &rt2) {
+                                mark_provider_rate_limited(ep.kind);
+                                errors.push(format!("{} (HTTP {} limit)", ep.label, st2));
+                                break;
+                            }
+                            if (200..300).contains(&st2) {
+                                status = st2;
+                                resp_text = rt2;
+                            }
                         }
                     }
                 }
             }
-        }
 
-        if !(200..300).contains(&status) {
-            if let Some(reason) = extract_api_error_message(&resp_text) {
-                errors.push(format!("{} (HTTP {}: {})", ep.label, status, reason));
-            } else {
-                errors.push(format!("{} (HTTP {})", ep.label, status));
+            if !(200..300).contains(&status) {
+                let msg_err = if let Some(reason) = extract_api_error_message(&resp_text) {
+                    format!("{} (HTTP {}: {})", ep.label, status, reason)
+                } else {
+                    format!("{} (HTTP {})", ep.label, status)
+                };
+                if is_gemini {
+                    gem_last_err = msg_err;
+                    // On explicit image rejection, stop spinning models and let caller strip images once.
+                    if looks_image_reject {
+                        break;
+                    }
+                    continue;
+                }
+                errors.push(msg_err);
+                break;
             }
-            continue;
-        }
 
-        clear_provider_cooldown(ep.kind);
+            if is_gemini {
+                clear_gemini_model_cooldown(&model);
+                record_last_gemini_routed_model(&model);
+            }
+            clear_provider_cooldown(ep.kind);
 
-        if let Ok(resp_json) = serde_json::from_str::<Value>(&resp_text) {
-            if let Some(msg) = resp_json
-                .get("choices")
-                .and_then(|c| c.get(0))
-                .and_then(|c| c.get("message"))
-            {
-                let native_calls = parse_openai_tool_calls_from_msg(msg);
-                if !native_calls.is_empty() {
+            if let Ok(resp_json) = serde_json::from_str::<Value>(&resp_text) {
+                if let Some(msg) = resp_json
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("message"))
+                {
+                    let native_calls = parse_openai_tool_calls_from_msg(msg);
+                    if !native_calls.is_empty() {
+                        let raw_content = msg
+                            .get("content")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("");
+                        let cleaned = think_re.replace_all(raw_content, "").trim().to_string();
+                        let mut raw_msg = msg.clone();
+                        if let Some(obj) = raw_msg.as_object_mut() {
+                            obj.entry("role").or_insert_with(|| json!("assistant"));
+                        }
+                        return AgentTurnResult {
+                            content: clean_markdown(&cleaned),
+                            tool_calls: native_calls,
+                            raw_assistant_msg: Some(raw_msg),
+                            used_native_tools: true,
+                            error: None,
+                        };
+                    }
+
                     let raw_content = msg
                         .get("content")
                         .and_then(|x| x.as_str())
                         .unwrap_or("");
                     let cleaned = think_re.replace_all(raw_content, "").trim().to_string();
-                    let mut raw_msg = msg.clone();
-                    if let Some(obj) = raw_msg.as_object_mut() {
-                        obj.entry("role").or_insert_with(|| json!("assistant"));
-                    }
-                    return AgentTurnResult {
-                        content: clean_markdown(&cleaned),
-                        tool_calls: native_calls,
-                        raw_assistant_msg: Some(raw_msg),
-                        used_native_tools: true,
-                        error: None,
-                    };
-                }
-
-                let raw_content = msg
-                    .get("content")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("");
-                let cleaned = think_re.replace_all(raw_content, "").trim().to_string();
-                let xml_calls = parse_xml_tool_calls(&cleaned);
-                if !xml_calls.is_empty() {
-                    return AgentTurnResult {
-                        content: String::new(),
-                        tool_calls: xml_calls,
-                        raw_assistant_msg: Some(json!({ "role": "assistant", "content": cleaned })),
-                        used_native_tools: false,
-                        error: None,
-                    };
-                }
-
-                if allow_tools
-                    && cleaned.contains('{')
-                    && (cleaned.contains("\"tool\"")
-                        || cleaned.contains("\"steps\"")
-                        || cleaned.contains("\"actions\""))
-                {
-                    let plan = parse_plan(&cleaned);
-                    if !plan.steps.is_empty() {
-                        let calls = plan
-                            .steps
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, s)| AgentToolCall {
-                                id: format!("plan-call-{}", i + 1),
-                                name: s.tool,
-                                args: s.args,
-                            })
-                            .collect();
+                    let xml_calls = parse_xml_tool_calls(&cleaned);
+                    if !xml_calls.is_empty() {
                         return AgentTurnResult {
-                            content: clean_markdown(&plan.say),
-                            tool_calls: calls,
-                            raw_assistant_msg: Some(
-                                json!({ "role": "assistant", "content": cleaned }),
-                            ),
+                            content: String::new(),
+                            tool_calls: xml_calls,
+                            raw_assistant_msg: Some(json!({ "role": "assistant", "content": cleaned })),
+                            used_native_tools: false,
+                            error: None,
+                        };
+                    }
+
+                    if allow_tools
+                        && cleaned.contains('{')
+                        && (cleaned.contains("\"tool\"")
+                            || cleaned.contains("\"steps\"")
+                            || cleaned.contains("\"actions\""))
+                    {
+                        let plan = parse_plan(&cleaned);
+                        if !plan.steps.is_empty() {
+                            let calls = plan
+                                .steps
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, s)| AgentToolCall {
+                                    id: format!("plan-call-{}", i + 1),
+                                    name: s.tool,
+                                    args: s.args,
+                                })
+                                .collect();
+                            return AgentTurnResult {
+                                content: clean_markdown(&plan.say),
+                                tool_calls: calls,
+                                raw_assistant_msg: Some(
+                                    json!({ "role": "assistant", "content": cleaned }),
+                                ),
+                                used_native_tools: false,
+                                error: None,
+                            };
+                        }
+                    }
+
+                    if !cleaned.is_empty() {
+                        return AgentTurnResult {
+                            content: clean_markdown(&cleaned),
+                            tool_calls: Vec::new(),
+                            raw_assistant_msg: Some(json!({ "role": "assistant", "content": cleaned })),
                             used_native_tools: false,
                             error: None,
                         };
                     }
                 }
+            }
 
-                if !cleaned.is_empty() {
-                    return AgentTurnResult {
-                        content: clean_markdown(&cleaned),
-                        tool_calls: Vec::new(),
-                        raw_assistant_msg: Some(json!({ "role": "assistant", "content": cleaned })),
-                        used_native_tools: false,
-                        error: None,
-                    };
-                }
+            let extracted = extract_content(&resp_text);
+            let cleaned = think_re.replace_all(&extracted, "").trim().to_string();
+            if !cleaned.is_empty() {
+                return AgentTurnResult {
+                    content: clean_markdown(&cleaned),
+                    tool_calls: Vec::new(),
+                    raw_assistant_msg: Some(json!({ "role": "assistant", "content": cleaned })),
+                    used_native_tools: false,
+                    error: None,
+                };
+            }
+            if is_gemini {
+                gem_last_err = format!("{} {} (respons kosong)", ep.label, model);
+                continue;
+            }
+            errors.push(format!("{} (respons kosong)", ep.label));
+            break;
+        }
+
+        if is_gemini {
+            if !gem_has_more_ready && gem_attempted > 0 && gem_rate_limited == gem_attempted {
+                mark_provider_rate_limited(ep.kind);
+            }
+            if !gem_last_err.is_empty() {
+                errors.push(gem_last_err);
             }
         }
-
-        let extracted = extract_content(&resp_text);
-        let cleaned = think_re.replace_all(&extracted, "").trim().to_string();
-        if !cleaned.is_empty() {
-            return AgentTurnResult {
-                content: clean_markdown(&cleaned),
-                tool_calls: Vec::new(),
-                raw_assistant_msg: Some(json!({ "role": "assistant", "content": cleaned })),
-                used_native_tools: false,
-                error: None,
-            };
-        }
-        errors.push(format!("{} (respons kosong)", ep.label));
     }
 
     err_res(format!("Semua provider AI gagal: {}", errors.join(" • ")))
@@ -2052,6 +3051,18 @@ pub fn dn_canon_tool(name: &str, obj: Option<&Map<String, Value>>) -> String {
         "desktop_click" | "desktop_type" | "desktop_key" | "app_click" => {
             "desktop_act".to_string()
         }
+        "windows" | "get_windows" | "list_apps" | "open_windows" => "list_windows".to_string(),
+        "focus" | "focus_app" | "switch_window" | "activate_window" => "focus_window".to_string(),
+        "inspect" | "inspect_screen" | "ui_table" | "get_elements" => "screen_inspect".to_string(),
+        "click" | "double_click" | "right_click" | "scroll" | "drag" | "zoom_in" | "zoom_out"
+        | "zoom_reset" | "desktop" | "act_element" | "ui_action" => "desktop_action".to_string(),
+        "point" | "find_element" | "locate_element" | "click_target" | "dexter" => {
+            "dexter_point".to_string()
+        }
+        "guide" | "annotate" | "draw" | "highlight" | "circle" | "scribble" => {
+            "draw_guide".to_string()
+        }
+        "clear_overlay" | "clear_annotations" | "hide_guide" => "clear_guide".to_string(),
         _ => low,
     }
 }
@@ -2067,6 +3078,7 @@ fn dn_normalize_step(raw: &Value) -> Option<PlanStep> {
         .or_else(|| obj.get("cmd"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let raw_low = raw_tool.trim().to_ascii_lowercase();
     let tool = dn_canon_tool(raw_tool, Some(obj));
     if tool.is_empty() {
         return None;
@@ -2124,6 +3136,30 @@ fn dn_normalize_step(raw: &Value) -> Option<PlanStep> {
         "newest",
         "minutes",
         "new_title",
+        "elem_id",
+        "norm_x",
+        "norm_y",
+        "to_norm_x",
+        "to_norm_y",
+        "x",
+        "y",
+        "to_x",
+        "to_y",
+        "w",
+        "h",
+        "dir",
+        "points",
+        "label",
+        "detail",
+        "kind",
+        "color",
+        "append",
+        "persistent",
+        "act",
+        "max_items",
+        "step_index",
+        "total_steps",
+        "auto_advance_on_click",
     ];
     for k in LIFT_KEYS {
         if !args.contains_key(*k) {
@@ -2131,6 +3167,23 @@ fn dn_normalize_step(raw: &Value) -> Option<PlanStep> {
                 args.insert((*k).to_string(), v.clone());
             }
         }
+    }
+
+    if tool == "desktop_action"
+        && !args.contains_key("action")
+        && matches!(
+            raw_low.as_str(),
+            "click"
+                | "double_click"
+                | "right_click"
+                | "scroll"
+                | "drag"
+                | "zoom_in"
+                | "zoom_out"
+                | "zoom_reset"
+        )
+    {
+        args.insert("action".to_string(), Value::String(raw_low));
     }
 
     let str_arg = |m: &Map<String, Value>, k: &str| -> Option<String> {
@@ -2243,18 +3296,16 @@ fn dn_normalize_step(raw: &Value) -> Option<PlanStep> {
                 args.insert("action".to_string(), Value::String(inferred.to_string()));
             }
         }
-        "desktop_act" => {
-            if !args.contains_key("action") {
-                let raw_low = raw_tool.trim().to_lowercase();
-                let inferred = if raw_low == "desktop_type" {
-                    "type"
-                } else if raw_low == "desktop_key" {
-                    "key"
-                } else {
-                    "click"
-                };
-                args.insert("action".to_string(), Value::String(inferred.to_string()));
-            }
+        "desktop_act" if !args.contains_key("action") => {
+            let raw_low = raw_tool.trim().to_lowercase();
+            let inferred = if raw_low == "desktop_type" {
+                "type"
+            } else if raw_low == "desktop_key" {
+                "key"
+            } else {
+                "click"
+            };
+            args.insert("action".to_string(), Value::String(inferred.to_string()));
         }
         _ => {}
     }
@@ -2429,8 +3480,7 @@ fn read_balanced_arg(chars: &[char], idx: usize) -> Option<(String, usize)> {
     };
     let mut depth = 0i32;
     let mut out = String::new();
-    for j in idx..chars.len() {
-        let c = chars[j];
+    for (j, &c) in chars.iter().enumerate().skip(idx) {
         if c == open {
             depth += 1;
             if depth == 1 && j == idx {
@@ -2617,7 +3667,7 @@ pub fn dn_de_math(input: &str, depth: usize) -> String {
                 let next_after = chars.get(i + 2).copied();
                 let single_digit_sub = prev_alnum
                     && nxt.is_ascii_digit()
-                    && next_after.map_or(true, |c| !c.is_ascii_alphanumeric() && c != '_');
+                    && next_after.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
                 if single_digit_sub {
                     out.push('(');
                     out.push(nxt);
@@ -3177,6 +4227,778 @@ pub fn convo_clear(store: &StoreManager, ui: Option<&UiSender>) {
     sessions_save_inner(store, ui, &sessions, &active_id);
 }
 
+pub(crate) fn extract_sse_delta_content(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let payload = trimmed.strip_prefix("data:")?.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return None;
+    }
+    let val: Value = serde_json::from_str(payload).ok()?;
+    let delta = val
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|ch| ch.get("delta"))?;
+    if let Some(s) = delta.get("content").and_then(|c| c.as_str()) {
+        return Some(s.to_string());
+    }
+    None
+}
+
+pub(crate) fn parse_choice_index(raw: &str, max_len: usize) -> Option<usize> {
+    if max_len == 0 {
+        return None;
+    }
+    let cleaned = raw.trim();
+    let mut num_buf = String::new();
+    let mut saw_minus = false;
+    for ch in cleaned.chars() {
+        if ch == '-' && num_buf.is_empty() && !saw_minus {
+            saw_minus = true;
+            num_buf.push(ch);
+        } else if ch.is_ascii_digit() {
+            num_buf.push(ch);
+        } else if !num_buf.is_empty() {
+            break;
+        }
+    }
+    let parsed: isize = num_buf.parse().ok()?;
+    if parsed < 0 || (parsed as usize) >= max_len {
+        return None;
+    }
+    Some(parsed as usize)
+}
+
+pub(crate) fn parse_normalized_xy(raw: &str, screen_w: i32, screen_h: i32) -> Option<(i32, i32)> {
+    if screen_w <= 0 || screen_h <= 0 {
+        return None;
+    }
+    let mut cleaned = raw.trim();
+    if let Some(rest) = cleaned.strip_prefix("```json") {
+        cleaned = rest;
+    } else if let Some(rest) = cleaned.strip_prefix("```") {
+        cleaned = rest;
+    }
+    cleaned = cleaned.trim().trim_end_matches("```").trim();
+    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    if let (Some(start), Some(end)) = (cleaned.find('{'), cleaned.rfind('}')) {
+        if end >= start {
+            if let Ok(v) = serde_json::from_str::<Value>(&cleaned[start..=end]) {
+                if v.get("found").and_then(|b| b.as_bool()) == Some(false) {
+                    return None;
+                }
+                if let (Some(nx), Some(ny)) = (
+                    v.get("x").and_then(|n| n.as_f64()),
+                    v.get("y").and_then(|n| n.as_f64()),
+                ) {
+                    if nx.is_finite()
+                        && ny.is_finite()
+                        && (0.0..=1000.0).contains(&nx)
+                        && (0.0..=1000.0).contains(&ny)
+                    {
+                        let px = ((nx / 1000.0) * screen_w as f64)
+                            .round()
+                            .clamp(0.0, (screen_w - 1) as f64) as i32;
+                        let py = ((ny / 1000.0) * screen_h as f64)
+                            .round()
+                            .clamp(0.0, (screen_h - 1) as f64) as i32;
+                        return Some((px, py));
+                    }
+                    return None;
+                }
+                if let Some((bx, by, bw, bh)) = parse_normalized_bbox(&cleaned[start..=end], screen_w, screen_h) {
+                    return Some((bx + bw / 2, by + bh / 2));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parses a bounding box returned by a vision model in `norm1000` (0..=1000), `normalized` (0..=1),
+/// or `pixel` (0..=screen_w/h) coordinate space (DeskDive multi-space parser pattern) into pixel
+/// rect `(x, y, w, h)`. Accepts `{"x1":..,"y1":..,"x2":..,"y2":..}`, `{"bbox":[..],"space":"..."}`,
+/// or bare `[x1, y1, x2, y2]`.
+pub(crate) fn parse_normalized_bbox(
+    raw: &str,
+    screen_w: i32,
+    screen_h: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    if screen_w <= 0 || screen_h <= 0 {
+        return None;
+    }
+    let mut cleaned = raw.trim();
+    if let Some(rest) = cleaned.strip_prefix("```json") {
+        cleaned = rest;
+    } else if let Some(rest) = cleaned.strip_prefix("```") {
+        cleaned = rest;
+    }
+    cleaned = cleaned.trim().trim_end_matches("```").trim();
+    if cleaned.eq_ignore_ascii_case("null") || cleaned.is_empty() {
+        return None;
+    }
+
+    let extract_arr = |arr: &[Value]| -> Option<(f64, f64, f64, f64)> {
+        if arr.len() != 4 {
+            return None;
+        }
+        Some((
+            arr[0].as_f64()?,
+            arr[1].as_f64()?,
+            arr[2].as_f64()?,
+            arr[3].as_f64()?,
+        ))
+    };
+
+    let mut explicit_space: Option<String> = None;
+    let (x1, y1, x2, y2) = if let (Some(os), Some(oe)) = (cleaned.find('{'), cleaned.rfind('}')) {
+        if oe < os {
+            return None;
+        }
+        let v: Value = serde_json::from_str(&cleaned[os..=oe]).ok()?;
+        explicit_space = v
+            .get("space")
+            .or_else(|| v.get("coordinate_space"))
+            .and_then(|s| s.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+        if let Some(arr) = v
+            .get("bbox")
+            .or_else(|| v.get("box"))
+            .or_else(|| v.get("bounds"))
+            .and_then(|b| b.as_array())
+        {
+            extract_arr(arr)?
+        } else {
+            (
+                v.get("x1")?.as_f64()?,
+                v.get("y1")?.as_f64()?,
+                v.get("x2")?.as_f64()?,
+                v.get("y2")?.as_f64()?,
+            )
+        }
+    } else if let (Some(as_), Some(ae)) = (cleaned.find('['), cleaned.rfind(']')) {
+        if ae < as_ {
+            return None;
+        }
+        let v: Value = serde_json::from_str(&cleaned[as_..=ae]).ok()?;
+        extract_arr(v.as_array()?)?
+    } else {
+        return None;
+    };
+
+    if ![x1, y1, x2, y2].iter().all(|n| n.is_finite() && *n >= 0.0) || x2 <= x1 || y2 <= y1 {
+        return None;
+    }
+
+    let sw = screen_w as f64;
+    let sh = screen_h as f64;
+    let (scale_x, scale_y) = match explicit_space.as_deref() {
+        Some("normalized") | Some("norm") | Some("unit") => {
+            if x2 > 1.0 || y2 > 1.0 {
+                return None;
+            }
+            (sw, sh)
+        }
+        Some("pixel") | Some("pixels") | Some("px") => {
+            if x2 > sw + 2.0 || y2 > sh + 2.0 {
+                return None;
+            }
+            (1.0, 1.0)
+        }
+        Some("norm1000") | Some("1000") => {
+            if x2 > 1000.0 || y2 > 1000.0 {
+                return None;
+            }
+            (sw / 1000.0, sh / 1000.0)
+        }
+        _ => {
+            // Auto-detect normalized 0..1 floats vs 0..1000 grid.
+            if x2 <= 1.0 && y2 <= 1.0 && [x1, y1, x2, y2].iter().any(|v| *v > 0.0 && *v < 1.0) {
+                (sw, sh)
+            } else if x2 <= 1000.0 && y2 <= 1000.0 {
+                (sw / 1000.0, sh / 1000.0)
+            } else {
+                return None;
+            }
+        }
+    };
+
+    let px1 = (x1 * scale_x).round().clamp(0.0, (screen_w - 1) as f64) as i32;
+    let py1 = (y1 * scale_y).round().clamp(0.0, (screen_h - 1) as f64) as i32;
+    let px2 = (x2 * scale_x).round().clamp((px1 + 1) as f64, sw) as i32;
+    let py2 = (y2 * scale_y).round().clamp((py1 + 1) as f64, sh) as i32;
+    let w = (px2 - px1).max(1);
+    let h = (py2 - py1).max(1);
+    Some((px1, py1, w, h))
+}
+
+fn build_user_content_with_optional_jpeg(user_text: &str, image_jpeg: Option<&[u8]>) -> Value {
+    use base64::Engine;
+    if let Some(bytes) = image_jpeg {
+        if !bytes.is_empty() {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            return json!([
+                { "type": "text", "text": user_text },
+                {
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:image/jpeg;base64,{}", b64) }
+                }
+            ]);
+        }
+    }
+    Value::String(user_text.to_string())
+}
+
+/// Streams OpenAI-compatible SSE chat completion chunks, parses line-by-line DSL commands
+/// as soon as each newline arrives, and sends each `DslCommand` immediately down `tx`.
+pub async fn chat_stream_lines(
+    store: &StoreManager,
+    system_prompt: &str,
+    user_text: &str,
+    image_jpeg: Option<&[u8]>,
+    tx: tokio::sync::mpsc::UnboundedSender<crate::logic::line_dsl::DslCommand>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<String, String> {
+    use std::sync::atomic::Ordering;
+    let providers = resolve_configured_providers(store, None, RouterSurface::General);
+    if providers.is_empty() {
+        return Err(NO_PROVIDER_MSG.to_string());
+    }
+
+    let user_content = build_user_content_with_optional_jpeg(user_text, image_jpeg);
+    let messages = json!([
+        { "role": "system", "content": system_prompt },
+        { "role": "user", "content": user_content }
+    ]);
+
+    let mut errors = Vec::new();
+    for ep in providers {
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("dibatalkan".to_string());
+        }
+        if !is_allowed_router_url(&ep.chat_url) {
+            errors.push(format!("{} (url tidak diizinkan)", ep.label));
+            continue;
+        }
+        let client = match shared_http_client(is_local_loopback_url(&ep.chat_url)) {
+            Ok(c) => c,
+            Err(e) => {
+                errors.push(format!("{} ({})", ep.label, e));
+                continue;
+            }
+        };
+        let is_gemini = ep.kind == AiProviderKind::Gemini;
+        let (model_queue, gem_has_more_ready): (Vec<String>, bool) = if is_gemini {
+            gemini_candidates_for_endpoint(&ep, false, 8).await
+        } else {
+            (vec![ep.model.clone()], false)
+        };
+        let mut gem_attempted = 0usize;
+        let mut gem_rate_limited = 0usize;
+        let mut gem_last_err = String::new();
+
+        for mdl in model_queue {
+            if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("dibatalkan".to_string());
+            }
+            if is_gemini {
+                gem_attempted += 1;
+            }
+            let body = json!({
+                "model": mdl,
+                "messages": messages,
+                "stream": true,
+                "temperature": 0.1
+            });
+            let mut req = client
+                .post(&ep.chat_url)
+                .timeout(Duration::from_secs(45))
+                .header("Accept", "text/event-stream");
+            if !ep.api_key.trim().is_empty() {
+                req = req.header("Authorization", format!("Bearer {}", ep.api_key.trim()));
+            }
+            let mut resp = match req.json(&body).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = format!("{} ({})", ep.label, describe_transport_error(&e, &ep.chat_url));
+                    if is_gemini {
+                        gem_last_err = msg;
+                        break;
+                    }
+                    errors.push(msg);
+                    break;
+                }
+            };
+
+            let status = resp.status().as_u16();
+            let is_sse = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+                .unwrap_or(false);
+
+            if !(200..300).contains(&status) {
+                let err_body = resp.text().await.unwrap_or_default();
+                let detail = extract_api_error_message(&err_body)
+                    .map(|m| format!(": {}", m))
+                    .unwrap_or_default();
+                if is_gemini {
+                    if is_auth_error(status, &err_body) {
+                        gem_last_err = format!("{} (HTTP {}{})", ep.label, status, detail);
+                        break;
+                    }
+                    if is_rate_limit_or_quota(status, &err_body) {
+                        gem_rate_limited += 1;
+                        let cd = gemini_cooldown_ms_for_error(status, &err_body);
+                        mark_gemini_model_cooldown(&mdl, cd);
+                        crate::backend::logfile::append(&format!(
+                            "[ai][gemini-route] stream model={} status={} limit -> next",
+                            mdl, status
+                        ));
+                        gem_last_err = format!("{} {} (HTTP {} limit)", ep.label, mdl, status);
+                        continue;
+                    }
+                    if is_gemini_model_unavailable_err(status, &err_body) {
+                        mark_gemini_model_cooldown(&mdl, gemini_cooldown_ms_for_error(status, &err_body));
+                        gem_last_err = format!("{} {} (HTTP {}{})", ep.label, mdl, status, detail);
+                        continue;
+                    }
+                    gem_last_err = format!("{} {} (HTTP {}{})", ep.label, mdl, status, detail);
+                    continue;
+                }
+                if is_rate_limit_or_quota(status, &err_body) {
+                    mark_provider_rate_limited(ep.kind);
+                }
+                errors.push(format!("{} (HTTP {}{})", ep.label, status, detail));
+                break;
+            }
+
+            let mut parser = crate::logic::line_dsl::LineCommandParser::new();
+            let mut full_text = String::new();
+            let mut sent_any = false;
+
+            if !is_sse {
+                // Non-streaming JSON fallback if endpoint ignored `stream: true`.
+                let raw = resp.text().await.unwrap_or_default();
+                let text = if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    v.get("choices")
+                        .and_then(|c| c.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|ch| ch.get("message"))
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    raw
+                };
+                full_text.push_str(&text);
+                for cmd in parser.push_chunk(&text) {
+                    let _ = tx.send(cmd);
+                    sent_any = true;
+                }
+                for cmd in parser.finish() {
+                    let _ = tx.send(cmd);
+                    sent_any = true;
+                }
+                if !full_text.trim().is_empty() || sent_any {
+                    if is_gemini {
+                        clear_gemini_model_cooldown(&mdl);
+                        record_last_gemini_routed_model(&mdl);
+                    }
+                    clear_provider_cooldown(ep.kind);
+                    return Ok(full_text);
+                }
+                if is_gemini {
+                    gem_last_err = format!("{} {} (respons kosong)", ep.label, mdl);
+                    continue;
+                }
+                errors.push(format!("{} (respons kosong)", ep.label));
+                break;
+            }
+
+            let mut sse_buf = String::new();
+            let mut done = false;
+            let mut stream_err: Option<String> = None;
+
+            while !done {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err("dibatalkan".to_string());
+                }
+                match resp.chunk().await {
+                    Ok(Some(bytes)) => {
+                        sse_buf.push_str(&String::from_utf8_lossy(&bytes));
+                        while let Some(nl) = sse_buf.find('\n') {
+                            let line = sse_buf[..nl].trim_end_matches('\r').to_string();
+                            sse_buf.drain(..=nl);
+                            let t = line.trim();
+                            if t == "data: [DONE]" || t == "data:[DONE]" {
+                                done = true;
+                                break;
+                            }
+                            if let Some(delta) = extract_sse_delta_content(t) {
+                                full_text.push_str(&delta);
+                                for cmd in parser.push_chunk(&delta) {
+                                    let _ = tx.send(cmd);
+                                    sent_any = true;
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        stream_err = Some(describe_transport_error(&e, &ep.chat_url));
+                        break;
+                    }
+                }
+            }
+
+            if !done && !sse_buf.trim().is_empty() {
+                let t = sse_buf.trim();
+                if let Some(delta) = extract_sse_delta_content(t) {
+                    full_text.push_str(&delta);
+                    for cmd in parser.push_chunk(&delta) {
+                        let _ = tx.send(cmd);
+                        sent_any = true;
+                    }
+                }
+            }
+            for cmd in parser.finish() {
+                let _ = tx.send(cmd);
+                sent_any = true;
+            }
+
+            if !full_text.trim().is_empty() || sent_any {
+                if is_gemini {
+                    clear_gemini_model_cooldown(&mdl);
+                    record_last_gemini_routed_model(&mdl);
+                }
+                clear_provider_cooldown(ep.kind);
+                return Ok(full_text);
+            }
+            if let Some(e) = stream_err {
+                if is_gemini {
+                    gem_last_err = format!("{} ({})", ep.label, e);
+                    break;
+                }
+                errors.push(format!("{} ({})", ep.label, e));
+                break;
+            }
+            if is_gemini {
+                gem_last_err = format!("{} {} (stream kosong)", ep.label, mdl);
+                continue;
+            }
+            errors.push(format!("{} (stream kosong)", ep.label));
+            break;
+        }
+
+        if is_gemini {
+            if !gem_has_more_ready && gem_attempted > 0 && gem_rate_limited == gem_attempted {
+                mark_provider_rate_limited(ep.kind);
+            }
+            if !gem_last_err.is_empty() {
+                errors.push(gem_last_err);
+            }
+        }
+    }
+
+    Err(if errors.is_empty() {
+        NO_PROVIDER_MSG.to_string()
+    } else {
+        errors.join(" • ")
+    })
+}
+
+/// Tier 2 fast text decider: picks the best 0-based index among candidate UI elements.
+pub async fn fast_decide_choice(
+    store: &StoreManager,
+    query: &str,
+    candidates: Vec<String>,
+) -> Option<usize> {
+    if query.trim().is_empty() || candidates.is_empty() {
+        return None;
+    }
+    let settings = store.get_settings();
+    let custom_model = settings.ai_fast_decider_model.trim().to_string();
+    let providers = resolve_configured_providers(store, None, RouterSurface::General);
+
+    let list_text = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("{}: {}", i, c))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    for ep in providers {
+        let model_queue: Vec<String> = if !custom_model.is_empty() {
+            vec![normalize_model_id(ep.kind, &custom_model)]
+        } else if ep.kind == AiProviderKind::Gemini {
+            let mut lite_ep = ep.clone();
+            lite_ep.model = GEMINI_AUTO_MODEL.to_string();
+            gemini_candidates_for_endpoint(&lite_ep, true, 5).await.0
+        } else {
+            vec![ep.model.clone()]
+        };
+
+        for model in model_queue {
+            let body = json!({
+                "model": model,
+                "temperature": 0.0,
+                "max_tokens": 16,
+                "stream": false,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "You pick the single best matching UI element index for the user's target description. Reply ONLY with a 0-based integer index (e.g. 0, 2, 5), or -1 if none match."
+                    },
+                    {
+                        "role": "user",
+                        "content": format!("Target: {}\n\nCandidates:\n{}", query.trim(), list_text)
+                    }
+                ]
+            });
+
+            let Ok((status, resp)) = send_with_hiccup_retry(
+                reqwest::Method::POST,
+                &ep.chat_url,
+                &ep.api_key,
+                Some(&body),
+                false,
+                Some(Duration::from_secs(6)),
+            )
+            .await
+            else {
+                break;
+            };
+            if ep.kind == AiProviderKind::Gemini {
+                if is_auth_error(status, &resp) {
+                    break;
+                }
+                if is_rate_limit_or_quota(status, &resp)
+                    || is_gemini_model_unavailable_err(status, &resp)
+                {
+                    mark_gemini_model_cooldown(&model, gemini_cooldown_ms_for_error(status, &resp));
+                    continue;
+                }
+            }
+            if !(200..300).contains(&status) {
+                if ep.kind == AiProviderKind::Gemini {
+                    continue;
+                }
+                break;
+            }
+            if ep.kind == AiProviderKind::Gemini {
+                clear_gemini_model_cooldown(&model);
+            }
+            let content = extract_content(&resp);
+            return parse_choice_index(&content, candidates.len());
+        }
+    }
+    None
+}
+
+/// DeskDive-inspired cloud vision point grounder: locates the exact clickable center of
+/// `target_desc` on a 0..1000 normalized grid, tries fallback providers on rate limits,
+/// and supports explicit `{"found":false}` misses.
+pub async fn ground_visual_xy(
+    store: &StoreManager,
+    jpeg_bytes: &[u8],
+    screen_w: i32,
+    screen_h: i32,
+    target_desc: &str,
+) -> Option<(i32, i32)> {
+    if jpeg_bytes.is_empty() || screen_w <= 0 || screen_h <= 0 || target_desc.trim().is_empty() {
+        return None;
+    }
+    let providers = resolve_configured_providers(store, None, RouterSurface::General);
+    let user_content = build_user_content_with_optional_jpeg(
+        &format!(
+            "Locate the exact clickable center of: \"{}\". Reply ONLY with compact JSON {{\"found\":true,\"x\":<0..1000>,\"y\":<0..1000>}} on a normalized 0..1000 grid relative to THIS image, or {{\"found\":false}} if not visible.",
+            target_desc.trim()
+        ),
+        Some(jpeg_bytes),
+    );
+    for ep in providers {
+        let is_gemini = ep.kind == AiProviderKind::Gemini;
+        let (model_queue, gem_has_more_ready): (Vec<String>, bool) = if is_gemini {
+            gemini_candidates_for_endpoint(&ep, false, 8).await
+        } else {
+            (vec![ep.model.clone()], false)
+        };
+        let mut gem_attempted = 0usize;
+        let mut gem_rate_limited = 0usize;
+
+        for mdl in model_queue {
+            if is_gemini {
+                gem_attempted += 1;
+            }
+            let body = json!({
+                "model": mdl,
+                "temperature": 0.0,
+                "max_tokens": 64,
+                "stream": false,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "You are a DeskDive-grade UI coordinate grounder. Return ONLY JSON {\"found\":true,\"x\":0..1000,\"y\":0..1000} for the exact center of the target control/option/button, or {\"found\":false}."
+                    },
+                    {
+                        "role": "user",
+                        "content": user_content
+                    }
+                ]
+            });
+
+            let Ok((status, resp)) = send_with_hiccup_retry(
+                reqwest::Method::POST,
+                &ep.chat_url,
+                &ep.api_key,
+                Some(&body),
+                false,
+                Some(Duration::from_secs(12)),
+            )
+            .await
+            else {
+                break;
+            };
+            if is_gemini && is_auth_error(status, &resp) {
+                break;
+            }
+            if is_rate_limit_or_quota(status, &resp) {
+                if is_gemini {
+                    gem_rate_limited += 1;
+                    mark_gemini_model_cooldown(&mdl, gemini_cooldown_ms_for_error(status, &resp));
+                    continue;
+                }
+                mark_provider_rate_limited(ep.kind);
+                break;
+            }
+            if is_gemini && is_gemini_model_unavailable_err(status, &resp) {
+                mark_gemini_model_cooldown(&mdl, gemini_cooldown_ms_for_error(status, &resp));
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                continue;
+            }
+            if is_gemini {
+                clear_gemini_model_cooldown(&mdl);
+                record_last_gemini_routed_model(&mdl);
+            }
+            clear_provider_cooldown(ep.kind);
+            let content = extract_content(&resp);
+            return parse_normalized_xy(&content, screen_w, screen_h);
+        }
+        if is_gemini && !gem_has_more_ready && gem_attempted > 0 && gem_rate_limited == gem_attempted {
+            mark_provider_rate_limited(ep.kind);
+        }
+    }
+    None
+}
+
+/// Cloud vision bounding-box grounding: locates the tight bounding box of a visual object/sub-region
+/// (photos, anatomy diagrams, charts, illustrations, UI areas) on a normalized 0..1000 grid
+/// and converts it to screen pixel rect `(x, y, w, h)`.
+pub async fn ground_visual_bbox(
+    store: &StoreManager,
+    jpeg_bytes: &[u8],
+    screen_w: i32,
+    screen_h: i32,
+    target_desc: &str,
+) -> Option<(i32, i32, i32, i32)> {
+    if jpeg_bytes.is_empty() || screen_w <= 0 || screen_h <= 0 || target_desc.trim().is_empty() {
+        return None;
+    }
+    let providers = resolve_configured_providers(store, None, RouterSurface::General);
+    let user_content = build_user_content_with_optional_jpeg(
+        &format!(
+            "Locate the tight bounding box around ONLY the specific requested visual part/region/button/icon: \"{}\". Do NOT box the whole image, browser window, or page title text if a specific sub-part (like head, heart, lungs, liver, kidney, chart bar, icon, or button) is requested. Reply ONLY with compact JSON {{\"bbox\":[x1,y1,x2,y2],\"space\":\"norm1000\"}} using integer coordinates on a normalized 0..1000 grid relative to THIS image (x1 < x2, y1 < y2), or null if not visible.",
+            target_desc.trim()
+        ),
+        Some(jpeg_bytes),
+    );
+    for ep in providers {
+        let is_gemini = ep.kind == AiProviderKind::Gemini;
+        let (model_queue, gem_has_more_ready): (Vec<String>, bool) = if is_gemini {
+            gemini_candidates_for_endpoint(&ep, false, 8).await
+        } else {
+            (vec![ep.model.clone()], false)
+        };
+        let mut gem_attempted = 0usize;
+        let mut gem_rate_limited = 0usize;
+
+        for mdl in model_queue {
+            if is_gemini {
+                gem_attempted += 1;
+            }
+            let body = json!({
+                "model": mdl,
+                "temperature": 0.0,
+                "max_tokens": 96,
+                "stream": false,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "You are a precise visual region & diagram bounding-box grounder. Return ONLY JSON [x1, y1, x2, y2] with integers in 0..1000 (x1=left, y1=top, x2=right, y2=bottom, x1<x2, y1<y2) or null."
+                    },
+                    {
+                        "role": "user",
+                        "content": user_content
+                    }
+                ]
+            });
+
+            let Ok((status, resp)) = send_with_hiccup_retry(
+                reqwest::Method::POST,
+                &ep.chat_url,
+                &ep.api_key,
+                Some(&body),
+                false,
+                Some(Duration::from_secs(12)),
+            )
+            .await
+            else {
+                break;
+            };
+            if is_gemini && is_auth_error(status, &resp) {
+                break;
+            }
+            if is_rate_limit_or_quota(status, &resp) {
+                if is_gemini {
+                    gem_rate_limited += 1;
+                    mark_gemini_model_cooldown(&mdl, gemini_cooldown_ms_for_error(status, &resp));
+                    continue;
+                }
+                mark_provider_rate_limited(ep.kind);
+                break;
+            }
+            if is_gemini && is_gemini_model_unavailable_err(status, &resp) {
+                mark_gemini_model_cooldown(&mdl, gemini_cooldown_ms_for_error(status, &resp));
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                continue;
+            }
+            if is_gemini {
+                clear_gemini_model_cooldown(&mdl);
+                record_last_gemini_routed_model(&mdl);
+            }
+            clear_provider_cooldown(ep.kind);
+            let content = extract_content(&resp);
+            if let Some(rect) = parse_normalized_bbox(&content, screen_w, screen_h) {
+                return Some(rect);
+            }
+            return None;
+        }
+        if is_gemini && !gem_has_more_ready && gem_attempted > 0 && gem_rate_limited == gem_attempted {
+            mark_provider_rate_limited(ep.kind);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3506,15 +5328,51 @@ mod tests {
         assert!(parsed.contains(&"gemini-2.0-flash".to_string()));
         assert!(!parsed.iter().any(|m| m.contains("embedding")));
 
-        // Zero tools with empty `properties: {}` (breaks Gemini OpenAI compat HTTP 400)
+        // Recursive Gemini / OpenAI strict JSON schema validation across ALL nested objects & arrays
+        fn validate_schema_node(path: &str, node: &Value) {
+            let Some(obj) = node.as_object() else { return };
+            let ty = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if ty == "object" {
+                let props = obj
+                    .get("properties")
+                    .and_then(|v| v.as_object())
+                    .unwrap_or_else(|| panic!("{path}: type=object missing properties!"));
+                assert!(!props.is_empty(), "{path}: type=object has empty properties!");
+                if let Some(req) = obj.get("required").and_then(|v| v.as_array()) {
+                    assert!(!req.is_empty(), "{path}: empty required array should be omitted");
+                    for r in req {
+                        let k = r.as_str().unwrap_or("");
+                        assert!(props.contains_key(k), "{path}: required key '{k}' missing in properties");
+                    }
+                }
+                for (k, child) in props {
+                    validate_schema_node(&format!("{path}.{k}"), child);
+                }
+            } else if ty == "array" {
+                let items = obj
+                    .get("items")
+                    .and_then(|v| v.as_object())
+                    .unwrap_or_else(|| panic!("{path}: type=array missing items!"));
+                let item_ty = items.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                assert!(!item_ty.is_empty(), "{path}.items: missing type!");
+                assert_ne!(item_ty, "array", "{path}.items: avoid nested array-of-array for proxy compatibility");
+                validate_schema_node(&format!("{path}.items"), obj.get("items").unwrap());
+            }
+        }
+
         let tools = build_openai_tools_schema();
-        for tool in tools.as_array().unwrap() {
+        let arr = tools.as_array().unwrap();
+        let names: Vec<&str> = arr
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.first().copied(), Some("open_app"));
+        assert!(names.contains(&"read_file"), "read_file must be exposed in native OpenAI/Gemini schema");
+        assert_eq!(names.last().copied(), Some("shell"));
+        for tool in arr {
+            let name = tool["function"]["name"].as_str().unwrap();
             if let Some(params) = tool["function"].get("parameters") {
-                assert!(
-                    !params["properties"].as_object().unwrap().is_empty(),
-                    "tool {} had empty properties!",
-                    tool["function"]["name"]
-                );
+                validate_schema_node(name, params);
             }
         }
 
@@ -3533,5 +5391,293 @@ mod tests {
         assert!(!cleaned.contains("**"));
         assert!(cleaned.contains("• SelaBar: 14 Des 2026"));
         assert!(!cleaned.contains("\n✓"));
+    }
+
+    #[test]
+    fn parses_sse_deltas_choice_indices_and_normalized_xy() {
+        assert_eq!(
+            extract_sse_delta_content(r#"data: {"choices":[{"delta":{"content":"PRESS #4\n"}}]}"#),
+            Some("PRESS #4\n".to_string())
+        );
+        assert_eq!(extract_sse_delta_content("data: [DONE]"), None);
+        assert_eq!(extract_sse_delta_content(": keepalive"), None);
+
+        assert_eq!(parse_choice_index("3", 5), Some(3));
+        assert_eq!(parse_choice_index("Index: 1.", 5), Some(1));
+        assert_eq!(parse_choice_index("-1", 5), None);
+        assert_eq!(parse_choice_index("9", 5), None);
+
+        assert_eq!(
+            parse_normalized_xy("```json\n{\"x\": 500, \"y\": 250}\n```", 1920, 1080),
+            Some((960, 270))
+        );
+        assert_eq!(parse_normalized_xy("null", 1920, 1080), None);
+        assert_eq!(parse_normalized_xy(r#"{"x": 1500, "y": 200}"#, 1920, 1080), None);
+    }
+
+    #[test]
+    fn parses_normalized_bbox_formats_and_bounds() {
+        assert_eq!(
+            parse_normalized_bbox("```json\n[250, 100, 750, 600]\n```", 1000, 1000),
+            Some((250, 100, 500, 500))
+        );
+        assert_eq!(
+            parse_normalized_bbox(
+                r#"{"x1": 400, "y1": 200, "x2": 600, "y2": 500}"#,
+                1920,
+                1080
+            ),
+            Some((768, 216, 384, 324))
+        );
+        assert_eq!(
+            parse_normalized_bbox(r#"{"bbox": [100, 200, 300, 400]}"#, 1000, 500),
+            Some((100, 100, 200, 100))
+        );
+        assert_eq!(parse_normalized_bbox("null", 1920, 1080), None);
+        assert_eq!(parse_normalized_bbox("[500, 200, 400, 600]", 1920, 1080), None);
+        assert_eq!(parse_normalized_bbox("[100, 200, 1200, 600]", 1920, 1080), None);
+        assert_eq!(parse_normalized_bbox("[100, 200, 300]", 1920, 1080), None);
+        // DeskDive multi-space parser: normalized (0..1), explicit pixel, and norm1000.
+        assert_eq!(
+            parse_normalized_bbox(r#"{"bbox":[0.25,0.5,0.75,1.0],"space":"normalized"}"#, 1000, 400),
+            Some((250, 200, 500, 200))
+        );
+        assert_eq!(
+            parse_normalized_bbox(r#"{"bounds":[100,50,300,250],"space":"pixel"}"#, 1920, 1080),
+            Some((100, 50, 200, 200))
+        );
+        assert_eq!(
+            parse_normalized_bbox(r#"{"bbox":[250,250,500,750],"space":"norm1000"}"#, 1000, 400),
+            Some((250, 100, 250, 200))
+        );
+    }
+
+    #[test]
+    fn all_openai_tool_schemas_are_gemini_compatible() {
+        fn check_node(path: &str, node: &Value) {
+            let Some(obj) = node.as_object() else { return };
+            match obj.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                "object" => {
+                    let props = obj
+                        .get("properties")
+                        .and_then(|v| v.as_object())
+                        .unwrap_or_else(|| panic!("{path}: missing properties"));
+                    assert!(!props.is_empty(), "{path}: empty properties");
+                    for (k, child) in props {
+                        check_node(&format!("{path}.{k}"), child);
+                    }
+                }
+                "array" => {
+                    let items = obj
+                        .get("items")
+                        .and_then(|v| v.as_object())
+                        .unwrap_or_else(|| panic!("{path}: missing items"));
+                    let item_ty = items.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    assert!(!item_ty.is_empty(), "{path}.items: missing type");
+                    assert_ne!(item_ty, "array", "{path}.items: nested array not allowed");
+                    check_node(&format!("{path}.items"), obj.get("items").unwrap());
+                }
+                _ => {}
+            }
+        }
+        let tools = build_openai_tools_schema();
+        let arr = tools.as_array().expect("tools must be array");
+        assert!(arr.iter().any(|t| t["function"]["name"] == "read_file"));
+        for tool in arr {
+            let name = tool["function"]["name"].as_str().unwrap();
+            if let Some(params) = tool["function"].get("parameters") {
+                check_node(name, params);
+            }
+        }
+    }
+
+    #[test]
+    fn deskdive_xy_parser_and_dive_prompt_work() {
+        assert_eq!(parse_normalized_xy(r#"{"found": false}"#, 1920, 1080), None);
+        assert_eq!(
+            parse_normalized_xy(r#"{"found": true, "x": 500, "y": 500}"#, 1920, 1080),
+            Some((960, 540))
+        );
+        assert_eq!(
+            parse_normalized_xy(r#"{"bbox": [200, 400, 400, 600]}"#, 1000, 1000),
+            Some((300, 500))
+        );
+        let dir = std::env::temp_dir().join(format!("selabar-dive-prompt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = StoreManager::new_in_dir(&dir);
+        let dp = build_dive_system_prompt(&store);
+        assert!(dp.contains("DIVE"));
+        assert!(dp.contains("norm_x"));
+        assert!(dp.contains("Next page"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Verify schema steers multi-page quizzes to Vision-First desktop_action (with to_norm_x/y), not legacy UIA browser_act
+        let tools = build_openai_tools_schema();
+        let arr = tools.as_array().unwrap();
+        let da = arr.iter().find(|t| t["function"]["name"] == "desktop_action").unwrap();
+        let da_props = da["function"]["parameters"]["properties"].as_object().unwrap();
+        assert!(da_props.contains_key("to_norm_x"));
+        assert!(da_props.contains_key("to_norm_y"));
+        let ba = arr.iter().find(|t| t["function"]["name"] == "browser_act").unwrap();
+        let ba_desc = ba["function"]["description"].as_str().unwrap();
+        assert!(ba_desc.contains("desktop_action"));
+    }
+
+    #[test]
+    fn gemini_auto_model_ranking_and_cooldown_failover() {
+        let discovered: Vec<String> = [
+            "models/gemini-4-neon",
+            "models/gemini-4-carbon",
+            "models/gemini-4-argon",
+            "models/gemini-4-helium",
+            "models/gemini-4-hydrogen",
+            "models/gemini-3.8-flash",
+            "models/gemini-3.7-flash",
+            "models/gemini-3.6-flash",
+            "models/gemini-3.5-flash",
+            "models/gemini-3.5-flash-lite",
+            "models/gemini-3.1-pro-preview",
+            "models/gemini-3.1-pro-preview-customtools",
+            "models/gemini-3.1-flash-lite-preview",
+            "models/gemini-3.1-flash-lite",
+            "models/gemini-3-flash-preview",
+            "models/gemini-2.5-flash",
+            "models/gemini-2.5-flash-lite",
+            "models/gemini-flash-latest",
+            "models/gemini-decision-1",
+            "models/gemini-decision-2",
+            "models/gemini-omni-1.1-flash",
+            "models/gemini-omni-1.2-flash",
+            "models/gemini-2.5-flash-native-audio-preview-12-2025",
+            "models/gemini-3.8-live",
+            "models/embedding-001",
+            "models/imagen-3.0-generate-002",
+            "models/gemini-2.5-flash-tts",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+        let ranked = rank_gemini_auto_models(&discovered);
+        for excluded in [
+            "native-audio",
+            "embedding",
+            "imagen",
+            "-tts",
+            "decision",
+            "omni",
+            "customtools",
+            "3.8-live",
+        ] {
+            assert!(
+                !ranked.iter().any(|m| m.contains(excluded)),
+                "non-chat model should be excluded: {excluded}"
+            );
+        }
+
+        // Flash newest first -> Flash-Lite newest first (GA ahead of preview) -> Hydrogen -> Argon/Helium -> latest -> Pro/Neon/Carbon last
+        assert_eq!(ranked[0], "gemini-3.8-flash");
+        assert_eq!(ranked[1], "gemini-3.7-flash");
+        assert_eq!(ranked[2], "gemini-3.6-flash");
+        assert_eq!(ranked[3], "gemini-3.5-flash");
+        assert_eq!(ranked[4], "gemini-3-flash-preview");
+        assert_eq!(ranked[5], "gemini-2.5-flash");
+        assert_eq!(ranked[6], "gemini-3.5-flash-lite");
+        assert_eq!(ranked[7], "gemini-3.1-flash-lite");
+        assert_eq!(ranked[8], "gemini-3.1-flash-lite-preview");
+        assert_eq!(ranked[9], "gemini-2.5-flash-lite");
+        assert_eq!(ranked[10], "gemini-4-hydrogen");
+        let idx_argon = ranked.iter().position(|m| m == "gemini-4-argon").unwrap();
+        let idx_latest = ranked.iter().position(|m| m == "gemini-flash-latest").unwrap();
+        let idx_pro = ranked.iter().position(|m| m == "gemini-3.1-pro-preview").unwrap();
+        let idx_neon = ranked.iter().position(|m| m == "gemini-4-neon").unwrap();
+        assert!(10 < idx_argon && idx_argon < idx_latest);
+        assert!(idx_latest < idx_pro && idx_latest < idx_neon);
+
+        // Tier-diverse candidate pool: even with max_candidates=6, Flash + Flash-Lite (500 RPD) + Hydrogen are ALL included!
+        let mut cd = HashMap::new();
+        cd.insert("gemini-3.8-flash".to_string(), 100_000);
+        let (cands, has_more) =
+            resolve_gemini_candidate_models_ext("auto", None, &discovered, &cd, 50_000, false, 6);
+        assert!(has_more, "more ready models should remain beyond cap=6");
+        assert_eq!(cands[0], "gemini-3.7-flash");
+        assert_eq!(cands[1], "gemini-3.6-flash");
+        assert_eq!(cands[2], "gemini-3.5-flash");
+        assert_eq!(cands[3], "gemini-3.5-flash-lite");
+        assert_eq!(cands[4], "gemini-3.1-flash-lite");
+        assert_eq!(cands[5], "gemini-4-hydrogen");
+        assert!(!cands.contains(&"gemini-3.8-flash".to_string()));
+
+        // Sticky active model is tried FIRST in auto mode so subsequent turns skip overloaded 503 models!
+        let (sticky_cands, _) = resolve_gemini_candidate_models_ext(
+            "auto",
+            Some("gemini-3.6-flash"),
+            &discovered,
+            &cd,
+            50_000,
+            false,
+            6,
+        );
+        assert_eq!(sticky_cands[0], "gemini-3.6-flash");
+
+        // Sticky active model is ignored if it enters cooldown
+        cd.insert("gemini-3.6-flash".to_string(), 100_000);
+        let (after_cd, _) = resolve_gemini_candidate_models_ext(
+            "auto",
+            Some("gemini-3.6-flash"),
+            &discovered,
+            &cd,
+            50_000,
+            false,
+            6,
+        );
+        assert!(!after_cd.contains(&"gemini-3.6-flash".to_string()));
+        assert!(after_cd.contains(&"gemini-3.5-flash-lite".to_string()));
+
+        // Pinned legacy alias (`gemini-flash-latest`) automatically fails over when cooled down
+        cd.insert("gemini-flash-latest".to_string(), 100_000);
+        let pinned_fb = resolve_gemini_candidate_models(
+            "gemini-flash-latest",
+            &discovered,
+            &cd,
+            50_000,
+            false,
+            6,
+        );
+        assert_eq!(pinned_fb[0], "gemini-3.7-flash");
+
+        // Fast decider (`prefer_lite_first=true`) prefers newest Flash-Lite pool (500 RPD)
+        let lite_cands = resolve_gemini_candidate_models("auto", &discovered, &cd, 50_000, true, 3);
+        assert_eq!(lite_cands[0], "gemini-3.5-flash-lite");
+        assert_eq!(lite_cands[1], "gemini-3.1-flash-lite");
+
+        // All models in cooldown -> returns only the single soonest-expiring probe candidate and has_more=false
+        let mut all_cd = HashMap::new();
+        for (i, m) in ranked.iter().enumerate() {
+            all_cd.insert(m.to_ascii_lowercase(), 90_000 + (i as u64) * 1000);
+        }
+        all_cd.insert("gemini-flash-lite-latest".to_string(), 999_000);
+        all_cd.insert("gemini-3.6-flash".to_string(), 60_000);
+        let (probe, probe_more) =
+            resolve_gemini_candidate_models_ext("auto", None, &discovered, &all_cd, 50_000, false, 6);
+        assert_eq!(probe, vec!["gemini-3.6-flash".to_string()]);
+        assert!(!probe_more);
+
+        // Error cooldown classification (including Google RetryInfo retryDelay) & per-model 403 vs global auth detection
+        assert_eq!(gemini_cooldown_ms_for_error(429, "rate limit per minute"), GEMINI_RPM_COOLDOWN_MS);
+        assert_eq!(gemini_cooldown_ms_for_error(429, "Quota exceeded per day (RPD)"), GEMINI_RPD_COOLDOWN_MS);
+        assert_eq!(gemini_cooldown_ms_for_error(429, "free_tier_requests, limit: 0"), GEMINI_ZERO_QUOTA_COOLDOWN_MS);
+        assert_eq!(
+            gemini_cooldown_ms_for_error(429, r#"{"error":{"details":[{"retryDelay":"71369s"}]}}"#),
+            GEMINI_ZERO_QUOTA_COOLDOWN_MS
+        );
+        assert_eq!(gemini_cooldown_ms_for_error(404, "model not found"), GEMINI_ZERO_QUOTA_COOLDOWN_MS);
+        assert_eq!(gemini_cooldown_ms_for_error(503, "overloaded"), GEMINI_SERVER_ERR_COOLDOWN_MS);
+        assert!(is_auth_error(401, "unauthorized"));
+        assert!(is_auth_error(400, r#"{"error":{"message":"API key not valid."}}"#));
+        assert!(!is_auth_error(429, "RESOURCE_EXHAUSTED"));
+        // Per-model 403 must NOT abort the whole Gemini routing loop!
+        assert!(!is_auth_error(403, r#"{"error":{"status":"PERMISSION_DENIED","message":"You do not have access to model gemini-4-argon"}}"#));
+        assert!(is_gemini_model_unavailable_err(403, r#"{"error":{"status":"PERMISSION_DENIED","message":"You do not have access to model gemini-4-argon"}}"#));
     }
 }

@@ -667,9 +667,6 @@ impl WinRtTts {
             (spoken.len() as u64 * 65 + 600).max(800)
         };
 
-        let until = (now_unix_ms() as u64).saturating_add(duration_ms);
-        self.speaking_until_ms.store(until, Ordering::SeqCst);
-
         let mut guard = self.current_buffer.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(buffer);
         if let Some(ref buf) = *guard {
@@ -681,6 +678,10 @@ impl WinRtTts {
                 );
             }
         }
+        // Set speaking_until_ms AFTER PlaySoundW starts and include 480ms WASAPI/speaker tail buffer
+        // so Live Voice never opens the microphone while residual TTS audio is still playing.
+        let until = (now_unix_ms() as u64).saturating_add(duration_ms.saturating_add(480));
+        self.speaking_until_ms.store(until, Ordering::SeqCst);
         Ok(duration_ms)
     }
 

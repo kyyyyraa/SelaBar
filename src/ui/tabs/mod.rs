@@ -5,3 +5,4 @@ pub mod home;
 pub mod music;
 pub mod notifs;
 pub mod settings;
+pub mod teleprompter;

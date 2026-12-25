@@ -286,6 +286,8 @@ fn run_whisper_cli(
         model.to_string_lossy().to_string(),
         "-l".to_string(),
         lang.to_string(),
+        "--prompt".to_string(),
+        "buka, tutup, klik, ketik, cari, scroll, antigravity, selabar, phi browser, chrome, ardia, zen, whatsapp, youtube, spotify, vscode, excel, word, kuis, jadwal, catatan".to_string(),
         "-nt".to_string(),
         "-np".to_string(),
         "-sns".to_string(),
@@ -371,7 +373,7 @@ pub fn transcribe_samples_sync(samples: &[f32], lang: &str) -> Result<(String, u
                 .filter(|l| !l.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n");
-            let cleaned = apply_fixes(&clean_fillers(raw_text.trim()));
+            let cleaned = repair_voice_command_mishearings(&apply_fixes(&clean_fillers(raw_text.trim())));
             Ok((cleaned, t0.elapsed().as_millis() as u64))
         }
         Err(e) => Err(format!("whisper-cli gagal jalan: {}", e)),
@@ -472,9 +474,56 @@ const FIXES: &[(&str, &str)] = &[
     ("tu du", "to do"),
     ("tual", "jadwal"),
     ("krom", "chrome"),
+    ("anti gravity", "antigravity"),
+    ("antigraviti", "antigravity"),
+    ("anti graviti", "antigravity"),
+    ("anti grafity", "antigravity"),
+    ("antigrafity", "antigravity"),
+    ("pi browser", "phi browser"),
+    ("p browser", "phi browser"),
+    ("pbrowser", "phi browser"),
+    ("fi browser", "phi browser"),
+    ("v browser", "phi browser"),
+    ("zen browser", "zen browser"),
+    ("ardiya", "ardia"),
+    ("sela bar", "selabar"),
+    ("selaber", "selabar"),
     ("lago", "lagu"),
     ("apk", "aplikasi"),
 ];
+
+/// Repairs common Indonesian Whisper phonetic confusions on command verbs right before known
+/// desktop apps/targets (e.g. `"muka antigravity"` -> `"buka antigravity"`), while leaving
+/// normal conversational sentences (like `"muka saya capek"`) untouched.
+pub fn repair_voice_command_mishearings(text: &str) -> String {
+    if text.trim().is_empty() {
+        return String::new();
+    }
+    static VERB_APP_RE: OnceLock<Regex> = OnceLock::new();
+    let re = VERB_APP_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^((?:(?:tolong|coba|bisa|eh|hey|hei|halo|oke|ok|ya|dong|selabar)\s+){0,3})(muka|luka|duka|puka|bukan|buka\s+kan)\s+(antigravity|chrome|phi(?:\s+browser)?|zen(?:\s+browser)?|ardia|arc|edge|firefox|brave|opera|vivaldi|browser|youtube|whatsapp|spotify|vscode|vs\s+code|excel|word|powerpoint|discord|telegram|slack|obsidian|notion|figma|canva|capcut|cursor|windsurf|settings|pengaturan|aplikasi|tab|halaman|file|folder|notepad|explorer|terminal|kalender|calendar|gmail|google|github|zoom|meet|kalkulator|calculator)\b",
+        )
+        .unwrap()
+    });
+
+    re.replace(text, |caps: &regex::Captures| {
+        let prefix = &caps[1];
+        let wrong_verb = &caps[2];
+        let target = &caps[3];
+        let replacement_verb = if wrong_verb
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_uppercase())
+        {
+            "Buka"
+        } else {
+            "buka"
+        };
+        format!("{}{} {}", prefix, replacement_verb, target)
+    })
+    .into_owned()
+}
 
 pub fn apply_fixes(text: &str) -> String {
     if text.is_empty() {
@@ -597,6 +646,18 @@ mod tests {
         assert_eq!(clean_fillers("hmm buka chrome"), "Buka chrome");
         assert_eq!(apply_fixes("Buka ngepad dan spotipai"), "Buka notepad dan spotify");
         assert_eq!(apply_fixes("buatkan tu duis"), "buatkan to do list");
+        assert_eq!(
+            repair_voice_command_mishearings(&apply_fixes("Muka anti gravity")),
+            "Buka antigravity"
+        );
+        assert_eq!(
+            repair_voice_command_mishearings(&apply_fixes("coba muka pi browser")),
+            "coba buka phi browser"
+        );
+        assert_eq!(
+            repair_voice_command_mishearings("Muka saya capek banget"),
+            "Muka saya capek banget"
+        );
     }
 
     #[test]

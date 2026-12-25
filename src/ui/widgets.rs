@@ -45,6 +45,8 @@ pub struct UiInput {
     pub chars: Vec<char>,
     pub now_ms: u64,
     pub dt: f32,
+    pub win_x: i32,
+    pub win_y: i32,
 }
 
 impl Default for UiInput {
@@ -63,6 +65,8 @@ impl Default for UiInput {
             chars: Vec::new(),
             now_ms: 0,
             dt: 0.016,
+            win_x: 0,
+            win_y: 0,
         }
     }
 }
@@ -194,15 +198,15 @@ impl HitRegistry {
     pub fn get_switch_pos(&mut self, id: &str, checked: bool) -> f32 {
         let target = if checked { 1.0f32 } else { 0.0f32 };
         let entry = self.switch_anim.entry(id.to_string()).or_insert(target);
-        *entry += (target - *entry) * 0.32;
-        if (*entry - target).abs() < 0.01 {
+        *entry += (target - *entry) * 0.28;
+        if (*entry - target).abs() < 0.004 {
             *entry = target;
         }
         *entry
     }
 
     pub fn any_switch_animating(&self) -> bool {
-        self.switch_anim.values().any(|&p| p > 0.01 && p < 0.99)
+        self.switch_anim.values().any(|&p| p > 0.005 && p < 0.995)
     }
 
     pub fn register(
@@ -1403,7 +1407,7 @@ pub fn draw_frost_card(d2d: &mut D2dEngine, rect: Rect, hovered: bool, border_ti
     d2d.stroke_rounded_rect(rect, 24.0, 1.0, border);
 }
 
-/// Draws Tauri's crisp monochrome switch visual (`30x18px`) without registering a hit box.
+/// Draws an Apple-style liquid monochrome switch visual (`30x18px`) with organic thumb stretch mid-transition.
 pub fn draw_switch_visual(
     d2d: &mut D2dEngine,
     hits: &mut HitRegistry,
@@ -1413,7 +1417,7 @@ pub fn draw_switch_visual(
     hovered: bool,
     disabled: bool,
 ) {
-    let pos = hits.get_switch_pos(id, checked);
+    let pos = hits.get_switch_pos(id, checked).clamp(0.0, 1.0);
     let alpha_mul = if disabled { 0.42 } else { 1.0 };
     let off_col = Color::white(if hovered && !disabled { 0.22 } else { 0.14 }).with_alpha(
         if hovered && !disabled { 0.22 } else { 0.14 } * alpha_mul,
@@ -1423,18 +1427,30 @@ pub fn draw_switch_visual(
     let r = rect.h * 0.5;
     d2d.fill_rounded_rect(rect, r, track);
 
+    // Liquid droplet thumb stretch & slight vertical pinch during mid-transition
+    let mid_wave = (pos * std::f32::consts::PI).sin();
     let knob_d = (rect.h - 4.0).max(8.0);
-    let travel = (rect.w - knob_d - 4.0).max(0.0);
+    let stretch = mid_wave * 4.8;
+    let pinch = mid_wave * 1.1;
+    let knob_w = (knob_d + stretch).min((rect.w - 4.0).max(knob_d));
+    let knob_h = (knob_d - pinch).max(7.0);
+    let travel = (rect.w - knob_w - 4.0).max(0.0);
     let knob_x = rect.x + 2.0 + pos * travel;
-    let knob_off = Color::white(0.72 * alpha_mul);
+    let knob_y = rect.center_y() - knob_h * 0.5;
+    let knob_r = Rect::new(knob_x, knob_y, knob_w, knob_h);
+
+    let knob_off = Color::white(0.76 * alpha_mul);
     let knob_on = Color::rgba(12, 12, 14, 0.96 * alpha_mul);
     let knob_col = knob_off.lerp(knob_on, pos);
-    d2d.fill_circle(
-        knob_x + knob_d * 0.5,
-        rect.center_y(),
-        knob_d * 0.5,
-        knob_col,
-    );
+    d2d.fill_rounded_rect(knob_r, knob_h * 0.5, knob_col);
+    if mid_wave > 0.08 {
+        d2d.stroke_rounded_rect(
+            knob_r,
+            knob_h * 0.5,
+            0.8,
+            Color::white(0.24 * mid_wave * alpha_mul),
+        );
+    }
 }
 
 /// Draws an interactive monochrome pill switch (`30x18px`).

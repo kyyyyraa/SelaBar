@@ -6,6 +6,7 @@ pub mod bridge_server;
 pub mod click_through;
 pub mod clipboard;
 pub mod crypto;
+pub mod dexter;
 pub mod display;
 pub mod drop_target;
 pub mod gcal;
@@ -19,6 +20,7 @@ pub mod phone_share;
 pub mod pipe_server;
 pub mod privacy;
 pub mod rates;
+pub mod screen_ring;
 pub mod screenshot;
 pub mod smtc;
 pub mod store;
@@ -44,6 +46,7 @@ use window_watcher::WindowWatcher;
 #[derive(Default)]
 pub struct AskRunController {
     active_run_id: AtomicU64,
+    running: AtomicBool,
     cancel_flag: Mutex<Option<Arc<AtomicBool>>>,
     abort_handle: Mutex<Option<tokio::task::AbortHandle>>,
     pending_approval_id: Mutex<Option<String>>,
@@ -62,6 +65,7 @@ impl AskRunController {
     ) -> Arc<AtomicBool> {
         self.cancel_active(approval, pipe);
         self.active_run_id.store(run_id, Ordering::SeqCst);
+        self.running.store(true, Ordering::SeqCst);
         let flag = Arc::new(AtomicBool::new(false));
         if let Ok(mut g) = self.cancel_flag.lock() {
             *g = Some(Arc::clone(&flag));
@@ -94,6 +98,7 @@ impl AskRunController {
     }
 
     pub fn cancel_active(&self, approval: &ApprovalGate, pipe: &PipeServerManager) {
+        self.running.store(false, Ordering::SeqCst);
         self.active_run_id.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut g) = self.cancel_flag.lock() {
             if let Some(flag) = g.take() {
@@ -116,6 +121,7 @@ impl AskRunController {
 
     pub fn finish_run(&self, run_id: u64) {
         if self.active_run_id.load(Ordering::SeqCst) == run_id {
+            self.running.store(false, Ordering::SeqCst);
             if let Ok(mut g) = self.cancel_flag.lock() {
                 *g = None;
             }
@@ -130,6 +136,10 @@ impl AskRunController {
 
     pub fn active_run_id(&self) -> u64 {
         self.active_run_id.load(Ordering::SeqCst)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
     }
 }
 
@@ -148,6 +158,20 @@ pub struct BackendServices {
     pub ui: UiSender,
     pub bridge: Arc<bridge_server::BridgeServerController>,
     pub phone_share: Arc<phone_share::PhoneShareController>,
+    pub screen_ring: Arc<screen_ring::ScreenRingService>,
+    pub dexter: Arc<dexter::DexterManager>,
+    pub guide_overlay: Arc<crate::ui::guide_overlay::GuideOverlayController>,
+    pub realtime_live: Arc<crate::voice::realtime_live::RealtimeLiveController>,
+}
+
+impl BackendServices {
+    /// Atomically stops ALL active voice pipelines: Realtime Duplex (Gemini Live / OpenAI Realtime),
+    /// Local Whisper/TTS recording/playback, and any active screen-ring session.
+    pub fn stop_all_voice(&self) {
+        self.realtime_live.stop();
+        self.voice.cancel_all_voice();
+        self.screen_ring.stop_session();
+    }
 }
 
 #[cfg(test)]
@@ -178,7 +202,29 @@ mod tests {
         let flag2 = ctrl.start_run(11, &approval, &pipe);
         assert!(!flag2.load(Ordering::SeqCst));
         assert_eq!(ctrl.active_run_id(), 11);
+        assert!(ctrl.is_running());
+        // Stale run_id cannot clear an active run
+        ctrl.finish_run(10);
+        assert!(ctrl.is_running());
         ctrl.finish_run(11);
         assert_eq!(ctrl.active_run_id(), 11);
+        assert!(!ctrl.is_running());
+    }
+
+    #[test]
+    fn ask_run_controller_is_running_false_initially_and_after_cancel() {
+        let ctrl = AskRunController::new();
+        let approval = ApprovalGate::new();
+        let pipe = PipeServerManager::new();
+        assert!(!ctrl.is_running());
+
+        let flag = ctrl.start_run(42, &approval, &pipe);
+        assert!(ctrl.is_running());
+        ctrl.cancel_active(&approval, &pipe);
+        assert!(!ctrl.is_running());
+        assert!(flag.load(Ordering::SeqCst));
+        // Even though active_run_id is non-zero after cancel, is_running remains false
+        assert_ne!(ctrl.active_run_id(), 0);
+        assert!(!ctrl.is_running());
     }
 }

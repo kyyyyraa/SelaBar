@@ -180,6 +180,15 @@ impl Rect {
         }
     }
 
+    pub fn expand(&self, d: f32) -> Self {
+        Self {
+            x: self.x - d,
+            y: self.y - d,
+            w: (self.w + d * 2.0).max(0.0),
+            h: (self.h + d * 2.0).max(0.0),
+        }
+    }
+
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
     }
@@ -1293,7 +1302,7 @@ impl D2dEngine {
         }
     }
 
-    /// Renders the SelaBar shell silhouette (`#0b0b0d` Obsidian Black or translucent Glass frost)
+    /// Renders the SelaBar shell silhouette (`#0b0b0d` Obsidian Black or `rust-glass` Liquid Glass)
     /// in either top-flush Notch mode or floating Dynamic Island mode.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_notch_shell(
@@ -1302,6 +1311,7 @@ impl D2dEngine {
         bottom_radius: f32,
         ear_radius: f32,
         is_glass: bool,
+        glass_backdrop: Option<(&str, Rect)>,
         is_open: bool,
         is_island: bool,
         accent: Color,
@@ -1311,61 +1321,71 @@ impl D2dEngine {
             return;
         };
 
-        let fill_color = if is_glass {
-            Color::rgba(18, 19, 24, 0.86)
-        } else if is_island {
-            Color::rgb(0, 0, 0)
-        } else {
-            Color::rgb(11, 11, 13) // #0b0b0d
-        };
-
-        let Some(fill_brush) = self.brush(fill_color) else {
-            return;
-        };
         let Some(rt) = self.target.clone() else {
             return;
         };
 
-        unsafe {
-            rt.FillGeometry(&geom, &fill_brush, None);
-        }
-
         if is_glass {
-            self.push_geometry_clip(&geom, rect);
-            let stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: Color::white(0.11).to_d2d(),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.45,
-                    color: Color::white(0.02).to_d2d(),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: Color::white(0.05).to_d2d(),
-                },
-            ];
-            unsafe {
-                if let Ok(coll) =
-                    rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-                {
-                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: Vector2 {
-                            X: rect.x,
-                            Y: rect.y,
-                        },
-                        endPoint: Vector2 {
-                            X: rect.x,
-                            Y: rect.bottom(),
-                        },
-                    };
-                    if let Ok(lb) = rt.CreateLinearGradientBrush(&props, None, &coll) {
-                        rt.FillGeometry(&geom, &lb, None);
+            if let Some((slot, glass_rect)) = glass_backdrop {
+                self.push_geometry_clip(&geom, rect);
+                self.draw_dynamic_slot(slot, glass_rect, 1.0);
+                self.pop_layer();
+            } else {
+                // Fallback translucent frost if desktop capture is unavailable (e.g. UAC / lock screen).
+                if let Some(fill_brush) = self.brush(Color::rgba(18, 19, 24, 0.86)) {
+                    unsafe {
+                        rt.FillGeometry(&geom, &fill_brush, None);
                     }
                 }
+                self.push_geometry_clip(&geom, rect);
+                let stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: Color::white(0.11).to_d2d(),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.45,
+                        color: Color::white(0.02).to_d2d(),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: Color::white(0.05).to_d2d(),
+                    },
+                ];
+                unsafe {
+                    if let Ok(coll) = rt.CreateGradientStopCollection(
+                        &stops,
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    ) {
+                        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                            startPoint: Vector2 {
+                                X: rect.x,
+                                Y: rect.y,
+                            },
+                            endPoint: Vector2 {
+                                X: rect.x,
+                                Y: rect.bottom(),
+                            },
+                        };
+                        if let Ok(lb) = rt.CreateLinearGradientBrush(&props, None, &coll) {
+                            rt.FillGeometry(&geom, &lb, None);
+                        }
+                    }
+                }
+                self.pop_layer();
             }
-            self.pop_layer();
+        } else {
+            let fill_color = if is_island {
+                Color::rgb(0, 0, 0)
+            } else {
+                Color::rgb(11, 11, 13) // #0b0b0d
+            };
+            if let Some(fill_brush) = self.brush(fill_color) {
+                unsafe {
+                    rt.FillGeometry(&geom, &fill_brush, None);
+                }
+            }
         }
 
         if edge_glow > 0.01 {
@@ -1382,10 +1402,16 @@ impl D2dEngine {
         }
 
         if is_glass {
-            let border_color = Color::white(if is_open { 0.18 } else { 0.14 });
+            let border_color = Color::white(if glass_backdrop.is_some() {
+                if is_open { 0.14 } else { 0.11 }
+            } else if is_open {
+                0.18
+            } else {
+                0.14
+            });
             if let Some(bb) = self.brush(border_color) {
                 unsafe {
-                    rt.DrawGeometry(&geom, &bb, 1.0, None);
+                    rt.DrawGeometry(&geom, &bb, 0.85, None);
                 }
             }
         }
@@ -1607,6 +1633,78 @@ impl D2dEngine {
                     layerOptions: D2D1_LAYER_OPTIONS_NONE,
                 };
                 rt.PushLayer(&params, &layer);
+                self.layer_stack.push(layer);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Hardware-accelerated linear gradient alpha mask (`opacityBrush`) layer.
+    /// Content drawn before `pop_layer()` dissolves its true alpha channel smoothly from `start -> end`
+    /// with zero dark stripes or visible seams over colored ambient glow or Liquid Glass.
+    pub fn push_linear_alpha_mask_layer(
+        &mut self,
+        bounds: Rect,
+        start: (f32, f32),
+        end: (f32, f32),
+        stops: &[(f32, f32)],
+    ) -> bool {
+        if bounds.w <= 0.0 || bounds.h <= 0.0 || stops.is_empty() {
+            return false;
+        }
+        let Some(rt) = self.target.clone() else {
+            return false;
+        };
+        let d2_stops: Vec<D2D1_GRADIENT_STOP> = stops
+            .iter()
+            .map(|(pos, alpha)| D2D1_GRADIENT_STOP {
+                position: *pos,
+                color: Color::white(alpha.clamp(0.0, 1.0)).to_d2d(),
+            })
+            .collect();
+        unsafe {
+            let Ok(coll) = rt.CreateGradientStopCollection(
+                &d2_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else {
+                return false;
+            };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 {
+                    X: start.0,
+                    Y: start.1,
+                },
+                endPoint: Vector2 { X: end.0, Y: end.1 },
+            };
+            let Ok(grad_brush) = rt.CreateLinearGradientBrush(&props, None, &coll) else {
+                return false;
+            };
+            let Ok(base_brush): Result<windows::Win32::Graphics::Direct2D::ID2D1Brush, _> =
+                grad_brush.cast()
+            else {
+                return false;
+            };
+            if let Ok(layer) = rt.CreateLayer(None) {
+                let params = D2D1_LAYER_PARAMETERS {
+                    contentBounds: bounds.to_d2d(),
+                    geometricMask: ManuallyDrop::new(None),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2 {
+                        M11: 1.0,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: 1.0,
+                        M31: 0.0,
+                        M32: 0.0,
+                    },
+                    opacity: 1.0,
+                    opacityBrush: ManuallyDrop::new(Some(base_brush)),
+                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                };
+                rt.PushLayer(&params, &layer);
+                ManuallyDrop::into_inner(params.opacityBrush);
                 self.layer_stack.push(layer);
                 return true;
             }
@@ -1872,11 +1970,149 @@ impl D2dEngine {
             return;
         }
         if !self.images.contains_key(cache_key) {
-            let loaded = decode_image_bitmap_bytes(raw_bytes, 360)
+            let loaded = decode_image_bitmap_bytes(raw_bytes, 512)
                 .and_then(|(w, h, bgra)| self.upload_bgra_bitmap(w, h, &bgra));
             self.cache_image(cache_key.to_string(), loaded);
         }
         self.draw_cached_image(cache_key, rect, radius, opacity, cover);
+    }
+
+    /// High-definition artwork draw path: preserves up to `1024px` native detail via Lanczos3,
+    /// and cleanly upscales + lightly sharpens small thumbnails (`< 420px`) so expanded covers stay crisp.
+    pub fn draw_image_bytes_hd(
+        &mut self,
+        cache_key: &str,
+        raw_bytes: &[u8],
+        rect: Rect,
+        radius: f32,
+        opacity: f32,
+        cover: bool,
+    ) {
+        if raw_bytes.is_empty() || rect.w <= 0.5 || rect.h <= 0.5 || opacity <= 0.005 {
+            return;
+        }
+        if !self.images.contains_key(cache_key) {
+            let loaded = decode_image_bitmap_bytes_hd(raw_bytes, 1024)
+                .and_then(|(w, h, bgra)| self.upload_bgra_bitmap(w, h, &bgra));
+            self.cache_image(cache_key.to_string(), loaded);
+        }
+        self.draw_cached_image(cache_key, rect, radius, opacity, cover);
+    }
+
+    /// Renders a smooth concave gooey metaball liquid bridge (Apple Dynamic Island style)
+    /// connecting two horizontal rounded bodies centered at `(left_cx, cy)` and `(right_cx, cy)`.
+    /// `pinch` in `0.0..1.0` controls how tightly the center waist pinches before snapping apart.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_metaball_bridge(
+        &mut self,
+        left_cx: f32,
+        right_cx: f32,
+        cy: f32,
+        r_left: f32,
+        r_right: f32,
+        pinch: f32,
+        fill_color: Color,
+        rim_color: Option<Color>,
+    ) {
+        if fill_color.a <= 0.003 || right_cx <= left_cx + 1.0 || r_left <= 1.0 || r_right <= 1.0 {
+            return;
+        }
+        let Some(fill_b) = self.brush(fill_color) else {
+            return;
+        };
+        let rim_b = rim_color.and_then(|c| if c.a > 0.003 { self.brush(c) } else { None });
+        let Some(rt) = self.target.clone() else {
+            return;
+        };
+
+        let p = pinch.clamp(0.0, 1.0);
+        let x_l = left_cx + r_left * 0.12;
+        let x_r = right_cx - r_right * 0.12;
+        if x_r <= x_l + 0.5 {
+            return;
+        }
+        let mid_x = (x_l + x_r) * 0.5;
+        let half_span = (x_r - x_l) * 0.5;
+        let r_avg = (r_left + r_right) * 0.5;
+        let waist_r = (r_avg * (1.0 - p).powf(1.25) * 0.92).max(0.4);
+
+        let tl = Vector2 { X: x_l, Y: cy - r_left };
+        let tm = Vector2 { X: mid_x, Y: cy - waist_r };
+        let tr = Vector2 { X: x_r, Y: cy - r_right };
+        let br = Vector2 { X: x_r, Y: cy + r_right };
+        let bm = Vector2 { X: mid_x, Y: cy + waist_r };
+        let bl = Vector2 { X: x_l, Y: cy + r_left };
+
+        let pull_l = half_span * 0.46;
+        let pull_m = half_span * 0.48;
+        let drop_l = (r_left - waist_r) * 0.12;
+        let drop_r = (r_right - waist_r) * 0.12;
+
+        unsafe {
+            if let Ok(geom) = self.d2d_factory.CreatePathGeometry() {
+                if let Ok(sink) = geom.Open() {
+                    sink.BeginFigure(tl, D2D1_FIGURE_BEGIN_FILLED);
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: Vector2 { X: x_l + pull_l, Y: tl.Y + drop_l },
+                        point2: Vector2 { X: mid_x - pull_m, Y: tm.Y },
+                        point3: tm,
+                    });
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: Vector2 { X: mid_x + pull_m, Y: tm.Y },
+                        point2: Vector2 { X: x_r - pull_l, Y: tr.Y + drop_r },
+                        point3: tr,
+                    });
+                    sink.AddLine(br);
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: Vector2 { X: x_r - pull_l, Y: br.Y - drop_r },
+                        point2: Vector2 { X: mid_x + pull_m, Y: bm.Y },
+                        point3: bm,
+                    });
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: Vector2 { X: mid_x - pull_m, Y: bm.Y },
+                        point2: Vector2 { X: x_l + pull_l, Y: bl.Y - drop_l },
+                        point3: bl,
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = sink.Close();
+                    rt.FillGeometry(&geom, &fill_b, None);
+                }
+            }
+
+            if let Some(rb) = rim_b {
+                if let Ok(rim_geom) = self.d2d_factory.CreatePathGeometry() {
+                    if let Ok(sink) = rim_geom.Open() {
+                        sink.BeginFigure(tl, D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                            point1: Vector2 { X: x_l + pull_l, Y: tl.Y + drop_l },
+                            point2: Vector2 { X: mid_x - pull_m, Y: tm.Y },
+                            point3: tm,
+                        });
+                        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                            point1: Vector2 { X: mid_x + pull_m, Y: tm.Y },
+                            point2: Vector2 { X: x_r - pull_l, Y: tr.Y + drop_r },
+                            point3: tr,
+                        });
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                        sink.BeginFigure(bl, D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                            point1: Vector2 { X: x_l + pull_l, Y: bl.Y - drop_l },
+                            point2: Vector2 { X: mid_x - pull_m, Y: bm.Y },
+                            point3: bm,
+                        });
+                        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                            point1: Vector2 { X: mid_x + pull_m, Y: bm.Y },
+                            point2: Vector2 { X: x_r - pull_l, Y: br.Y - drop_r },
+                            point3: br,
+                        });
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        let _ = sink.Close();
+                        rt.DrawGeometry(&rim_geom, &rb, 1.0, None);
+                    }
+                }
+            }
+        }
     }
 
     fn cache_image(&mut self, key: String, bmp: Option<ID2D1Bitmap>) {
@@ -2143,11 +2379,37 @@ fn decode_image_bitmap_bytes(raw_bytes: &[u8], max_side: u32) -> Option<(u32, u3
     let img = image::load_from_memory(raw_bytes).ok()?;
     let (iw, ih) = (img.width(), img.height());
     let img = if iw > max_side || ih > max_side {
-        img.resize(max_side, max_side, FilterType::Triangle)
+        img.resize(max_side, max_side, FilterType::Lanczos3)
     } else {
         img
     };
     let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for px in rgba.as_raw().chunks_exact(4) {
+        let a = px[3] as u16;
+        let r = ((px[0] as u16 * a + 127) / 255) as u8;
+        let g = ((px[1] as u16 * a + 127) / 255) as u8;
+        let b = ((px[2] as u16 * a + 127) / 255) as u8;
+        out.extend_from_slice(&[b, g, r, a as u8]);
+    }
+    Some((w, h, out))
+}
+
+fn decode_image_bitmap_bytes_hd(raw_bytes: &[u8], max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory(raw_bytes).ok()?;
+    let (iw, ih) = (img.width(), img.height());
+    let longest = iw.max(ih);
+    let rgba = if longest > max_side {
+        img.resize(max_side, max_side, FilterType::Lanczos3).to_rgba8()
+    } else if (48..440).contains(&longest) {
+        // Upscale low-res SMTC browser thumbnails with Lanczos3 + gentle crispness pass
+        let target = (longest * 2).clamp(480, 640);
+        let up = img.resize(target, target, FilterType::Lanczos3).to_rgba8();
+        image::imageops::unsharpen(&up, 0.85, 5)
+    } else {
+        img.to_rgba8()
+    };
     let (w, h) = rgba.dimensions();
     let mut out = Vec::with_capacity((w * h * 4) as usize);
     for px in rgba.as_raw().chunks_exact(4) {

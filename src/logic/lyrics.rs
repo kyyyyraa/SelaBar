@@ -366,6 +366,7 @@ mod tests {
     fn mk_np(title: &str, artist: &str, dur: f64, pos: f64, playing: bool) -> SmtcSessionInfo {
         SmtcSessionInfo {
             source_app_id: "Zen".to_string(),
+            source_service: "browser".to_string(),
             title: title.to_string(),
             artist: artist.to_string(),
             album: String::new(),

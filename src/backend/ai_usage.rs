@@ -14,10 +14,14 @@ const MAX_FILE_READ_BYTES: usize = 8 * 1024 * 1024;
 const OAUTH_CACHE_TTL_SECS: u64 = 300;
 const AGY_CACHE_TTL_SECS: u64 = 300;
 const AGY_FAIL_BACKOFF_SECS: u64 = 120;
+const AGY_AUTH_BACKOFF_SECS: u64 = 600;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 const STARTF_FORCEOFFFEEDBACK: u32 = 0x0000_0080;
+const PROC_THREAD_ATTRIBUTE_HANDLE_LIST_RAW: usize = 0x0002_0002;
 
 #[derive(Debug, Clone)]
 pub struct ClaudeOAuthWindow {
@@ -38,6 +42,7 @@ struct ClaudeOAuthSnapshot {
 struct AgyCacheState {
     attempted_at_secs: u64,
     item: Option<AiLimitItem>,
+    auth_required: bool,
 }
 
 fn oauth_cache() -> &'static Mutex<Option<ClaudeOAuthSnapshot>> {
@@ -298,7 +303,7 @@ fn collect_recent_files(
         }
     }
 
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
     found.into_iter().take(limit).map(|(_, p)| p).collect()
 }
 
@@ -837,7 +842,7 @@ async fn try_fetch_claude_oauth_quota(home: Option<&Path>) -> Option<ClaudeOAuth
     }
 
     let cl = reqwest::Client::builder()
-        .user_agent("SelaBar/0.3.3")
+        .user_agent(concat!("SelaBar/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(6))
         .build()
         .ok()?;
@@ -1016,7 +1021,16 @@ fn collect_gemini_local(home: Option<&Path>) -> (bool, GeminiLocalUsage) {
 /// Parses `agy usage --json` into a single unified concentric `AiLimitItem` (`id = "agy"`),
 /// automatically adapting when only weekly or only 5h buckets are present on the user's plan.
 pub fn parse_agy_usage_json(raw: &str, now_secs: i64) -> Option<AiLimitItem> {
-    let v: Value = serde_json::from_str(raw.trim()).ok()?;
+    let trimmed = raw.trim();
+    let v: Value = serde_json::from_str(trimmed).ok().or_else(|| {
+        let start = trimmed.find('{')?;
+        let end = trimmed.rfind('}')?;
+        if end > start {
+            serde_json::from_str(&trimmed[start..=end]).ok()
+        } else {
+            None
+        }
+    })?;
     let groups = v
         .get("command")
         .and_then(|c| c.get("data"))
@@ -1150,16 +1164,60 @@ pub fn parse_agy_usage_json(raw: &str, now_secs: i64) -> Option<AiLimitItem> {
     })
 }
 
+#[derive(Debug, Clone, Default)]
+struct HiddenCliOutput {
+    ok: bool,
+    stdout: String,
+    stderr: String,
+    timed_out: bool,
+}
+
+pub fn is_agy_auth_error(stderr: &str, stdout: &str) -> bool {
+    let combined = format!("{} {}", stderr, stdout).to_ascii_lowercase();
+    combined.contains("please sign in")
+        || combined.contains("not logged in")
+        || combined.contains("launch the cli without arguments to sign in")
+        || combined.contains("authentication required")
+        || combined.contains("unauthenticated")
+}
+
+fn build_hidden_cli_env_pairs() -> Vec<(String, String)> {
+    let mut env_pairs: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("WT_SESSION")
+                && !k.eq_ignore_ascii_case("WT_PROFILE_ID")
+                && !k.eq_ignore_ascii_case("NO_COLOR")
+                && !k.eq_ignore_ascii_case("TERM")
+                && !k.eq_ignore_ascii_case("CI")
+                && !k.eq_ignore_ascii_case("AGY_CLI_DISABLE_AUTO_UPDATE")
+                && !k.eq_ignore_ascii_case("AGY_CLI_NONINTERACTIVE_HEADLESS")
+                && !k.eq_ignore_ascii_case("AGY_CLI_HIDE_LOGO")
+        })
+        .collect();
+    env_pairs.push(("NO_COLOR".to_string(), "1".to_string()));
+    env_pairs.push(("TERM".to_string(), "dumb".to_string()));
+    env_pairs.push(("CI".to_string(), "1".to_string()));
+    // Prevent `agy.exe` background auto-updater from spawning a detached console / Windows Terminal window.
+    // Verified live: `agy.exe` checks exact Go string equality `== "true"` for `AGY_CLI_DISABLE_AUTO_UPDATE`.
+    env_pairs.push(("AGY_CLI_DISABLE_AUTO_UPDATE".to_string(), "true".to_string()));
+    env_pairs.push(("AGY_CLI_NONINTERACTIVE_HEADLESS".to_string(), "true".to_string()));
+    env_pairs.push(("AGY_CLI_HIDE_LOGO".to_string(), "true".to_string()));
+    env_pairs
+}
+
 /// Runs a native CLI executable completely headlessly on Windows:
 /// - explicit `lpApplicationName` (never opens `cmd.exe` for `.exe`)
 /// - `CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED`
-/// - Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) to guarantee child cleanup
-/// - sanitized environment (`NO_COLOR=1`, `TERM=dumb`, `CI=1`, stripped `WT_SESSION`)
-fn run_hidden_cli_blocking(exe: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+/// - `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` so ONLY our redirected std handles are inherited
+/// - Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + explicit `TerminateJobObject` cleanup
+/// - bounded pipe reader timeouts so a misbehaving child can never deadlock polling
+/// - sanitized environment (`AGY_CLI_DISABLE_AUTO_UPDATE=true`, `AGY_CLI_NONINTERACTIVE_HEADLESS=true`, `AGY_CLI_HIDE_LOGO=true`, `NO_COLOR=1`, `TERM=dumb`, `CI=1`, stripped `WT_SESSION`)
+fn run_hidden_cli_blocking(exe: &Path, args: &[&str], timeout: Duration) -> Option<HiddenCliOutput> {
     use std::ffi::OsStr;
     use std::io::Read;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
+    use std::sync::mpsc;
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT,
@@ -1167,19 +1225,21 @@ fn run_hidden_cli_blocking(exe: &Path, args: &[&str], timeout: Duration) -> Opti
     };
     use windows::Win32::Security::SECURITY_ATTRIBUTES;
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
     };
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows::Win32::System::Pipes::CreatePipe;
     use windows::Win32::System::Threading::{
-        CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, WaitForSingleObject,
-        CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
-        STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOW,
+        CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+        InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
+        UpdateProcThreadAttribute, WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT,
+        LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+        STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
     };
 
     fn quote_arg(s: &str) -> String {
@@ -1228,19 +1288,8 @@ fn run_hidden_cli_blocking(exe: &Path, args: &[&str], timeout: Duration) -> Opti
     let mut cmd_w: Vec<u16> = OsStr::new(&cmdline).encode_wide().chain(Some(0)).collect();
     let nul_w: Vec<u16> = OsStr::new("NUL").encode_wide().chain(Some(0)).collect();
 
-    // Build UTF-16 environment block with NO_COLOR/TERM=dumb/CI=1 and without WT_SESSION
-    let mut env_pairs: Vec<(String, String)> = std::env::vars()
-        .filter(|(k, _)| {
-            !k.eq_ignore_ascii_case("WT_SESSION")
-                && !k.eq_ignore_ascii_case("WT_PROFILE_ID")
-                && !k.eq_ignore_ascii_case("NO_COLOR")
-                && !k.eq_ignore_ascii_case("TERM")
-                && !k.eq_ignore_ascii_case("CI")
-        })
-        .collect();
-    env_pairs.push(("NO_COLOR".to_string(), "1".to_string()));
-    env_pairs.push(("TERM".to_string(), "dumb".to_string()));
-    env_pairs.push(("CI".to_string(), "1".to_string()));
+    // Build UTF-16 environment block with auto-update disabled & stripped Windows Terminal vars
+    let env_pairs = build_hidden_cli_env_pairs();
     let mut env_w: Vec<u16> = Vec::new();
     for (k, v) in env_pairs {
         let entry = format!("{k}={v}");
@@ -1262,6 +1311,15 @@ fn run_hidden_cli_blocking(exe: &Path, args: &[&str], timeout: Duration) -> Opti
         }
         let _ = SetHandleInformation(out_read, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
 
+        let mut err_read = HANDLE::default();
+        let mut err_write = HANDLE::default();
+        if CreatePipe(&mut err_read, &mut err_write, Some(&sa), 0).is_err() {
+            let _ = CloseHandle(out_read);
+            let _ = CloseHandle(out_write);
+            return None;
+        }
+        let _ = SetHandleInformation(err_read, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+
         let nul_in = CreateFileW(
             PCWSTR(nul_w.as_ptr()),
             FILE_GENERIC_READ.0,
@@ -1272,57 +1330,109 @@ fn run_hidden_cli_blocking(exe: &Path, args: &[&str], timeout: Duration) -> Opti
             None,
         )
         .ok();
-        let nul_err = CreateFileW(
-            PCWSTR(nul_w.as_ptr()),
-            FILE_GENERIC_WRITE.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            Some(&sa),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        )
-        .ok();
 
-        let mut si = STARTUPINFOW::default();
-        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-        si.dwFlags = STARTF_USESHOWWINDOW
-            | STARTF_USESTDHANDLES
-            | windows::Win32::System::Threading::STARTUPINFOW_FLAGS(STARTF_FORCEOFFFEEDBACK);
-        si.wShowWindow = 0; // SW_HIDE
-        si.hStdOutput = out_write;
-        si.hStdInput = nul_in.unwrap_or(HANDLE::default());
-        si.hStdError = nul_err.unwrap_or(HANDLE::default());
+        // Restrict inherited handles strictly to [out_write, err_write, nul_in?] via STARTUPINFOEXW.
+        let mut inherit_handles: Vec<HANDLE> = vec![out_write, err_write];
+        if let Some(h) = nul_in {
+            inherit_handles.push(h);
+        }
+        let mut attr_size: usize = 0;
+        let _ = InitializeProcThreadAttributeList(None, 1, Some(0), &mut attr_size);
+        let mut attr_buf = vec![0u8; attr_size.max(64)];
+        let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr() as *mut _);
+        let attr_ok = attr_size > 0
+            && InitializeProcThreadAttributeList(Some(attr_list), 1, Some(0), &mut attr_size)
+                .is_ok()
+            && UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST_RAW,
+                Some(inherit_handles.as_ptr() as *const _),
+                inherit_handles.len() * std::mem::size_of::<HANDLE>(),
+                None,
+                None,
+            )
+            .is_ok();
+
+        let si = STARTUPINFOW {
+            cb: if attr_ok {
+                std::mem::size_of::<STARTUPINFOEXW>() as u32
+            } else {
+                std::mem::size_of::<STARTUPINFOW>() as u32
+            },
+            dwFlags: STARTF_USESHOWWINDOW
+                | STARTF_USESTDHANDLES
+                | windows::Win32::System::Threading::STARTUPINFOW_FLAGS(STARTF_FORCEOFFFEEDBACK),
+            wShowWindow: 0, // SW_HIDE
+            hStdOutput: out_write,
+            hStdError: err_write,
+            hStdInput: nul_in.unwrap_or(HANDLE::default()),
+            ..Default::default()
+        };
+
+        let si_ex = STARTUPINFOEXW {
+            StartupInfo: si,
+            lpAttributeList: if attr_ok {
+                attr_list
+            } else {
+                LPPROC_THREAD_ATTRIBUTE_LIST::default()
+            },
+        };
 
         let mut pi = PROCESS_INFORMATION::default();
-        let flags = PROCESS_CREATION_FLAGS(
-            CREATE_NO_WINDOW
-                | BELOW_NORMAL_PRIORITY_CLASS
-                | CREATE_SUSPENDED
-                | CREATE_UNICODE_ENVIRONMENT.0,
-        );
-        let created = CreateProcessW(
+        let base_flags = CREATE_NO_WINDOW
+            | BELOW_NORMAL_PRIORITY_CLASS
+            | CREATE_SUSPENDED
+            | CREATE_UNICODE_ENVIRONMENT.0
+            | if attr_ok { EXTENDED_STARTUPINFO_PRESENT } else { 0 };
+        let si_ptr: *const STARTUPINFOW = if attr_ok {
+            &si_ex as *const STARTUPINFOEXW as *const STARTUPINFOW
+        } else {
+            &si_ex.StartupInfo
+        };
+
+        // Try breaking away from any ambient parent Job first so our kill-on-close Job binds cleanly.
+        let mut created = CreateProcessW(
             PCWSTR(app_w.as_ptr()),
             Some(PWSTR(cmd_w.as_mut_ptr())),
             None,
             None,
             true,
-            flags,
+            PROCESS_CREATION_FLAGS(base_flags | CREATE_BREAKAWAY_FROM_JOB),
             Some(env_w.as_ptr() as *const _),
             PCWSTR::null(),
-            &si,
+            si_ptr,
             &mut pi,
         );
-
-        let _ = CloseHandle(out_write);
-        if let Some(h) = nul_in {
-            let _ = CloseHandle(h);
+        if created.is_err() {
+            let mut cmd_w2: Vec<u16> = OsStr::new(&cmdline).encode_wide().chain(Some(0)).collect();
+            created = CreateProcessW(
+                PCWSTR(app_w.as_ptr()),
+                Some(PWSTR(cmd_w2.as_mut_ptr())),
+                None,
+                None,
+                true,
+                PROCESS_CREATION_FLAGS(base_flags),
+                Some(env_w.as_ptr() as *const _),
+                PCWSTR::null(),
+                si_ptr,
+                &mut pi,
+            );
+            let _ = &mut cmd_w2;
         }
-        if let Some(h) = nul_err {
+
+        if attr_ok {
+            DeleteProcThreadAttributeList(attr_list);
+        }
+        let _ = CloseHandle(out_write);
+        let _ = CloseHandle(err_write);
+        if let Some(h) = nul_in {
             let _ = CloseHandle(h);
         }
 
         if created.is_err() {
             let _ = CloseHandle(out_read);
+            let _ = CloseHandle(err_read);
             let _ = &mut cmdline;
             return None;
         }
@@ -1342,17 +1452,28 @@ fn run_hidden_cli_blocking(exe: &Path, args: &[&str], timeout: Duration) -> Opti
         }
         let _ = ResumeThread(pi.hThread);
 
-        let read_raw = out_read.0 as usize;
-        let reader = std::thread::spawn(move || {
-            let mut file = std::fs::File::from_raw_handle(read_raw as _);
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+        let out_read_raw = out_read.0 as usize;
+        std::thread::spawn(move || {
+            let mut file = std::fs::File::from_raw_handle(out_read_raw as _);
             let mut acc = Vec::new();
             let _ = file.read_to_end(&mut acc);
-            acc
+            let _ = out_tx.send(acc);
+        });
+
+        let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+        let err_read_raw = err_read.0 as usize;
+        std::thread::spawn(move || {
+            let mut file = std::fs::File::from_raw_handle(err_read_raw as _);
+            let mut acc = Vec::new();
+            let _ = file.read_to_end(&mut acc);
+            let _ = err_tx.send(acc);
         });
 
         let wait_ms = timeout.as_millis().min(60_000) as u32;
         let wait_res = WaitForSingleObject(pi.hProcess, wait_ms);
-        let ok = if wait_res == WAIT_OBJECT_0 {
+        let timed_out = wait_res != WAIT_OBJECT_0;
+        let ok = if !timed_out {
             let mut code = 1u32;
             let _ = GetExitCodeProcess(pi.hProcess, &mut code);
             code == 0
@@ -1361,18 +1482,29 @@ fn run_hidden_cli_blocking(exe: &Path, args: &[&str], timeout: Duration) -> Opti
             false
         };
 
-        let _ = CloseHandle(pi.hThread);
-        let _ = CloseHandle(pi.hProcess);
+        // Always terminate the whole Job tree (including any spawned updater/helper child) so
+        // no stray console pops up and write-ends of stdout/stderr pipes close immediately.
         if let Some(jh) = job {
+            let _ = TerminateJobObject(jh, 1);
             let _ = CloseHandle(jh);
         }
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
 
-        let bytes = reader.join().ok()?;
-        if ok {
-            Some(String::from_utf8_lossy(&bytes).into_owned())
-        } else {
-            None
-        }
+        // Bounded drain — NEVER deadlock even if a grandchild broke out of the job.
+        let out_bytes = out_rx
+            .recv_timeout(Duration::from_millis(600))
+            .unwrap_or_default();
+        let err_bytes = err_rx
+            .recv_timeout(Duration::from_millis(300))
+            .unwrap_or_default();
+
+        Some(HiddenCliOutput {
+            ok,
+            stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
+            timed_out,
+        })
     }
 }
 
@@ -1383,6 +1515,8 @@ async fn try_fetch_agy_usage(force_refresh: bool, allow_spawn: bool) -> Option<A
             if !force_refresh {
                 let ttl = if cached.item.is_some() {
                     AGY_CACHE_TTL_SECS
+                } else if cached.auth_required {
+                    AGY_AUTH_BACKOFF_SECS
                 } else {
                     AGY_FAIL_BACKOFF_SECS
                 };
@@ -1422,25 +1556,54 @@ async fn try_fetch_agy_usage(force_refresh: bool, allow_spawn: bool) -> Option<A
             *g = Some(AgyCacheState {
                 attempted_at_secs: now_s,
                 item: None,
+                auth_required: false,
             });
         }
         return None;
     };
 
-    let stdout_opt = tokio::task::spawn_blocking(move || {
-        run_hidden_cli_blocking(&agy_bin, &["usage", "--json"], Duration::from_secs(10))
+    let cli_out = tokio::task::spawn_blocking(move || {
+        run_hidden_cli_blocking(&agy_bin, &["usage", "--json"], Duration::from_secs(8))
     })
     .await
     .ok()
     .flatten();
 
-    let parsed = stdout_opt.and_then(|s| parse_agy_usage_json(&s, now_s as i64));
+    let (parsed, auth_req) = match cli_out {
+        Some(out) => {
+            let p = if out.ok && !out.stdout.trim().is_empty() {
+                parse_agy_usage_json(&out.stdout, now_s as i64)
+            } else {
+                None
+            };
+            let auth = p.is_none() && is_agy_auth_error(&out.stderr, &out.stdout);
+            if p.is_none() {
+                let reason = if out.timed_out {
+                    "timeout (8s)".to_string()
+                } else if auth {
+                    "belum login (auth required)".to_string()
+                } else {
+                    let s = out.stderr.trim();
+                    if s.is_empty() {
+                        "exit non-zero tanpa output JSON".to_string()
+                    } else {
+                        s.lines().next().unwrap_or(s).chars().take(120).collect()
+                    }
+                };
+                crate::backend::logfile::append(&format!("[ai_usage] agy usage skipped: {}", reason));
+            }
+            (p, auth)
+        }
+        None => (None, false),
+    };
+
     if let Ok(mut g) = agy_cache().lock() {
         // Preserve previous valid reading if a transient poll failed, while still applying backoff
         let kept = parsed.clone().or_else(|| g.as_ref().and_then(|c| c.item.clone()));
         *g = Some(AgyCacheState {
             attempted_at_secs: now_s,
             item: kept.clone(),
+            auth_required: auth_req && kept.is_none(),
         });
         return kept;
     }
@@ -1535,12 +1698,22 @@ pub async fn collect_ai_usage_with_options(
             inner_window: None,
         }
     } else {
+        let agy_auth_needed = gemini_local.has_agy
+            && agy_cache()
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| c.auth_required))
+                .unwrap_or(false);
         let outer = AiUsageWindow {
             label: "Daily".to_string(),
             used_pct: 0.0,
-            remaining_pct: 100.0,
-            ring_fill: 1.0,
-            reset_label: "Ready".to_string(),
+            remaining_pct: if agy_auth_needed { 0.0 } else { 100.0 },
+            ring_fill: if agy_auth_needed { 0.0 } else { 1.0 },
+            reset_label: if agy_auth_needed {
+                "Sign in".to_string()
+            } else {
+                "Ready".to_string()
+            },
         };
         AiLimitItem {
             id: "agy".to_string(),
@@ -1553,10 +1726,18 @@ pub async fn collect_ai_usage_with_options(
                 "Daily".to_string()
             },
             used_pct: 0.0,
-            ring_fill: 1.0,
-            center_text: "100%".to_string(),
-            reset_label: "Ready".to_string(),
-            detail: "Antigravity / Gemini terdeteksi · Belum ada request hari ini".to_string(),
+            ring_fill: outer.ring_fill,
+            center_text: if agy_auth_needed {
+                "Login".to_string()
+            } else {
+                "100%".to_string()
+            },
+            reset_label: outer.reset_label.clone(),
+            detail: if agy_auth_needed {
+                "Antigravity belum login · jalankan 'agy' di terminal untuk kuota live".to_string()
+            } else {
+                "Antigravity / Gemini terdeteksi · Belum ada request hari ini".to_string()
+            },
             installed: true,
             outer_window: Some(outer),
             inner_window: None,
@@ -1865,5 +2046,50 @@ mod tests {
         accumulate_claude_jsonl(&sample, now_utc, today, &mut seen, &mut acc);
         assert_eq!(acc.msgs_5h, 1);
         assert_eq!(acc.tokens_5h, 1500);
+    }
+
+    #[test]
+    fn agy_auth_error_and_prefixed_json_and_env_disables_updater() {
+        assert!(is_agy_auth_error(
+            "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.",
+            ""
+        ));
+        assert!(!is_agy_auth_error("", "{\"status\":\"SUCCESS\"}"));
+
+        let now_utc = Utc.with_ymd_and_hms(2026, 12, 4, 11, 0, 0).unwrap();
+        let noisy = format!(
+            "Warning: transient notice\n{}",
+            serde_json::json!({
+                "status": "SUCCESS",
+                "command": {
+                    "data": {
+                        "groups": [{
+                            "name": "Gemini Models",
+                            "buckets": [{
+                                "id": "gemini-5h",
+                                "window": "5h",
+                                "remaining_fraction": 0.75
+                            }]
+                        }]
+                    }
+                }
+            })
+        );
+        let item = parse_agy_usage_json(&noisy, now_utc.timestamp()).expect("extract JSON after warning");
+        assert_eq!(item.id, "agy");
+        assert!((item.ring_fill - 0.75).abs() < 0.01);
+
+        let env_pairs = build_hidden_cli_env_pairs();
+        assert!(env_pairs.iter().any(|(k, v)| k == "AGY_CLI_DISABLE_AUTO_UPDATE" && v == "true"));
+        assert!(env_pairs.iter().any(|(k, v)| k == "AGY_CLI_NONINTERACTIVE_HEADLESS" && v == "true"));
+        assert!(!env_pairs.iter().any(|(k, _)| k.eq_ignore_ascii_case("WT_SESSION")));
+
+        if let Some(agy) = find_binary_path(&["agy.exe"], Some(r"agy\bin\agy.exe")) {
+            let t0 = std::time::Instant::now();
+            let out = run_hidden_cli_blocking(&agy, &["usage", "--json"], Duration::from_secs(8))
+                .expect("hidden CLI should execute without failing spawn");
+            assert!(!out.timed_out, "agy usage --json should not hang");
+            assert!(t0.elapsed() < Duration::from_secs(8));
+        }
     }
 }

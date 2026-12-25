@@ -191,7 +191,7 @@ fn make_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
                     KEYBD_EVENT_FLAGS(0)
                 },
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: crate::backend::ui_auto::SELABAR_SYNTHETIC_INPUT_TAG,
             },
         },
     }

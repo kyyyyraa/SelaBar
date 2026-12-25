@@ -60,6 +60,8 @@ pub struct ConvoTabState {
     pub last_live_cmd: String,
     pub scroll_pending_bottom: bool,
     pub sessions_open: bool,
+    pub sessions_anim: f32,
+    pub sessions_vel: f32,
     pub sessions_scroll: ScrollState,
     pub next_run_id: u64,
     pub target_mode: ChatTargetMode,
@@ -74,6 +76,11 @@ pub struct ConvoTabState {
 }
 
 impl ConvoTabState {
+    pub fn is_animating(&self) -> bool {
+        let tgt = if self.sessions_open { 1.0 } else { 0.0 };
+        (tgt - self.sessions_anim).abs() > 0.005 || self.sessions_vel.abs() > 0.04
+    }
+
     pub fn apply_openbot_workspace(
         &mut self,
         agents: Vec<OpenBotAgentInfo>,
@@ -1403,8 +1410,21 @@ pub fn draw_conversation(
         }
     }
 
-    // Floating Target / Session Selector Dropdown (drawn last above scroll area & composer)
-    if state.sessions_open {
+    // Floating Target / Session Selector Dropdown with liquid spring morph out of `sess_btn_r`
+    {
+        let target = if state.sessions_open { 1.0f32 } else { 0.0f32 };
+        let dt = input.dt.clamp(0.001, 0.033);
+        let force = (target - state.sessions_anim) * 340.0;
+        let damp = state.sessions_vel * 24.0;
+        state.sessions_vel += (force - damp) * dt;
+        state.sessions_anim += state.sessions_vel * dt;
+        if (target - state.sessions_anim).abs() < 0.004 && state.sessions_vel.abs() < 0.03 {
+            state.sessions_anim = target;
+            state.sessions_vel = 0.0;
+        }
+    }
+
+    if state.sessions_anim > 0.015 {
         let show_ob = settings.openbot_enabled
             && (!state.ob_channels.is_empty() || !state.ob_agents.is_empty());
         let ob_rows = if show_ob {
@@ -1421,27 +1441,58 @@ pub fn draw_conversation(
             0
         };
         let total_rows = ob_rows + sessions.len();
-        let drop_h = (total_rows as f32 * 28.0 + 12.0).clamp(48.0, 198.0);
-        let drop_r = Rect::new(notch_rect.x + 16.0, notch_rect.y + 66.0, 292.0, drop_h);
-        if input.left_pressed
-            && !drop_r.contains(input.mouse_x, input.mouse_y)
+        let target_h = (total_rows as f32 * 28.0 + 12.0).clamp(48.0, 198.0);
+        let target_r = Rect::new(notch_rect.x + 16.0, notch_rect.y + 66.0, 292.0, target_h);
+
+        let morph = state.sessions_anim.clamp(0.0, 1.05);
+        let alpha = state.sessions_anim.clamp(0.0, 1.0);
+        // Liquid spring morph from `sess_btn_r` capsule into full session drawer
+        let cur_w = (sess_btn_r.w + (target_r.w - sess_btn_r.w) * morph).max(sess_btn_r.w);
+        let cur_h = (sess_btn_r.h + (target_r.h - sess_btn_r.h) * morph).max(sess_btn_r.h);
+        let cur_x = sess_btn_r.x + (target_r.x - sess_btn_r.x) * alpha;
+        let cur_y = sess_btn_r.y + 4.0 + (target_r.y - (sess_btn_r.y + 4.0)) * alpha;
+        let drop_r = Rect::new(cur_x, cur_y, cur_w, cur_h);
+        let drop_rad = 11.0 + 3.0 * alpha;
+
+        if state.sessions_open
+            && input.left_pressed
+            && !target_r.contains(input.mouse_x, input.mouse_y)
             && !sess_btn_r.contains(input.mouse_x, input.mouse_y)
         {
             state.sessions_open = false;
-            return;
         }
-        d2d.fill_rounded_rect(drop_r, 12.0, Color::rgb(18, 18, 22));
-        d2d.stroke_rounded_rect(drop_r, 12.0, 1.0, Color::white(0.16));
+
+        // Liquid glass surface + subtle top highlight
+        d2d.fill_rounded_rect(drop_r, drop_rad, Color::rgba(16, 17, 22, 0.96 * alpha));
+        let top_glint = Rect::new(drop_r.x + 8.0, drop_r.y + 1.0, (drop_r.w - 16.0).max(8.0), 14.0);
+        d2d.fill_linear_rounded_rect(
+            top_glint,
+            7.0,
+            (top_glint.x, top_glint.y),
+            (top_glint.x, top_glint.bottom()),
+            &[
+                (0.0, Color::white(0.11 * alpha)),
+                (1.0, Color::white(0.0)),
+            ],
+        );
+        d2d.stroke_rounded_rect(drop_r, drop_rad, 1.0, Color::white(0.18 * alpha));
 
         let inner_drop = drop_r.inset(6.0, 5.0);
         let content_h = (total_rows as f32) * 28.0;
         state
             .sessions_scroll
             .update_bounds(inner_drop.h, content_h, input);
-        state.sessions_scroll.handle_wheel(inner_drop, false, input);
+        if state.sessions_open {
+            state.sessions_scroll.handle_wheel(inner_drop, false, input);
+        }
 
+        let pushed_op = if alpha < 0.99 {
+            d2d.push_opacity_layer(drop_r, alpha)
+        } else {
+            false
+        };
         d2d.push_clip_rect(inner_drop);
-        let mut cy = inner_drop.y - state.sessions_scroll.offset;
+        let mut cy = inner_drop.y - state.sessions_scroll.offset - (1.0 - alpha) * 10.0;
 
         if show_ob {
             if !state.ob_channels.is_empty() {
@@ -1734,6 +1785,11 @@ pub fn draw_conversation(
             }
         }
         d2d.pop_clip_rect();
-        state.sessions_scroll.draw_v_bar(d2d, inner_drop, input);
+        if pushed_op {
+            d2d.pop_layer();
+        }
+        if state.sessions_open && alpha > 0.7 {
+            state.sessions_scroll.draw_v_bar(d2d, inner_drop, input);
+        }
     }
 }

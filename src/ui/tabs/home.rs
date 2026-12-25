@@ -1425,7 +1425,13 @@ fn draw_music_card(
     );
     d2d.pop_layer();
 
-    let art_r = Rect::new(rect.x + 14.0, rect.y + 22.0, 92.0, 92.0);
+    let art_size = (rect.h - 24.0).clamp(96.0, 114.0);
+    let art_r = Rect::new(
+        rect.x + 12.0,
+        rect.y + (rect.h - art_size) * 0.5,
+        art_size,
+        art_size,
+    );
     let art_hit = hits.register(
         "home_art",
         art_r,
@@ -1435,11 +1441,24 @@ fn draw_music_card(
     );
     if let Some(thumb) = m.thumbnail_bytes.as_deref().filter(|b| !b.is_empty()) {
         let key = format!("smtc:{}:{}:{}", m.artist, m.album, thumb.len());
-        d2d.draw_image_bytes(&key, thumb, art_r, 16.0, 1.0, true);
+        d2d.draw_image_bytes(&key, thumb, art_r, 20.0, 1.0, true);
     } else {
-        d2d.fill_rounded_rect(art_r, 16.0, Color::white(0.08));
-        d2d.draw_icon(IconId::Music, art_r.inset(28.0, 28.0), Color::white(0.65), 1.8, 1.0);
+        d2d.fill_rounded_rect(art_r, 20.0, Color::white(0.08));
+        d2d.draw_icon(IconId::Music, art_r.inset(32.0, 32.0), Color::white(0.65), 1.8, 1.0);
     }
+    d2d.stroke_rounded_rect(
+        art_r,
+        20.0,
+        1.0,
+        Color::white(if art_hit.hovered { 0.24 } else { 0.08 }),
+    );
+    crate::ui::tabs::music::draw_media_source_badge(
+        d2d,
+        art_r.right() - 5.0,
+        art_r.bottom() - 5.0,
+        12.5,
+        &m.source_service,
+    );
     if art_hit.clicked {
         act.switch_tab = Some(ActiveTab::Music);
     }
