@@ -32,9 +32,9 @@
 
 ---
 
-## Launch Film — SelaBar v0.3.0
+## Launch Film — SelaBar v0.4.1
 
-https://github.com/user-attachments/assets/525fea7c-55de-41cc-aa0b-54871dbd77cb
+https://github.com/user-attachments/assets/88129ae1-26b4-4112-bb5a-5efd43bc534c
 
 <p align="center">
   <a href="https://github.com/kyyyyraa/SelaBar/releases/latest"><strong>⬇ Download SelaBar v0.4.1</strong></a> &nbsp;•&nbsp;

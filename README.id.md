@@ -32,9 +32,9 @@
 
 ---
 
-## Video Peluncuran SelaBar v0.3.0
+## Video Peluncuran SelaBar v0.4.1
 
-https://github.com/user-attachments/assets/525fea7c-55de-41cc-aa0b-54871dbd77cb
+https://github.com/user-attachments/assets/49cb3445-0cde-4007-9b5c-757abb1a69f5
 
 <p align="center">
   <a href="https://github.com/kyyyyraa/SelaBar/releases/latest"><strong>⬇ Unduh SelaBar v0.4.1</strong></a> &nbsp;•&nbsp;
