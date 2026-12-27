@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/preview/hero-desktop.png" alt="SelaBar v0.3.0 Dynamic Island & AI Companion on Windows Desktop" width="860" />
+  <img src="assets/preview/hero-desktop.png" alt="SelaBar v0.4.1 Real UI — Dynamic Island & AI Companion on Windows" width="860" />
 </p>
 
 ---
@@ -50,19 +50,19 @@ https://github.com/user-attachments/assets/525fea7c-55de-41cc-aa0b-54871dbd77cb
 
 **SelaBar** is a lightweight (~14 MB), native Windows Dynamic Island & Dynamic Notch overlay with zero WebView overhead. Forked and evolved from [**DeskNotch**](https://github.com/yashsrivasta7a/deskNotch) by **Bruh Labs** (`yashsrivasta7a`), SelaBar is built purely with **Rust, Direct2D, and Win32 API** to deliver a local/cloud voice, text, and screen AI assistant, real-time synced music lyrics, smart interactive notifications, a drag-and-drop file shelf, calendar reminders, and 1-click meeting joins directly at the top edge of your screen.
 
-## Feature Showcase (v0.3.0 UI)
+## Feature Showcase (Real v0.4.1 UI)
 
-| Home Glance & Hover Tab Dock | Closed Dynamic Island + Live Lyrics |
+| Home Glance & AI Quota | Closed Dynamic Island + Detached Focus |
 | :---: | :---: |
-| <img src="assets/preview/home-glance.png" alt="Dynamic Island Home Glance with Hover Tab Dock" width="420" /> | <img src="assets/preview/closed-lyrics.png" alt="Closed Dynamic Island Idle & Real-Time Lyrics" width="420" /> |
-| **Music & Synced Lyrics** | **New Mode Ask: Instant Math, Spotlight & AI** |
-| <img src="assets/preview/music-lyrics.png" alt="Music Player & Real-Time Synced Lyrics" width="420" /> | <img src="assets/preview/ask-ai.png" alt="Minimalist Mode Ask with Instant Math, Spotlight Launcher & AI Actions" width="420" /> |
-| **Calendar & Smart Meeting Join** | **Clipboard, Files Shelf & Focus Timer** |
-| <img src="assets/preview/calendar.png" alt="Calendar & 1-Click Smart Meeting Join for Meet, Teams, and Zoom" width="420" /> | <img src="assets/preview/extras-shelf-focus.png" alt="Clipboard, Files Shelf & Pomodoro Focus Desk" width="420" /> |
+| <img src="assets/preview/home-glance.png" alt="Real SelaBar v0.4.1 Home Glance with weather, music badge and AGY quota" width="420" /> | <img src="assets/preview/closed-lyrics.png" alt="Real SelaBar v0.4.1 Closed Dynamic Island with detached Focus orb" width="420" /> |
+| **Music Compact & Full-Bleed HD Lyrics** | **Mode Ask: Instant Calculator & Direct Translate** |
+| <img src="assets/preview/music-lyrics.png" alt="Real SelaBar v0.4.1 Music Compact and Full-Bleed HD Lyrics" width="420" /> | <img src="assets/preview/ask-ai.png" alt="Real SelaBar v0.4.1 Mode Ask Calculator and 2-Pane Translate" width="420" /> |
+| **Teleprompter + Voice Mode Pill** | **LAN QR Phone Share** |
+| <img src="assets/preview/teleprompter.png" alt="Real SelaBar v0.4.1 Teleprompter with floating control pill" width="420" /> | <img src="assets/preview/phone-share.png" alt="Real SelaBar v0.4.1 Phone Share LAN QR" width="420" /> |
 
 <p align="center">
-  <strong>Live Voice AI (<code>Ctrl+Alt+V</code>) &amp; Silent Screen AI (<code>Ctrl+Alt+Z</code>)</strong><br />
-  <img src="assets/preview/voice-ai.png" alt="Live Voice AI Whisper & Silent Fullscreen Screen AI" width="520" />
+  <strong>Live Voice AI (<code>Ctrl+Alt+V</code>) &amp; Dive Mode</strong><br />
+  <img src="assets/preview/voice-ai.png" alt="Real SelaBar v0.4.1 Live Voice AI Listening Bar" width="520" />
 </p>
 
 ## Key Features

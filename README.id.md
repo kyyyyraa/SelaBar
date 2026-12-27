@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/preview/hero-desktop.png" alt="SelaBar v0.3.0 Dynamic Island & AI Companion di Desktop Windows" width="860" />
+  <img src="assets/preview/hero-desktop.png" alt="SelaBar v0.4.1 UI Asli — Dynamic Island & AI Companion di Windows" width="860" />
 </p>
 
 ---
@@ -50,19 +50,19 @@ https://github.com/user-attachments/assets/525fea7c-55de-41cc-aa0b-54871dbd77cb
 
 **SelaBar** adalah aplikasi Dynamic Island & Dynamic Notch native Windows yang ringan (~14 MB), responsif, dan bebas WebView. Proyek ini merupakan *fork* dan pengembangan lanjutan dari [**DeskNotch**](https://github.com/yashsrivasta7a/deskNotch) oleh **Bruh Labs** (`yashsrivasta7a`). Dibangun dengan Rust, Direct2D, dan Win32 API untuk menghadirkan asisten AI suara/teks/layar, kontrol musik dengan lirik *real-time*, notifikasi pintar, rak file cepat, kalender Indonesia, serta pengingat rapat 1-klik langsung di tepi layar.
 
-## Cuplikan Fitur Unggulan (UI Baru v0.3.0)
+## Cuplikan Fitur (UI Asli v0.4.1)
 
-| Home Glance & Hover Tab Dock | Closed Dynamic Island + Lirik Real-Time |
+| Home Glance & Kuota AI | Closed Dynamic Island + Focus Terpisah |
 | :---: | :---: |
-| <img src="assets/preview/home-glance.png" alt="Dynamic Island Home Glance dengan Hover Tab Dock" width="420" /> | <img src="assets/preview/closed-lyrics.png" alt="Closed Dynamic Island Idle & Lirik Real-Time" width="420" /> |
-| **Music & Synced Lyrics** | **New Mode Ask: Kalkulator, Spotlight & AI** |
-| <img src="assets/preview/music-lyrics.png" alt="Music Player & Lirik Tersinkronisasi Real-Time" width="420" /> | <img src="assets/preview/ask-ai.png" alt="Mode Ask Minimalis Baru dengan Kalkulator, Spotlight & AI" width="420" /> |
-| **Calendar Indonesia & Smart Meeting Join** | **Clipboard, Files Shelf & Focus Timer** |
-| <img src="assets/preview/calendar.png" alt="Kalender Indonesia & Smart Meeting Join Google Meet, Teams, Zoom" width="420" /> | <img src="assets/preview/extras-shelf-focus.png" alt="Clipboard, Files Shelf & Pomodoro Focus Desk" width="420" /> |
+| <img src="assets/preview/home-glance.png" alt="UI asli SelaBar v0.4.1 Home Glance dengan cuaca, badge musik dan kuota AGY" width="420" /> | <img src="assets/preview/closed-lyrics.png" alt="UI asli SelaBar v0.4.1 Closed Dynamic Island dengan orb Focus terpisah" width="420" /> |
+| **Musik Ringkas & Sampul Full-Bleed HD** | **Mode Ask: Kalkulator Instan & Translate 2 Kolom** |
+| <img src="assets/preview/music-lyrics.png" alt="UI asli SelaBar v0.4.1 Musik Ringkas dan Full-Bleed HD Lirik" width="420" /> | <img src="assets/preview/ask-ai.png" alt="UI asli SelaBar v0.4.1 Mode Ask Kalkulator dan Translate 2 Kolom" width="420" /> |
+| **Teleprompter + Pil Mode Suara** | **Phone Share QR LAN** |
+| <img src="assets/preview/teleprompter.png" alt="UI asli SelaBar v0.4.1 Teleprompter dengan pil kontrol bawah" width="420" /> | <img src="assets/preview/phone-share.png" alt="UI asli SelaBar v0.4.1 Phone Share QR LAN" width="420" /> |
 
 <p align="center">
-  <strong>Live Voice AI (<code>Ctrl+Alt+V</code>) &amp; Silent Screen AI (<code>Ctrl+Alt+Z</code>)</strong><br />
-  <img src="assets/preview/voice-ai.png" alt="Live Voice AI Whisper & Silent Fullscreen Screen AI" width="520" />
+  <strong>Live Voice AI (<code>Ctrl+Alt+V</code>) &amp; Dive Mode</strong><br />
+  <img src="assets/preview/voice-ai.png" alt="UI asli SelaBar v0.4.1 Live Voice Listening Bar" width="520" />
 </p>
 
 ## Fitur Utama
