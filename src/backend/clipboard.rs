@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -22,6 +22,95 @@ const MAX_DIB_BYTES: usize = 8 * 1024 * 1024;
 /// Stores `GetClipboardSequenceNumber() as u64 + 1` for self-initiated copies
 /// that should be ignored by `ClipboardWatcher`.
 static SELF_COPY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// `kind` of a clipboard entry that looks like a password or an API key.
+pub const KIND_SECRET: &str = "secret";
+
+fn registered_format(name: &str) -> u32 {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
+}
+
+/// Password managers mark what they copy with these formats so that clipboard tools skip it.
+/// See "Cloud Clipboard and Clipboard History Formats" in the Win32 documentation.
+pub(crate) fn owner_forbids_recording() -> bool {
+    let present = |name: &str| unsafe { IsClipboardFormatAvailable(registered_format(name)) != 0 };
+    if present("ExcludeClipboardContentFromMonitorProcessing") || present("Clipboard Viewer Ignore") {
+        return true;
+    }
+    if !present("CanIncludeInClipboardHistory") {
+        return false;
+    }
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        let handle = GetClipboardData(registered_format("CanIncludeInClipboardHistory"));
+        let mut forbidden = false;
+        if !handle.is_null() && GlobalSize(handle as HGLOBAL) >= 4 {
+            let ptr = GlobalLock(handle as HGLOBAL) as *const u32;
+            if !ptr.is_null() {
+                forbidden = ptr.read_unaligned() == 0;
+                GlobalUnlock(handle as HGLOBAL);
+            }
+        }
+        CloseClipboard();
+        forbidden
+    }
+}
+
+/// Guesses whether copied text is a password or key. Wrong guesses only hide the preview, so the
+/// rules lean towards leaving ordinary text, links, paths and code readable.
+pub fn looks_like_secret(text: &str) -> bool {
+    let t = text.trim();
+    let len = t.chars().count();
+    if !(8..=512).contains(&len) || t.contains(char::is_whitespace) {
+        return false;
+    }
+    const KEY_PREFIXES: &[&str] = &[
+        "sk-", "sk_live_", "sk_test_", "rk_live_", "ghp_", "gho_", "ghs_", "github_pat_",
+        "glpat-", "xoxb-", "xoxp-", "AIza", "AKIA", "ya29.", "GOCSPX-", "hf_", "eyJ",
+    ];
+    if len >= 16 && KEY_PREFIXES.iter().any(|p| t.starts_with(p)) {
+        return true;
+    }
+    let looks_like_code = ["://", "()", "::", "->", "=>", "</", "&&", "||", "+=", "=="]
+        .iter()
+        .any(|p| t.contains(p))
+        || t.ends_with([';', ',', '{', '}', ')', ':'])
+        || t.contains('\\')
+        || t.matches('/').count() >= 2;
+    let looks_like_email = t.split_once('@').is_some_and(|(user, host)| {
+        !user.is_empty() && host.contains('.') && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    });
+    let looks_like_file = t.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && (2..=5).contains(&ext.len())
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+            && stem.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '(' | ')'))
+    });
+    if len > 64 || looks_like_code || looks_like_email || looks_like_file {
+        return false;
+    }
+    let has = |f: fn(char) -> bool| t.chars().any(f);
+    let digits = has(|c| c.is_ascii_digit());
+    let symbols = has(|c| c.is_ascii_punctuation() && !matches!(c, '-' | '_' | '.'));
+    let mixed_case = has(char::is_lowercase) && has(char::is_uppercase);
+    let letters = has(char::is_alphabetic);
+    // Digits followed by letters several times over is how generated passwords look; names such
+    // as `HelloWorld2` or `iPhone15` switch only once.
+    let kind = |c: char| if c.is_ascii_digit() { 0 } else if c.is_alphabetic() { 1 } else { 2 };
+    let chars: Vec<char> = t.chars().collect();
+    let switches = chars.windows(2).filter(|w| kind(w[0]) != kind(w[1])).count();
+    (letters && digits && symbols) || (mixed_case && digits && len >= 10 && switches >= 4)
+}
+
+/// First two characters and the length, enough to tell saved passwords apart.
+pub fn mask_secret(text: &str) -> String {
+    let t = text.trim();
+    let head: String = t.chars().take(2).collect();
+    format!("{}{} ({})", head, "•".repeat(8), t.chars().count())
+}
 
 pub struct ClipboardWatcher {
     running: Arc<AtomicBool>,
@@ -74,6 +163,10 @@ impl ClipboardWatcher {
                     continue;
                 }
 
+                if owner_forbids_recording() {
+                    continue;
+                }
+
                 let text = read_clipboard_text().unwrap_or_default();
                 let image = read_clipboard_image();
 
@@ -116,6 +209,8 @@ impl ClipboardWatcher {
                     "image"
                 } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
                     "link"
+                } else if looks_like_secret(trimmed) {
+                    KIND_SECRET
                 } else {
                     "text"
                 };
@@ -259,7 +354,25 @@ fn fnv1a64(data: &[u8]) -> u64 {
     hash
 }
 
-fn copy_text_impl(text: &str, suppress_watcher: bool) -> bool {
+/// Puts a DWORD on the open clipboard under a registered format name.
+unsafe fn set_dword_format(name: &str, value: u32) {
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, 4);
+    if hmem.is_null() {
+        return;
+    }
+    let dst = GlobalLock(hmem) as *mut u32;
+    if dst.is_null() {
+        GlobalFree(hmem);
+        return;
+    }
+    dst.write_unaligned(value);
+    GlobalUnlock(hmem);
+    if SetClipboardData(registered_format(name), hmem as HANDLE).is_null() {
+        GlobalFree(hmem);
+    }
+}
+
+fn copy_text_impl(text: &str, suppress_watcher: bool, secret: bool) -> bool {
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
             return false;
@@ -286,6 +399,12 @@ fn copy_text_impl(text: &str, suppress_watcher: bool) -> bool {
                 GlobalFree(hmem);
                 return false;
             }
+            if secret {
+                // Keeps it out of Win+V history, cloud sync and other clipboard tools.
+                set_dword_format("ExcludeClipboardContentFromMonitorProcessing", 1);
+                set_dword_format("CanIncludeInClipboardHistory", 0);
+                set_dword_format("CanUploadToCloudClipboard", 0);
+            }
             if suppress_watcher {
                 let seq = GetClipboardSequenceNumber();
                 SELF_COPY_SEQ.store(seq as u64 + 1, Ordering::SeqCst);
@@ -298,11 +417,16 @@ fn copy_text_impl(text: &str, suppress_watcher: bool) -> bool {
 }
 
 pub fn copy_text(text: &str) -> bool {
-    copy_text_impl(text, false)
+    copy_text_impl(text, false, false)
 }
 
 pub fn copy_text_silent(text: &str) -> bool {
-    copy_text_impl(text, true)
+    copy_text_impl(text, true, false)
+}
+
+/// Copies a password without letting other clipboard tools record it.
+pub fn copy_secret_silent(text: &str) -> bool {
+    copy_text_impl(text, true, true)
 }
 
 fn copy_image_bmp_impl(bmp_bytes: &[u8], suppress_watcher: bool) -> bool {
@@ -527,7 +651,26 @@ pub fn data_url_to_dib(data_url: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_image_ext;
+    use super::*;
+
+    #[test]
+    fn passwords_and_keys_are_recognised_but_ordinary_text_is_not() {
+        for s in [
+            "Xk9#mP2$vL7q", "kucing123!", "P@ssw0rd2024", "aB3dE5fG7hJ9",
+            "sk-proj-abcdefghijklmnop", "ghp_16C7e42F292c6912E7710c838347Ae178B4a",
+        ] {
+            assert!(looks_like_secret(s), "should be hidden: {s}");
+        }
+        for s in [
+            "halo apa kabar", "https://example.com/a?b=1&c=D2", "budi.2024@gmail.com", "HelloWorld2",
+            "iPhone15ProMax", "C:\\Users\\Asus\\Foto1.png", "laporan_final(2).docx", "081234567890",
+            "2026-12-29", "v0.4.1", "foo.bar(Baz1);", "std::fs::write2", "#3B82F6", "pendek1",
+            "550e8400-e29b-41d4-a716-446655440000", "src/ui/tabs/files2.rs", "SelaBar-v0.4.1-Setup.exe",
+        ] {
+            assert!(!looks_like_secret(s), "should stay readable: {s}");
+        }
+        assert_eq!(mask_secret("Xk9#mP2$vL7q"), "Xk•••••••• (12)");
+    }
 
     #[test]
     fn detects_image_vs_document_extensions() {

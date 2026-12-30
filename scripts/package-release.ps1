@@ -2,7 +2,7 @@
     [switch]$IncludeWhisper,
     [switch]$SkipBuild,
     [switch]$Offline,
-    [string]$Version = "0.4.1"
+    [string]$Version = "0.4.2"
 )
 
 $ErrorActionPreference = "Stop"
@@ -68,6 +68,17 @@ if ($LASTEXITCODE -ne 0) {
 $SetupSrc = Join-Path $Root "target\release\SelaBar-Setup.exe"
 $SetupDist = Join-Path $Dist "SelaBar-v$Version-Setup.exe"
 Copy-Item -Path $SetupSrc -Destination $SetupDist -Force
+
+# SelaBar only installs updates that carry this signature (see examples\sign_release.rs).
+Write-Host "==> Signing SelaBar-v$Version-Setup.exe..." -ForegroundColor Cyan
+if ($Offline) {
+    cargo run --quiet --offline --example sign_release -- sign $Version $SetupDist
+} else {
+    cargo run --quiet --example sign_release -- sign $Version $SetupDist
+}
+if ($LASTEXITCODE -ne 0) {
+    throw "Installer gagal ditandatangani. Tanpa file .sig, update otomatis akan menolak rilis ini."
+}
 
 $InstallNotePath = Join-Path $Dist "README-INSTALL.txt"
 $InstallNote = @"

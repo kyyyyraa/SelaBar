@@ -154,8 +154,10 @@ impl BridgeServerController {
 
 pub(crate) async fn serve_loop(listener: TcpListener, svc: BackendServices) {
     loop {
+        // One failed accept must not end the bridge while Settings still shows it as running.
         let Ok((stream, _peer)) = listener.accept().await else {
-            break;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
         };
         let svc_c = svc.clone();
         tokio::spawn(async move {

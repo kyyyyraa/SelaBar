@@ -2,6 +2,73 @@ use crate::backend::clipboard;
 use crate::ui::d2d::{Color, D2dEngine, Rect, TextAlign, TextStyle};
 use crate::ui::icons::IconId;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static OS_ANIM_CACHED_VAL: AtomicBool = AtomicBool::new(true);
+static OS_ANIM_CACHED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns whether Windows client-area animations are enabled (`SPI_GETCLIENTAREAANIMATION`),
+/// cached for 5 seconds to avoid per-frame Win32 syscalls.
+pub fn os_animations_enabled() -> bool {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = OS_ANIM_CACHED_MS.load(Ordering::Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < 5_000 {
+        return OS_ANIM_CACHED_VAL.load(Ordering::Relaxed);
+    }
+    let mut enabled: i32 = 1;
+    let ok = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+            windows_sys::Win32::UI::WindowsAndMessaging::SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        )
+    };
+    let res = if ok != 0 { enabled != 0 } else { true };
+    OS_ANIM_CACHED_VAL.store(res, Ordering::Relaxed);
+    OS_ANIM_CACHED_MS.store(now_ms.max(1), Ordering::Relaxed);
+    res
+}
+
+/// Scales a rectangle around its center point.
+#[inline]
+pub fn scale_rect_center(r: Rect, scale: f32) -> Rect {
+    if (scale - 1.0).abs() < 0.0005 {
+        return r;
+    }
+    let nw = r.w * scale;
+    let nh = r.h * scale;
+    Rect::new(r.center_x() - nw * 0.5, r.center_y() - nh * 0.5, nw, nh)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LiquidSlide {
+    pub pos: f32,
+    pub vel: f32,
+    pub target: f32,
+    /// Frame that last drew this widget; one that is no longer drawn never keeps the window animating.
+    seen: u32,
+}
+
+/// Critically damped spring, solved exactly: stable at any frame rate and it never overshoots.
+fn spring_to(pos: f32, vel: f32, target: f32, dt: f32) -> (f32, f32) {
+    const OMEGA: f32 = 34.0;
+    let x = pos - target;
+    let b = vel + OMEGA * x;
+    let decay = (-OMEGA * dt).exp();
+    (target + (x + b * dt) * decay, (vel - OMEGA * b * dt) * decay)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BtnMotion {
+    hover: f32,
+    press: f32,
+    seen: u32,
+}
 
 pub const VK_BACK: u32 = 0x08;
 pub const VK_TAB: u32 = 0x09;
@@ -93,7 +160,14 @@ pub struct HitRegistry {
     curr_hits: Vec<HitEntry>,
     shell_rects: Vec<Rect>,
     clip_stack: Vec<Rect>,
-    switch_anim: std::collections::HashMap<String, f32>,
+    switch_anim: std::collections::HashMap<String, (f32, u32)>,
+    frame_no: u32,
+    segmented_anim: std::collections::HashMap<String, LiquidSlide>,
+    liquid_px_anim: std::collections::HashMap<String, LiquidSlide>,
+    btn_anim: std::collections::HashMap<String, BtnMotion>,
+    copy_ok_until: std::collections::HashMap<String, u64>,
+    /// Optional test/preview override for OS animation setting (`None` = query Windows).
+    pub animations_override: Option<bool>,
     pub hovered_id: Option<String>,
     pub pressed_id: Option<String>,
     pub focused_input: Option<String>,
@@ -110,6 +184,12 @@ impl HitRegistry {
             shell_rects: Vec::new(),
             clip_stack: Vec::new(),
             switch_anim: std::collections::HashMap::new(),
+            frame_no: 0,
+            segmented_anim: std::collections::HashMap::new(),
+            liquid_px_anim: std::collections::HashMap::new(),
+            btn_anim: std::collections::HashMap::new(),
+            copy_ok_until: std::collections::HashMap::new(),
+            animations_override: None,
             hovered_id: None,
             pressed_id: None,
             focused_input: None,
@@ -119,7 +199,12 @@ impl HitRegistry {
         }
     }
 
+    pub fn animations_enabled(&self) -> bool {
+        self.animations_override.unwrap_or_else(os_animations_enabled)
+    }
+
     pub fn begin(&mut self, input: &UiInput) {
+        self.frame_no = self.frame_no.wrapping_add(1);
         self.curr_hits.clear();
         self.shell_rects.clear();
         self.clip_stack.clear();
@@ -197,16 +282,177 @@ impl HitRegistry {
 
     pub fn get_switch_pos(&mut self, id: &str, checked: bool) -> f32 {
         let target = if checked { 1.0f32 } else { 0.0f32 };
-        let entry = self.switch_anim.entry(id.to_string()).or_insert(target);
-        *entry += (target - *entry) * 0.28;
-        if (*entry - target).abs() < 0.004 {
-            *entry = target;
+        let now = self.frame_no;
+        if !self.animations_enabled() {
+            self.switch_anim.insert(id.to_string(), (target, now));
+            return target;
         }
-        *entry
+        let entry = self.switch_anim.entry(id.to_string()).or_insert((target, now));
+        if now.wrapping_sub(entry.1) > 1 {
+            entry.0 = target;
+        }
+        entry.1 = now;
+        entry.0 += (target - entry.0) * 0.28;
+        if (entry.0 - target).abs() < 0.004 {
+            entry.0 = target;
+        }
+        entry.0
     }
 
     pub fn any_switch_animating(&self) -> bool {
-        self.switch_anim.values().any(|&p| p > 0.005 && p < 0.995)
+        self.switch_anim
+            .values()
+            .any(|&(p, seen)| seen == self.frame_no && p > 0.005 && p < 0.995)
+    }
+
+    /// Advances a liquid index-space sliding pill (used by `draw_segmented`, sub-tabs, and tutorial dots).
+    /// Snaps immediately on first appearance or when OS animations are disabled; smoothly retargets on rapid clicks.
+    /// Returns `(current_pos, signed_stretch_ratio)` where `signed_stretch_ratio` is in `-0.28..=0.28`.
+    pub fn step_segmented(&mut self, id: &str, target: f32, dt: f32) -> (f32, f32) {
+        let anim_on = self.animations_enabled();
+        let now = self.frame_no;
+        let entry = self
+            .segmented_anim
+            .entry(id.to_string())
+            .or_insert(LiquidSlide {
+                pos: target,
+                vel: 0.0,
+                target,
+                seen: now,
+            });
+        let reopened = now.wrapping_sub(entry.seen) > 1;
+        entry.seen = now;
+        entry.target = target;
+        if !anim_on || reopened {
+            entry.pos = target;
+            entry.vel = 0.0;
+            return (target, 0.0);
+        }
+        (entry.pos, entry.vel) = spring_to(entry.pos, entry.vel, target, dt.clamp(0.001, 0.05));
+        if (target - entry.pos).abs() < 0.005 && entry.vel.abs() < 0.12 {
+            entry.pos = target;
+            entry.vel = 0.0;
+        }
+        let stretch = (entry.vel / 28.0).clamp(-0.28, 0.28);
+        (entry.pos, stretch)
+    }
+
+    /// Directly seeds a segmented pill state (used by motion-frame previews and tests).
+    pub fn seed_segmented_state(&mut self, id: &str, pos: f32, vel: f32, target: f32) {
+        let seen = self.frame_no;
+        self.segmented_anim.insert(
+            id.to_string(),
+            LiquidSlide { pos, vel, target, seen },
+        );
+    }
+
+    /// Advances a liquid pixel-space indicator (used by notch top bar and island bottom dock).
+    /// Snaps on first open, huge layout jump (>260px), or when OS animations are disabled.
+    /// Returns `(current_x, signed_stretch_px)`.
+    pub fn step_liquid_px(&mut self, id: &str, target_px: f32, dt: f32) -> (f32, f32) {
+        let anim_on = self.animations_enabled();
+        let now = self.frame_no;
+        let entry = self
+            .liquid_px_anim
+            .entry(id.to_string())
+            .or_insert(LiquidSlide {
+                pos: target_px,
+                vel: 0.0,
+                target: target_px,
+                seen: now,
+            });
+        let reopened = now.wrapping_sub(entry.seen) > 1;
+        entry.seen = now;
+        entry.target = target_px;
+        if !anim_on || reopened || (target_px - entry.pos).abs() > 260.0 {
+            entry.pos = target_px;
+            entry.vel = 0.0;
+            return (target_px, 0.0);
+        }
+        (entry.pos, entry.vel) = spring_to(entry.pos, entry.vel, target_px, dt.clamp(0.001, 0.05));
+        if (target_px - entry.pos).abs() < 0.25 && entry.vel.abs() < 6.0 {
+            entry.pos = target_px;
+            entry.vel = 0.0;
+        }
+        let stretch_px = (entry.vel / 140.0).clamp(-7.5, 7.5);
+        (entry.pos, stretch_px)
+    }
+
+    /// Advances smooth hover (`0..1`) and press (`0..1`, maps to `0.97` scale) micro-motion for a button.
+    pub fn step_btn_motion(&mut self, id: &str, hovered: bool, down: bool, dt: f32) -> (f32, f32) {
+        let ht = if hovered { 1.0f32 } else { 0.0f32 };
+        let pt = if down { 1.0f32 } else { 0.0f32 };
+        let anim_on = self.animations_enabled();
+        let now = self.frame_no;
+        let entry = self
+            .btn_anim
+            .entry(id.to_string())
+            .or_insert(BtnMotion { hover: ht, press: pt, seen: now });
+        let reopened = now.wrapping_sub(entry.seen) > 1;
+        entry.seen = now;
+        if !anim_on || reopened {
+            entry.hover = ht;
+            entry.press = pt;
+            return (ht, pt);
+        }
+        let dt = dt.clamp(0.001, 0.05);
+        let kh = (1.0 - (-18.0 * dt).exp()).clamp(0.08, 1.0);
+        let kp = (1.0 - (-26.0 * dt).exp()).clamp(0.12, 1.0);
+        entry.hover += (ht - entry.hover) * kh;
+        entry.press += (pt - entry.press) * kp;
+        if (ht - entry.hover).abs() < 0.005 {
+            entry.hover = ht;
+        }
+        if (pt - entry.press).abs() < 0.005 {
+            entry.press = pt;
+        }
+        (entry.hover, entry.press)
+    }
+
+    pub fn mark_copied(&mut self, id: &str, now_ms: u64) {
+        self.copy_ok_until
+            .insert(id.to_string(), now_ms.saturating_add(1_200));
+    }
+
+    pub fn is_copied(&self, id: &str, now_ms: u64) -> bool {
+        self.copy_ok_until
+            .get(id)
+            .map(|&until| now_ms < until)
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` only while any switch, liquid segmented pill, indicator, button hover/press,
+    /// or copy-check badge is actively transitioning. Returns `false` when completely idle.
+    pub fn any_widget_animating(&self, now_ms: u64) -> bool {
+        self.any_switch_animating()
+            || self
+                .segmented_anim
+                .values()
+                .any(|s| s.seen == self.frame_no && (s.pos != s.target || s.vel != 0.0))
+            || self
+                .liquid_px_anim
+                .values()
+                .any(|s| s.seen == self.frame_no && (s.pos != s.target || s.vel != 0.0))
+            || self.btn_anim.values().any(|b| {
+                b.seen == self.frame_no
+                    && ((b.hover > 0.004 && b.hover < 0.996) || (b.press > 0.004 && b.press < 0.996))
+            })
+            || self.copy_ok_until.values().any(|&until| now_ms < until)
+    }
+
+    /// Returns `true` when the cursor is hovering a tooltipped widget whose tooltip delay hasn't elapsed yet.
+    pub fn has_pending_tooltip(&self, now_ms: u64) -> bool {
+        let Some(id) = self.hovered_id.as_deref() else {
+            return false;
+        };
+        let has_tip = self
+            .prev_hits
+            .iter()
+            .rev()
+            .find(|h| h.id == id)
+            .map(|h| h.tooltip.is_some())
+            .unwrap_or(false);
+        has_tip && now_ms.saturating_sub(self.hover_start_ms) < 490
     }
 
     pub fn register(
@@ -1468,7 +1714,8 @@ pub fn draw_switch(
     h.clicked
 }
 
-/// Draws a Tauri-style rounded-9 segmented pill group and returns the clicked option index.
+/// Draws a Tauri-style rounded-9 segmented pill group with liquid sliding & directional stretch.
+/// Snaps immediately on first appearance and when Windows disables animations.
 pub fn draw_segmented(
     d2d: &mut D2dEngine,
     hits: &mut HitRegistry,
@@ -1487,51 +1734,89 @@ pub fn draw_segmented(
     let inner_w = (rect.w - pad * 2.0).max(20.0);
     let cell_w = inner_w / options.len() as f32;
     let cell_h = (rect.h - pad * 2.0).max(16.0);
+
+    let active_idx = options
+        .iter()
+        .position(|(id, _)| *id == active_id)
+        .unwrap_or(0);
+    let (slide_pos, signed_stretch) = hits.step_segmented(prefix, active_idx as f32, input.dt);
+
+    // Register all cell hits first so hover pills render cleanly beneath the liquid active pill
+    let mut cell_hits: Vec<HitResult> = Vec::with_capacity(options.len());
     let mut chosen = None;
-    for (i, (id, lbl)) in options.iter().enumerate() {
+    for (i, (id, _)) in options.iter().enumerate() {
         let cr = Rect::new(rect.x + pad + i as f32 * cell_w, rect.y + pad, cell_w, cell_h);
         let is_act = *id == active_id;
         let is_dis = disabled_id == Some(*id);
+        let hit_id = format!("{}_{}", prefix, id);
         let h = hits.register(
-            format!("{}_{}", prefix, id),
+            hit_id.clone(),
             cr,
             if is_dis { CursorKind::Arrow } else { CursorKind::Pointer },
             None,
             input,
         );
-        if is_act {
-            d2d.fill_rounded_rect(cr, 7.0, Color::white(0.16));
-        } else if h.hovered && !is_dis {
-            d2d.fill_rounded_rect(cr, 7.0, Color::white(0.06));
+        let (hov_t, _) = hits.step_btn_motion(&hit_id, h.hovered && !is_dis && !is_act, false, input.dt);
+        if hov_t > 0.01 {
+            d2d.fill_rounded_rect(cr, 7.0, Color::white(0.06 * hov_t));
         }
+        if h.clicked && !is_dis && !is_act {
+            chosen = Some((*id).to_string());
+        }
+        cell_hits.push(h);
+    }
+
+    // Liquid gliding active pill with directional elongation and subtle vertical pinch mid-flight
+    let mag = signed_stretch.abs();
+    let extra_w = (mag * cell_w * 0.90).min(cell_w * 0.34);
+    let pill_w = (cell_w + extra_w).min(inner_w);
+    let pinch_h = (mag * 3.0).min(1.4);
+    let pill_h = (cell_h - pinch_h).max(12.0);
+    let base_cx = rect.x + pad + (slide_pos + 0.5) * cell_w;
+    let lead_shift = signed_stretch * cell_w * 0.16;
+    let min_x = rect.x + pad;
+    let max_x = (rect.right() - pad - pill_w).max(min_x);
+    let pill_x = (base_cx + lead_shift - pill_w * 0.5).clamp(min_x, max_x);
+    let pill_y = rect.y + pad + (cell_h - pill_h) * 0.5;
+    let pill_r = Rect::new(pill_x, pill_y, pill_w, pill_h);
+    d2d.fill_rounded_rect(pill_r, 7.0, Color::white(0.165));
+    if mag > 0.03 {
+        d2d.stroke_rounded_rect(pill_r, 7.0, 0.85, Color::white((mag * 0.55).min(0.18)));
+    }
+
+    // Crisp text labels with smooth color transition following the sliding pill
+    for (i, (id, lbl)) in options.iter().enumerate() {
+        let cr = Rect::new(rect.x + pad + i as f32 * cell_w, rect.y + pad, cell_w, cell_h);
+        let is_dis = disabled_id == Some(*id);
+        let h = cell_hits[i];
+        let act_w = (1.0 - (slide_pos - i as f32).abs()).clamp(0.0, 1.0);
+        let base_col = if is_dis {
+            Color::white(0.28)
+        } else {
+            let idle_col = if h.hovered {
+                Color::white(0.84)
+            } else {
+                Color::white(0.58)
+            };
+            idle_col.lerp(Color::white(0.96), act_w)
+        };
         d2d.draw_text(
             lbl,
             cr.inset(3.0, 0.0),
             &TextStyle::default()
                 .size(10.5)
                 .medium()
-                .color(if is_dis {
-                    Color::white(0.28)
-                } else if is_act {
-                    Color::white(0.96)
-                } else if h.hovered {
-                    Color::white(0.84)
-                } else {
-                    Color::white(0.58)
-                })
+                .color(base_col)
                 .center()
                 .vcenter()
                 .nowrap()
                 .ellipsis(),
         );
-        if h.clicked && !is_dis && !is_act {
-            chosen = Some((*id).to_string());
-        }
     }
     chosen
 }
 
-/// Draws a pill button with optional background & border.
+/// Draws a pill button with smooth hover interpolation and subtle `0.97` press scale.
 pub fn draw_pill_btn(
     d2d: &mut D2dEngine,
     hits: &mut HitRegistry,
@@ -1543,31 +1828,30 @@ pub fn draw_pill_btn(
     input: &UiInput,
 ) -> bool {
     let h = hits.register(id, rect, CursorKind::Pointer, None, input);
+    let (hov, prs) = hits.step_btn_motion(id, h.hovered, h.down, input.dt);
+    let draw_r = scale_rect_center(rect, 1.0 - 0.03 * prs);
     let bg = if active {
-        accent.unwrap_or(Color::white(0.16)).with_alpha(if h.hovered { 0.26 } else { 0.18 })
-    } else if h.hovered {
-        Color::white(0.10)
+        let base = accent.unwrap_or(Color::white(0.16));
+        base.with_alpha(0.18 + 0.08 * hov)
     } else {
-        Color::white(0.05)
+        Color::white(0.05 + 0.05 * hov)
     };
     let border = if active {
-        accent.unwrap_or(Color::white(0.28)).with_alpha(0.38)
+        accent.unwrap_or(Color::white(0.28)).with_alpha(0.38 + 0.08 * hov)
     } else {
-        Color::white(0.08)
+        Color::white(0.08 + 0.06 * hov)
     };
     let fg = if active {
         accent.unwrap_or(Color::white(0.95))
-    } else if h.hovered {
-        Color::white(0.90)
     } else {
-        Color::white(0.68)
+        Color::white(0.68 + 0.22 * hov)
     };
-    let r = (rect.h * 0.5).min(12.0);
-    d2d.fill_rounded_rect(rect, r, bg);
-    d2d.stroke_rounded_rect(rect, r, 1.0, border);
+    let r = (draw_r.h * 0.5).min(12.0);
+    d2d.fill_rounded_rect(draw_r, r, bg);
+    d2d.stroke_rounded_rect(draw_r, r, 1.0, border);
     d2d.draw_text(
         label,
-        rect.inset(6.0, 0.0),
+        draw_r.inset(6.0, 0.0),
         &TextStyle::default()
             .size(11.0)
             .medium()
@@ -1580,7 +1864,85 @@ pub fn draw_pill_btn(
     h.clicked
 }
 
-/// Draws an icon button with hover background pill.
+/// Measures the exact width needed for a pill button with a leading icon and label.
+pub fn measure_icon_pill_btn_width(
+    d2d: &mut D2dEngine,
+    label: &str,
+    icon_size: f32,
+    icon_gap: f32,
+) -> f32 {
+    let style = TextStyle::default().size(11.0).medium().nowrap();
+    let (tw, _) = d2d.measure_text(label, 400.0, &style);
+    let pad_l = 9.0;
+    let pad_r = 11.0;
+    (pad_l + icon_size + icon_gap + tw.ceil() + pad_r).ceil()
+}
+
+/// Draws a pill button with a leading icon to the left of the label, with smooth hover & `0.97` press scale.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_icon_pill_btn(
+    d2d: &mut D2dEngine,
+    hits: &mut HitRegistry,
+    id: &str,
+    rect: Rect,
+    icon: IconId,
+    icon_size: f32,
+    icon_gap: f32,
+    label: &str,
+    active: bool,
+    accent: Option<Color>,
+    input: &UiInput,
+) -> bool {
+    let h = hits.register(id, rect, CursorKind::Pointer, None, input);
+    let (hov, prs) = hits.step_btn_motion(id, h.hovered, h.down, input.dt);
+    let draw_r = scale_rect_center(rect, 1.0 - 0.03 * prs);
+    let bg = if active {
+        let base = accent.unwrap_or(Color::white(0.16));
+        base.with_alpha(0.18 + 0.08 * hov)
+    } else {
+        Color::white(0.05 + 0.05 * hov)
+    };
+    let border = if active {
+        accent.unwrap_or(Color::white(0.28)).with_alpha(0.38 + 0.08 * hov)
+    } else {
+        Color::white(0.08 + 0.06 * hov)
+    };
+    let fg = if active {
+        accent.unwrap_or(Color::white(0.95))
+    } else {
+        Color::white(0.68 + 0.22 * hov)
+    };
+    let r = (draw_r.h * 0.5).min(12.0);
+    d2d.fill_rounded_rect(draw_r, r, bg);
+    d2d.stroke_rounded_rect(draw_r, r, 1.0, border);
+
+    let pad_l = 9.0;
+    let icon_rect = Rect::new(
+        draw_r.x + pad_l,
+        draw_r.y + (draw_r.h - icon_size) * 0.5,
+        icon_size,
+        icon_size,
+    );
+    d2d.draw_icon(icon, icon_rect, fg, 1.8, 1.0);
+
+    let text_x = draw_r.x + pad_l + icon_size + icon_gap;
+    let text_w = (draw_r.right() - text_x - 6.0).max(0.0);
+    d2d.draw_text(
+        label,
+        Rect::new(text_x, draw_r.y, text_w, draw_r.h),
+        &TextStyle::default()
+            .size(11.0)
+            .medium()
+            .color(fg)
+            .vcenter()
+            .nowrap()
+            .ellipsis(),
+    );
+    h.clicked
+}
+
+/// Draws an icon button with smooth hover background pill and subtle `0.97` press scale.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_icon_btn(
     d2d: &mut D2dEngine,
     hits: &mut HitRegistry,
@@ -1600,17 +1962,532 @@ pub fn draw_icon_btn(
         tooltip.map(|s| s.to_string()),
         input,
     );
-    if h.hovered || h.down {
-        d2d.fill_rounded_rect(rect, (rect.h * 0.5).min(9.0), hover_bg);
+    let (hov, prs) = hits.step_btn_motion(id, h.hovered, h.down, input.dt);
+    let draw_r = scale_rect_center(rect, 1.0 - 0.03 * prs);
+    let bg_a = hov.max(prs);
+    if bg_a > 0.01 {
+        d2d.fill_rounded_rect(
+            draw_r,
+            (draw_r.h * 0.5).min(9.0),
+            hover_bg.with_alpha(hover_bg.a * bg_a),
+        );
     }
     let ir = Rect::new(
-        rect.center_x() - icon_size * 0.5,
-        rect.center_y() - icon_size * 0.5,
+        draw_r.center_x() - icon_size * 0.5,
+        draw_r.center_y() - icon_size * 0.5,
         icon_size,
         icon_size,
     );
     d2d.draw_icon(icon, ir, fg, 1.85, fg.a);
     h.clicked
+}
+
+// ---------------------------------------------------------------------------
+// Shared Async Process Button (`idle -> running -> success/failed -> idle`)
+// ---------------------------------------------------------------------------
+
+pub const ACTION_MIN_SPINNER_MS: u64 = 400;
+pub const ACTION_SUCCESS_HOLD_MS: u64 = 1_200;
+pub const ACTION_FAIL_HOLD_MS: u64 = 2_200;
+pub const ACTION_RESULT_FADE_MS: u64 = 180;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ActionPhase {
+    #[default]
+    Idle,
+    Running {
+        started_ms: u64,
+        timeout_ms: u64,
+        pending: Option<(bool, String)>,
+    },
+    Success {
+        finished_ms: u64,
+        until_ms: u64,
+    },
+    Failed {
+        finished_ms: u64,
+        until_ms: u64,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ActionButtonState {
+    phase: ActionPhase,
+    last_finished_ms: u64,
+}
+
+impl ActionButtonState {
+    pub fn phase(&self) -> &ActionPhase {
+        &self.phase
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self.phase, ActionPhase::Running { .. })
+    }
+
+    pub fn is_animating(&self, now_ms: u64) -> bool {
+        match &self.phase {
+            ActionPhase::Idle => {
+                self.last_finished_ms > 0
+                    && now_ms.saturating_sub(self.last_finished_ms) < ACTION_RESULT_FADE_MS
+            }
+            ActionPhase::Running { .. } => true,
+            ActionPhase::Success { until_ms, .. } | ActionPhase::Failed { until_ms, .. } => {
+                now_ms < *until_ms
+            }
+        }
+    }
+
+    /// Starts the async process if currently not running. Ignores duplicate clicks while running.
+    pub fn try_start(&mut self, now_ms: u64, timeout_ms: u64) -> bool {
+        if self.is_running() {
+            return false;
+        }
+        self.phase = ActionPhase::Running {
+            started_ms: now_ms,
+            timeout_ms: timeout_ms.max(ACTION_MIN_SPINNER_MS + 500),
+            pending: None,
+        };
+        true
+    }
+
+    /// Records a real completion. If less than `ACTION_MIN_SPINNER_MS` elapsed since start,
+    /// holds the spinner until 400ms so fast local work does not flicker.
+    pub fn finish(&mut self, ok: bool, reason: impl Into<String>, now_ms: u64) {
+        let reason = reason.into();
+        if let ActionPhase::Running {
+            started_ms,
+            pending,
+            ..
+        } = &mut self.phase
+        {
+            if now_ms.saturating_sub(*started_ms) < ACTION_MIN_SPINNER_MS {
+                *pending = Some((ok, reason));
+                return;
+            }
+        }
+        self.commit_finish(ok, reason, now_ms);
+    }
+
+    pub fn finish_ok(&mut self, now_ms: u64) {
+        self.finish(true, String::new(), now_ms);
+    }
+
+    pub fn finish_err(&mut self, reason: impl Into<String>, now_ms: u64) {
+        self.finish(false, reason, now_ms);
+    }
+
+    pub fn cancel(&mut self) {
+        self.phase = ActionPhase::Idle;
+    }
+
+    /// Advances queued finishes, timeout auto-recovery, and post-completion return to idle.
+    /// Returns `Some((ok, reason))` on the frame a running process transitions to `Success` or `Failed`.
+    pub fn tick(&mut self, now_ms: u64) -> Option<(bool, String)> {
+        match &mut self.phase {
+            ActionPhase::Idle => None,
+            ActionPhase::Running {
+                started_ms,
+                timeout_ms,
+                pending,
+            } => {
+                let elapsed = now_ms.saturating_sub(*started_ms);
+                if let Some((ok, reason)) = pending.take() {
+                    if elapsed >= ACTION_MIN_SPINNER_MS {
+                        let out = (ok, reason.clone());
+                        self.commit_finish(ok, reason, now_ms);
+                        return Some(out);
+                    } else {
+                        *pending = Some((ok, reason));
+                        return None;
+                    }
+                }
+                if elapsed >= *timeout_ms {
+                    let msg = "Timed out".to_string();
+                    self.commit_finish(false, msg.clone(), now_ms);
+                    return Some((false, msg));
+                }
+                None
+            }
+            ActionPhase::Success { until_ms, .. } | ActionPhase::Failed { until_ms, .. } => {
+                if now_ms >= *until_ms {
+                    self.phase = ActionPhase::Idle;
+                }
+                None
+            }
+        }
+    }
+
+    /// Short fade-in alpha (`0.0..=1.0`) for results revealed right after a process completes.
+    pub fn result_alpha(&self, now_ms: u64) -> f32 {
+        if self.last_finished_ms == 0 {
+            return 1.0;
+        }
+        let elapsed = now_ms.saturating_sub(self.last_finished_ms);
+        if elapsed >= ACTION_RESULT_FADE_MS {
+            1.0
+        } else {
+            (elapsed as f32 / ACTION_RESULT_FADE_MS as f32).clamp(0.05, 1.0)
+        }
+    }
+
+    /// Forces a phase directly for deterministic preview screenshots.
+    pub fn set_phase_for_preview(&mut self, phase: ActionPhase) {
+        self.phase = phase;
+    }
+
+    fn commit_finish(&mut self, ok: bool, reason: String, now_ms: u64) {
+        self.last_finished_ms = now_ms;
+        if ok {
+            self.phase = ActionPhase::Success {
+                finished_ms: now_ms,
+                until_ms: now_ms.saturating_add(ACTION_SUCCESS_HOLD_MS),
+            };
+        } else {
+            self.phase = ActionPhase::Failed {
+                finished_ms: now_ms,
+                until_ms: now_ms.saturating_add(ACTION_FAIL_HOLD_MS),
+                reason,
+            };
+        }
+    }
+}
+
+/// Computes a stable button width across all states (`idle`, `running`, `success`, `failed`)
+/// so process buttons never jump width mid-transition.
+pub fn measure_action_btn_width(
+    d2d: &mut D2dEngine,
+    labels: &[&str],
+    icon_size: f32,
+    icon_gap: f32,
+) -> f32 {
+    let style = TextStyle::default().size(11.0).medium().nowrap();
+    let mut max_tw = 0.0f32;
+    for lbl in labels {
+        let (tw, _) = d2d.measure_text(lbl, 400.0, &style);
+        if tw > max_tw {
+            max_tw = tw;
+        }
+    }
+    (10.0 + icon_size + icon_gap + max_tw.ceil() + 11.0).ceil()
+}
+
+/// Shared process button (`idle -> running -> success/failed -> idle`).
+/// Width should be pre-measured with `measure_action_btn_width` so it never shifts across states.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_action_btn(
+    d2d: &mut D2dEngine,
+    hits: &mut HitRegistry,
+    id: &str,
+    rect: Rect,
+    state: &ActionButtonState,
+    idle_icon: Option<IconId>,
+    idle_label: &str,
+    running_label: &str,
+    primary: bool,
+    input: &UiInput,
+) -> bool {
+    let running = state.is_running();
+    let h = hits.register(
+        id,
+        rect,
+        if running { CursorKind::Arrow } else { CursorKind::Pointer },
+        None,
+        input,
+    );
+    let (hov, prs) = hits.step_btn_motion(id, h.hovered && !running, h.down && !running, input.dt);
+    let draw_r = scale_rect_center(rect, 1.0 - 0.03 * prs);
+    let r = (draw_r.h * 0.5).min(12.0);
+
+    let (bg, border, fg, label) = match state.phase() {
+        ActionPhase::Idle => {
+            if primary {
+                (
+                    Color::white(0.88 + 0.10 * hov),
+                    Color::white(0.0),
+                    Color::rgb(11, 12, 16),
+                    idle_label,
+                )
+            } else {
+                (
+                    Color::white(0.05 + 0.05 * hov),
+                    Color::white(0.08 + 0.06 * hov),
+                    Color::white(0.72 + 0.20 * hov),
+                    idle_label,
+                )
+            }
+        }
+        ActionPhase::Running { .. } => {
+            if primary {
+                (
+                    Color::white(0.76),
+                    Color::white(0.0),
+                    Color::rgb(11, 12, 16),
+                    running_label,
+                )
+            } else {
+                (
+                    Color::white(0.09),
+                    Color::white(0.16),
+                    Color::white(0.88),
+                    running_label,
+                )
+            }
+        }
+        ActionPhase::Success { .. } => {
+            if primary {
+                (
+                    Color::rgb(220, 252, 231),
+                    Color::rgba(52, 211, 153, 0.35),
+                    Color::rgb(6, 78, 59),
+                    idle_label,
+                )
+            } else {
+                (
+                    Color::rgba(52, 211, 153, 0.14),
+                    Color::rgba(52, 211, 153, 0.34),
+                    Color::rgb(110, 231, 183),
+                    idle_label,
+                )
+            }
+        }
+        ActionPhase::Failed { .. } => {
+            if primary {
+                (
+                    Color::rgb(254, 226, 226),
+                    Color::rgba(248, 113, 113, 0.35),
+                    Color::rgb(127, 29, 29),
+                    idle_label,
+                )
+            } else {
+                (
+                    Color::rgba(248, 113, 113, 0.14),
+                    Color::rgba(248, 113, 113, 0.34),
+                    Color::rgb(252, 165, 165),
+                    idle_label,
+                )
+            }
+        }
+    };
+
+    d2d.fill_rounded_rect(draw_r, r, bg);
+    if border.a > 0.002 {
+        d2d.stroke_rounded_rect(draw_r, r, 1.0, border);
+    }
+
+    let ico_sz = 11.5;
+    let ico_gap = 5.5;
+    let style = TextStyle::default()
+        .size(11.0)
+        .medium()
+        .color(fg)
+        .vcenter()
+        .nowrap()
+        .ellipsis();
+    let style = if primary { style.semibold() } else { style };
+    let show_icon = matches!(
+        state.phase(),
+        ActionPhase::Running { .. } | ActionPhase::Success { .. } | ActionPhase::Failed { .. }
+    ) || idle_icon.is_some();
+
+    let (tw, _) = d2d.measure_text(label, (draw_r.w - 16.0).max(20.0), &style);
+    let content_w = if show_icon {
+        (ico_sz + ico_gap + tw).min(draw_r.w - 14.0)
+    } else {
+        tw.min(draw_r.w - 14.0)
+    };
+    let start_x = draw_r.center_x() - content_w * 0.5;
+    let cy = draw_r.center_y();
+
+    let text_x = if show_icon {
+        let ir = Rect::new(start_x, cy - ico_sz * 0.5, ico_sz, ico_sz);
+        match state.phase() {
+            ActionPhase::Running { .. } => {
+                d2d.draw_spinner(
+                    ir.center_x(),
+                    ir.center_y(),
+                    ico_sz * 0.44,
+                    1.65,
+                    fg,
+                    input.now_ms,
+                    hits.animations_enabled(),
+                );
+            }
+            ActionPhase::Success { .. } => {
+                d2d.draw_icon(IconId::Check, ir, fg, 2.2, 1.0);
+            }
+            ActionPhase::Failed { .. } => {
+                d2d.draw_icon(IconId::AlertCircle, ir, fg, 1.9, 1.0);
+            }
+            ActionPhase::Idle => {
+                if let Some(ic) = idle_icon {
+                    d2d.draw_icon(ic, ir, fg, 1.85, 1.0);
+                }
+            }
+        }
+        start_x + ico_sz + ico_gap
+    } else {
+        start_x
+    };
+    let text_w = (draw_r.right() - text_x - 6.0).max(0.0);
+    d2d.draw_text(label, Rect::new(text_x, draw_r.y, text_w, draw_r.h), &style);
+
+    h.clicked && !running
+}
+
+/// Icon-only process button (`idle icon -> spinner -> check/fail -> idle icon`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_action_icon_btn(
+    d2d: &mut D2dEngine,
+    hits: &mut HitRegistry,
+    id: &str,
+    rect: Rect,
+    state: &ActionButtonState,
+    idle_icon: IconId,
+    icon_size: f32,
+    fg: Color,
+    hover_bg: Color,
+    tooltip: Option<&str>,
+    input: &UiInput,
+) -> bool {
+    let running = state.is_running();
+    let h = hits.register(
+        id,
+        rect,
+        if running { CursorKind::Arrow } else { CursorKind::Pointer },
+        tooltip.map(|s| s.to_string()),
+        input,
+    );
+    let (hov, prs) = hits.step_btn_motion(id, h.hovered && !running, h.down && !running, input.dt);
+    let draw_r = scale_rect_center(rect, 1.0 - 0.03 * prs);
+    let r = (draw_r.h * 0.5).min(9.0);
+
+    match state.phase() {
+        ActionPhase::Success { .. } => {
+            d2d.fill_rounded_rect(draw_r, r, Color::rgba(52, 211, 153, 0.16));
+        }
+        ActionPhase::Failed { .. } => {
+            d2d.fill_rounded_rect(draw_r, r, Color::rgba(248, 113, 113, 0.16));
+        }
+        _ => {
+            let bg_a = hov.max(prs);
+            if bg_a > 0.01 {
+                d2d.fill_rounded_rect(draw_r, r, hover_bg.with_alpha(hover_bg.a * bg_a));
+            }
+        }
+    }
+
+    let ir = Rect::new(
+        draw_r.center_x() - icon_size * 0.5,
+        draw_r.center_y() - icon_size * 0.5,
+        icon_size,
+        icon_size,
+    );
+    match state.phase() {
+        ActionPhase::Running { .. } => {
+            d2d.draw_spinner(
+                ir.center_x(),
+                ir.center_y(),
+                icon_size * 0.44,
+                1.6,
+                Color::white(0.88),
+                input.now_ms,
+                hits.animations_enabled(),
+            );
+        }
+        ActionPhase::Success { .. } => {
+            d2d.draw_icon(IconId::Check, ir, Color::rgb(110, 231, 183), 2.1, 1.0);
+        }
+        ActionPhase::Failed { .. } => {
+            d2d.draw_icon(IconId::AlertCircle, ir, Color::rgb(252, 165, 165), 1.9, 1.0);
+        }
+        ActionPhase::Idle => {
+            d2d.draw_icon(idle_icon, ir, fg, 1.85, fg.a);
+        }
+    }
+    h.clicked && !running
+}
+
+/// Shared copy pill button whose `IconId::Copy` turns into `IconId::Check` for ~1.2s after copying,
+/// without changing width.
+pub fn draw_copy_btn(
+    d2d: &mut D2dEngine,
+    hits: &mut HitRegistry,
+    id: &str,
+    rect: Rect,
+    label: &str,
+    input: &UiInput,
+) -> bool {
+    let copied = hits.is_copied(id, input.now_ms);
+    let icon = if copied { IconId::Check } else { IconId::Copy };
+    let accent = if copied {
+        Some(Color::rgb(110, 231, 183))
+    } else {
+        None
+    };
+    draw_icon_pill_btn(
+        d2d,
+        hits,
+        id,
+        rect,
+        icon,
+        11.0,
+        5.0,
+        label,
+        copied,
+        accent,
+        input,
+    )
+}
+
+/// Shared 5-bar real-time microphone RMS spectrum component.
+/// Driven directly by actual audio input (`rms` in `0.0..=1.0`): silence stays nearly flat,
+/// quiet speech shows low bars, and louder speech rises cleanly without fake idle oscillation.
+pub fn draw_mic_spectrum(
+    d2d: &mut D2dEngine,
+    rect: Rect,
+    rms: &[f32; 5],
+    active: bool,
+    active_color: Color,
+) {
+    let n = rms.len();
+    let bar_w = (rect.w / (n as f32 * 1.85)).clamp(2.2, 3.2);
+    let gap = if n > 1 {
+        ((rect.w - bar_w * n as f32) / (n - 1) as f32).clamp(1.6, 4.0)
+    } else {
+        0.0
+    };
+    let total_w = bar_w * n as f32 + gap * (n.saturating_sub(1) as f32);
+    let x0 = rect.center_x() - total_w * 0.5;
+    let cy = rect.center_y();
+    let min_h = 2.6f32.min(rect.h);
+    let max_h = rect.h.max(min_h);
+
+    for (i, &raw) in rms.iter().enumerate() {
+        let lvl = if active {
+            // Suppress tiny floor noise (< 0.06) so silence renders nearly flat
+            let v = raw.clamp(0.0, 1.0);
+            if v <= 0.06 {
+                0.04
+            } else {
+                // Lifts quiet speech so it is clearly different from silence.
+                ((v - 0.05) / 0.95).powf(0.6).clamp(0.04, 1.0)
+            }
+        } else {
+            0.0
+        };
+        let bh = (min_h + lvl * (max_h - min_h)).clamp(min_h, max_h);
+        let bx = x0 + i as f32 * (bar_w + gap);
+        let by = cy - bh * 0.5;
+        let col = if !active {
+            Color::white(0.32)
+        } else {
+            let tint_t = ((lvl - 0.10) / 0.55).clamp(0.0, 1.0);
+            Color::white(0.62).lerp(active_color, tint_t)
+        };
+        d2d.fill_rounded_rect(Rect::new(bx, by, bar_w, bh), bar_w * 0.5, col);
+    }
 }
 
 pub fn draw_tooltip(d2d: &mut D2dEngine, hits: &HitRegistry, now_ms: u64, max_w: f32) {
@@ -1648,7 +2525,10 @@ impl MultiInputMap {
 
 #[cfg(test)]
 mod tests {
-    use super::TextInputState;
+    use super::{
+        ActionButtonState, ActionPhase, HitRegistry, TextInputState, ACTION_FAIL_HOLD_MS,
+        ACTION_MIN_SPINNER_MS, ACTION_SUCCESS_HOLD_MS,
+    };
 
     #[test]
     fn text_input_undo_redo_and_max_chars() {
@@ -1670,5 +2550,205 @@ mod tests {
         assert!(st.redo());
         assert_eq!(st.text, "abcde");
         assert!(!st.redo());
+    }
+
+    #[test]
+    fn segmented_snaps_on_first_open_and_settles_to_idle() {
+        let mut hits = HitRegistry::new();
+        hits.animations_override = Some(true);
+
+        // First open at index 2 must snap immediately (never slide in from 0)
+        let (pos0, stretch0) = hits.step_segmented("seg_first", 2.0, 0.016);
+        assert!((pos0 - 2.0).abs() < 0.0001);
+        assert!((stretch0).abs() < 0.0001);
+        assert!(!hits.any_widget_animating(1_000));
+
+        // Moving to index 0 animates smoothly with negative directional stretch and settles within ~320ms
+        let mut saw_stretch = false;
+        let mut settled_at_ms = None;
+        for step in 1..=35 {
+            let (p, s) = hits.step_segmented("seg_first", 0.0, 0.016);
+            if s < -0.02 {
+                saw_stretch = true;
+            }
+            if !hits.any_widget_animating(1_000 + step * 16) {
+                assert!((p - 0.0).abs() < 0.001);
+                settled_at_ms = Some(step * 16);
+                break;
+            }
+        }
+        assert!(saw_stretch, "segmented pill should stretch in travel direction mid-motion");
+        let ms = settled_at_ms.expect("segmented pill must settle to idle");
+        assert!(
+            (180..=350).contains(&ms),
+            "expected settle in ~180-320ms range, got {}ms",
+            ms
+        );
+    }
+
+    #[test]
+    fn segmented_rapid_clicks_retarget_smoothly_without_jumping() {
+        let mut hits = HitRegistry::new();
+        hits.animations_override = Some(true);
+
+        let (p0, _) = hits.step_segmented("seg_rapid", 0.0, 0.016);
+        assert_eq!(p0, 0.0);
+
+        // Start moving 0 -> 2 for 4 frames
+        let mut last_p = p0;
+        for _ in 0..4 {
+            let (p, _) = hits.step_segmented("seg_rapid", 2.0, 0.016);
+            assert!((p - last_p).abs() < 0.45, "must not teleport while accelerating");
+            last_p = p;
+        }
+        assert!(last_p > 0.1 && last_p < 1.8);
+
+        // Mid-flight rapid click back to 1 -> must continue smoothly from `last_p`, not jump
+        let (p_mid, _) = hits.step_segmented("seg_rapid", 1.0, 0.016);
+        assert!(
+            (p_mid - last_p).abs() < 0.45,
+            "rapid retarget jumped from {} to {}",
+            last_p,
+            p_mid
+        );
+
+        // Rapid click again to 0, then settle
+        for _ in 0..3 {
+            let (p, _) = hits.step_segmented("seg_rapid", 0.0, 0.016);
+            assert!((p - last_p).abs() < 0.65);
+            last_p = p;
+        }
+        for _ in 0..40 {
+            let (p, _) = hits.step_segmented("seg_rapid", 0.0, 0.016);
+            last_p = p;
+        }
+        assert!((last_p - 0.0).abs() < 0.001);
+        assert!(!hits.any_widget_animating(5_000));
+    }
+
+    #[test]
+    fn slide_never_overshoots_at_low_frame_rates() {
+        for dt in [0.004, 0.016, 0.033, 0.05] {
+            let mut hits = HitRegistry::new();
+            hits.animations_override = Some(true);
+            let _ = hits.step_segmented("seg_slow", 0.0, dt);
+            let mut last = 0.0f32;
+            for _ in 0..200 {
+                let (p, _) = hits.step_segmented("seg_slow", 2.0, dt);
+                assert!(p >= last - 0.0001 && p <= 2.0001, "dt={dt}: {last} -> {p}");
+                last = p;
+            }
+            assert_eq!(last, 2.0);
+        }
+    }
+
+    #[test]
+    fn widgets_left_behind_mid_motion_do_not_keep_redrawing() {
+        let input = super::UiInput::default();
+        let mut hits = HitRegistry::new();
+        hits.animations_override = Some(true);
+        hits.begin(&input);
+        let _ = hits.step_segmented("seg", 0.0, 0.016);
+        let _ = hits.step_btn_motion("btn", false, false, 0.016);
+        let _ = hits.get_switch_pos("sw", false);
+        hits.begin(&input);
+        let _ = hits.step_segmented("seg", 1.0, 0.016);
+        let _ = hits.step_btn_motion("btn", true, false, 0.016);
+        let _ = hits.get_switch_pos("sw", true);
+        assert!(hits.any_widget_animating(1_000));
+        // Another page is open now: none of them is drawn any more.
+        hits.begin(&input);
+        assert!(!hits.any_widget_animating(1_016));
+        // Back on the first page they are already in place.
+        hits.begin(&input);
+        assert_eq!(hits.step_segmented("seg", 1.0, 0.016).0, 1.0);
+        assert_eq!(hits.get_switch_pos("sw", true), 1.0);
+    }
+
+    #[test]
+    fn segmented_and_switch_snap_immediately_when_os_animations_disabled() {
+        let mut hits = HitRegistry::new();
+        hits.animations_override = Some(false);
+
+        let (p0, s0) = hits.step_segmented("seg_off", 0.0, 0.016);
+        assert_eq!(p0, 0.0);
+        assert_eq!(s0, 0.0);
+
+        let (p1, s1) = hits.step_segmented("seg_off", 2.0, 0.016);
+        assert_eq!(p1, 2.0);
+        assert_eq!(s1, 0.0);
+        assert_eq!(hits.get_switch_pos("sw_off", true), 1.0);
+        assert_eq!(hits.get_switch_pos("sw_off", false), 0.0);
+        assert!(!hits.any_widget_animating(1_000));
+    }
+
+    #[test]
+    fn action_button_state_machine_success_fail_timeout_and_double_click() {
+        let mut act = ActionButtonState::default();
+        assert!(!act.is_running());
+        assert!(!act.is_animating(1_000));
+
+        // Start at t=1000; duplicate click while running is ignored
+        assert!(act.try_start(1_000, 5_000));
+        assert!(!act.try_start(1_050, 5_000));
+        assert!(act.is_running());
+        assert!(act.is_animating(1_050));
+
+        // Real completion arrives quickly at t=1120 -> holds spinner until t=1400 (min 400ms)
+        act.finish_ok(1_120);
+        assert!(act.is_running(), "spinner should hold for min 400ms to prevent flicker");
+        assert!(act.tick(1_350).is_none());
+        assert!(act.is_running());
+
+        // At t=1400 -> commits Success, shows checkmark for 1200ms, then returns to Idle
+        let res = act.tick(1_000 + ACTION_MIN_SPINNER_MS);
+        assert_eq!(res, Some((true, String::new())));
+        assert!(matches!(act.phase(), ActionPhase::Success { .. }));
+        assert!(act.is_animating(1_000 + ACTION_MIN_SPINNER_MS + 500));
+
+        act.tick(1_000 + ACTION_MIN_SPINNER_MS + ACTION_SUCCESS_HOLD_MS);
+        assert_eq!(act.phase(), &ActionPhase::Idle);
+        assert!(!act.is_animating(1_000 + ACTION_MIN_SPINNER_MS + ACTION_SUCCESS_HOLD_MS + 300));
+
+        // Failure case with clear reason
+        assert!(act.try_start(5_000, 5_000));
+        act.finish_err("Connection refused", 5_600);
+        assert!(matches!(
+            act.phase(),
+            ActionPhase::Failed { reason, .. } if reason == "Connection refused"
+        ));
+        act.tick(5_600 + ACTION_FAIL_HOLD_MS);
+        assert_eq!(act.phase(), &ActionPhase::Idle);
+
+        // Stuck process auto-recovers after timeout
+        assert!(act.try_start(10_000, 3_000));
+        assert!(act.tick(12_500).is_none());
+        let timed = act.tick(13_100);
+        assert_eq!(timed, Some((false, "Timed out".to_string())));
+        assert!(matches!(act.phase(), ActionPhase::Failed { .. }));
+        act.tick(13_100 + ACTION_FAIL_HOLD_MS);
+        assert_eq!(act.phase(), &ActionPhase::Idle);
+        assert!(!act.is_animating(20_000));
+    }
+
+    #[test]
+    fn idle_check_clears_after_copy_and_button_motion_settle() {
+        let mut hits = HitRegistry::new();
+        hits.animations_override = Some(true);
+
+        hits.mark_copied("btn_copy", 2_000);
+        assert!(hits.is_copied("btn_copy", 2_500));
+        assert!(hits.any_widget_animating(2_500));
+        assert!(!hits.is_copied("btn_copy", 3_250));
+        assert!(!hits.any_widget_animating(3_250));
+
+        // Hover transition settles to idle
+        let _ = hits.step_btn_motion("btn_a", false, false, 0.016);
+        let _ = hits.step_btn_motion("btn_a", true, false, 0.016);
+        assert!(hits.any_widget_animating(4_000));
+        for _ in 0..40 {
+            let _ = hits.step_btn_motion("btn_a", true, false, 0.016);
+        }
+        assert!(!hits.any_widget_animating(5_000));
     }
 }

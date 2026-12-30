@@ -9,12 +9,6 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_F5,
-    VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
-    VK_UP,
-};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic, SetForegroundWindow,
     ShowWindow, SW_RESTORE,
@@ -178,25 +172,6 @@ fn write_clipboard_utf16(text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn make_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: if key_up {
-                    KEYEVENTF_KEYUP
-                } else {
-                    KEYBD_EVENT_FLAGS(0)
-                },
-                time: 0,
-                dwExtraInfo: crate::backend::ui_auto::SELABAR_SYNTHETIC_INPUT_TAG,
-            },
-        },
-    }
-}
-
 pub fn paste_text(text: &str, self_hwnd: HwndHandle) -> Result<(), String> {
     if text.is_empty() {
         return Err("empty".to_string());
@@ -228,154 +203,27 @@ pub fn paste_text(text: &str, self_hwnd: HwndHandle) -> Result<(), String> {
     }
     std::thread::sleep(std::time::Duration::from_millis(35));
 
-    let vk_v = VIRTUAL_KEY(0x56);
-    let inputs = [
-        make_key_input(VK_CONTROL, false),
-        make_key_input(vk_v, false),
-        make_key_input(vk_v, true),
-        make_key_input(VK_CONTROL, true),
-    ];
-    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    if sent != inputs.len() as u32 {
-        return Err("keystroke injection failed".to_string());
-    }
-    Ok(())
+    crate::backend::input::send_keys("ctrl+v", 1)
 }
 
-/// Strictly allowlisted key combinations matching `dn-voice-exec.js` (`press_key`).
-pub fn send_keys(combo: &str) -> Result<(), String> {
-    let norm = combo
-        .trim()
-        .to_lowercase()
-        .replace("escape", "esc")
-        .replace("return", "enter")
-        .replace("control+", "ctrl+");
-
-    let single_vk = |vk: VIRTUAL_KEY| vec![make_key_input(vk, false), make_key_input(vk, true)];
-    let inputs: Vec<INPUT> = match norm.as_str() {
-        "ctrl+s" => vec![
-            make_key_input(VK_CONTROL, false),
-            make_key_input(VIRTUAL_KEY(0x53), false),
-            make_key_input(VIRTUAL_KEY(0x53), true),
-            make_key_input(VK_CONTROL, true),
-        ],
-        "ctrl+c" => vec![
-            make_key_input(VK_CONTROL, false),
-            make_key_input(VIRTUAL_KEY(0x43), false),
-            make_key_input(VIRTUAL_KEY(0x43), true),
-            make_key_input(VK_CONTROL, true),
-        ],
-        "ctrl+v" => vec![
-            make_key_input(VK_CONTROL, false),
-            make_key_input(VIRTUAL_KEY(0x56), false),
-            make_key_input(VIRTUAL_KEY(0x56), true),
-            make_key_input(VK_CONTROL, true),
-        ],
-        "ctrl+z" => vec![
-            make_key_input(VK_CONTROL, false),
-            make_key_input(VIRTUAL_KEY(0x5A), false),
-            make_key_input(VIRTUAL_KEY(0x5A), true),
-            make_key_input(VK_CONTROL, true),
-        ],
-        "ctrl+a" => vec![
-            make_key_input(VK_CONTROL, false),
-            make_key_input(VIRTUAL_KEY(0x41), false),
-            make_key_input(VIRTUAL_KEY(0x41), true),
-            make_key_input(VK_CONTROL, true),
-        ],
-        "ctrl+l" => vec![
-            make_key_input(VK_CONTROL, false),
-            make_key_input(VIRTUAL_KEY(0x4C), false),
-            make_key_input(VIRTUAL_KEY(0x4C), true),
-            make_key_input(VK_CONTROL, true),
-        ],
-        "ctrl+k" => vec![
-            make_key_input(VK_CONTROL, false),
-            make_key_input(VIRTUAL_KEY(0x4B), false),
-            make_key_input(VIRTUAL_KEY(0x4B), true),
-            make_key_input(VK_CONTROL, true),
-        ],
-        "ctrl+t" => vec![
-            make_key_input(VK_CONTROL, false),
-            make_key_input(VIRTUAL_KEY(0x54), false),
-            make_key_input(VIRTUAL_KEY(0x54), true),
-            make_key_input(VK_CONTROL, true),
-        ],
-        "ctrl+r" => vec![
-            make_key_input(VK_CONTROL, false),
-            make_key_input(VIRTUAL_KEY(0x52), false),
-            make_key_input(VIRTUAL_KEY(0x52), true),
-            make_key_input(VK_CONTROL, true),
-        ],
-        "ctrl+tab" => vec![
-            make_key_input(VK_CONTROL, false),
-            make_key_input(VK_TAB, false),
-            make_key_input(VK_TAB, true),
-            make_key_input(VK_CONTROL, true),
-        ],
-        "ctrl+shift+tab" => vec![
-            make_key_input(VK_CONTROL, false),
-            make_key_input(VK_SHIFT, false),
-            make_key_input(VK_TAB, false),
-            make_key_input(VK_TAB, true),
-            make_key_input(VK_SHIFT, true),
-            make_key_input(VK_CONTROL, true),
-        ],
-        "f5" => single_vk(VK_F5),
-        "alt+left" => vec![
-            make_key_input(VK_MENU, false),
-            make_key_input(VK_LEFT, false),
-            make_key_input(VK_LEFT, true),
-            make_key_input(VK_MENU, true),
-        ],
-        "alt+right" => vec![
-            make_key_input(VK_MENU, false),
-            make_key_input(VK_RIGHT, false),
-            make_key_input(VK_RIGHT, true),
-            make_key_input(VK_MENU, true),
-        ],
-        "k" => single_vk(VIRTUAL_KEY(0x4B)),
-        "j" => single_vk(VIRTUAL_KEY(0x4A)),
-        "l" => single_vk(VIRTUAL_KEY(0x4C)),
-        "f" => single_vk(VIRTUAL_KEY(0x46)),
-        "m" => single_vk(VIRTUAL_KEY(0x4D)),
-        "c" => single_vk(VIRTUAL_KEY(0x43)),
-        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
-            let b = norm.as_bytes()[0];
-            single_vk(VIRTUAL_KEY(b as u16))
-        }
-        "enter" => single_vk(VK_RETURN),
-        "esc" => single_vk(VK_ESCAPE),
-        "tab" => single_vk(VK_TAB),
-        "space" => single_vk(VK_SPACE),
-        "backspace" => single_vk(VK_BACK),
-        "up" => single_vk(VK_UP),
-        "down" => single_vk(VK_DOWN),
-        "left" => single_vk(VK_LEFT),
-        "right" => single_vk(VK_RIGHT),
-        "pgdn" | "pagedown" | "page_down" => single_vk(VK_NEXT),
-        "pgup" | "pageup" | "page_up" => single_vk(VK_PRIOR),
-        "home" => single_vk(VK_HOME),
-        "end" => single_vk(VK_END),
-        "delete" | "del" => single_vk(VK_DELETE),
-        "ctrl+w" => vec![
-            make_key_input(VK_CONTROL, false),
-            make_key_input(VIRTUAL_KEY(0x57), false),
-            make_key_input(VIRTUAL_KEY(0x57), true),
-            make_key_input(VK_CONTROL, true),
-        ],
-        "alt+f4" => vec![
-            make_key_input(VK_MENU, false),
-            make_key_input(VK_F4, false),
-            make_key_input(VK_F4, true),
-            make_key_input(VK_MENU, true),
-        ],
-        _ => return Err(format!("tombol '{}' tidak diizinkan", norm)),
-    };
-
-    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    if sent != inputs.len() as u32 {
-        return Err("SendInput gagal".to_string());
+/// Pastes for the agent and puts the user's copied text back. Pictures and files on the clipboard
+/// cannot be restored this way, so those are left replaced. A copied password is not put back
+/// either: its password manager would no longer clear it.
+pub fn paste_text_keep_clipboard(text: &str, self_hwnd: HwndHandle) -> Result<(), String> {
+    let before = (!crate::backend::clipboard::owner_forbids_recording())
+        .then(crate::backend::clipboard::read_clipboard_text)
+        .flatten()
+        .filter(|t| t != text);
+    let res = paste_text(text, self_hwnd);
+    if let Some(old) = before {
+        // The app reads the clipboard after it handles Ctrl+V.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        crate::backend::clipboard::copy_text_silent(&old);
     }
-    Ok(())
+    res
+}
+
+/// Sends one shortcut or a short sequence. See [`crate::backend::input`] for what is accepted.
+pub fn send_keys(combo: &str) -> Result<(), String> {
+    crate::backend::input::send_keys(combo, 1)
 }

@@ -26,6 +26,15 @@ pub struct ApprovalOption {
     pub description: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub enum MirrorCardStatus {
+    #[default]
+    None,
+    SendingToAntigravity,
+    AnswerInAntigravityApp,
+    AnswerInAntigravityTerminal,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ApprovalRequest {
     pub id: String,
@@ -33,7 +42,7 @@ pub struct ApprovalRequest {
     #[serde(default, alias = "provider", alias = "client", alias = "app")]
     pub source: String,
     #[serde(default)]
-    pub kind: String, // "approval" | "question"
+    pub kind: String, // "approval" | "question" | "dismiss"
     pub title: String,
     pub detail: String,
     #[serde(default)]
@@ -44,6 +53,18 @@ pub struct ApprovalRequest {
     pub options: Vec<ApprovalOption>,
     #[serde(default)]
     pub multi_select: bool,
+    #[serde(default)]
+    pub conversation_id: String,
+    #[serde(default)]
+    pub last_user_input: String,
+    #[serde(default)]
+    pub transcript_path: String,
+    #[serde(default)]
+    pub question_count: usize,
+    #[serde(default)]
+    pub mirror_mode: bool,
+    #[serde(default)]
+    pub mirror_status: MirrorCardStatus,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -425,6 +446,9 @@ pub enum UiEvent {
     FileDragOutFinished,
     AiApprovalRequested(ApprovalRequest),
     AiApprovalDismissed { id: String },
+    AiConversationDismissed { conversation_id: String },
+    AiApprovalPromotedToMirror { id: String },
+    AiApprovalMirrorStatus { id: String, status: MirrorCardStatus },
     CursorMoved { x: i32, y: i32 },
     ClipboardNew {
         text: String,
@@ -568,6 +592,12 @@ pub enum UiEvent {
     LocalTtsRescanned {
         count: usize,
         message: String,
+    },
+    SoulMdReloaded {
+        text: String,
+        date_str: String,
+        ok: bool,
+        err: String,
     },
     GcalAuthLinkReady {
         url: String,

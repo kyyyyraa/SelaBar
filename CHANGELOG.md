@@ -2,6 +2,40 @@
 
 All notable changes to **SelaBar** are documented in this file.
 
+## [0.4.2] - 2026-12-30
+
+### Added
+- **Auto-Close Live Voice After Goodbye**:
+  - Saying goodbye (e.g., *"makasih"*, *"udah itu aja"*, *"dadah"*, *"thanks"*, *"bye"*) in both Local (Whisper + TTS) and Realtime Live Voice (Gemini Live & OpenAI Realtime, Hybrid and Non-Hybrid) now lets the assistant give a single matching closing reply, waits for audio playback to finish (or shows brief text in Dive mode), and then cleanly closes the microphone and voice bar.
+  - Speaking again before close cancels the shutdown; active desktop tasks finish delivering results before closing; non-goodbye commands (e.g., *"makasih, sekarang buka youtube"*, *"tutup tab ini"*, *"stop lagunya"*) never trigger closing.
+- **Voice Browser Tab Control**:
+  - List, switch, open, and close browser tabs by voice (e.g., *"tab apa aja yang kebuka"*, *"pindah ke tab YouTube"*) via UI Automation, including sidebar browsers (Phi, Ardia, Zen, Arc, Dia) even when the tab strip is hidden.
+- **User Takeover Awareness & Smarter Screen Control**:
+  - Automatically pauses desktop automation the moment you move the mouse and waits before resuming.
+  - Reads on-screen text, element states, and window changes with built-in shortcut guides for creative and productivity apps to reduce redundant clicks and circular loops.
+- **Redesigned Settings & Interactive In-App Guide**:
+  - Reorganized Settings pages with consistent spacing, clearer Indonesian/English labels, and Star + GitHub icons in **Settings → General → App Updates**.
+  - Rebuilt the in-app tutorial with a consistent dark desktop stage, 7 animated story walkthroughs showing real SelaBar workflows, and a conditional **What's new in v0.4.2** first slide shown only after version updates.
+- **Smoother Motion & Clear Button Feedback**:
+  - Selected options, notch tabs, and tutorial dots glide with a soft liquid stretch, buttons give a light press response, and motion turns off when Windows animations are disabled.
+  - Buttons that run a task (Scan, Refresh, Save & Test, Sync Now, Check Update, and more) show a spinner, then a check or an error, without changing width; Copy buttons confirm with a check.
+  - **Test Mic** shows a live spectrum of your actual voice with a countdown, and **Test Voice** can be stopped mid-playback.
+  - Familiar short labels (Refresh, Scan, Save, Copy, Default, Tutorial, and similar) stay in English when the app language is Indonesian; descriptions remain in Indonesian and search finds both.
+
+### Fixed
+- **AI Agent Question Cards**: Question cards in the notch now close automatically when an agent finishes, stops, or is answered in the app, deduplicate repeated question IDs without false denials, auto-upgrade active hooks on startup, and mirror questions shown in the foreground Antigravity app so answers from the notch can be submitted directly into the app (or safely direct multi-select and multi-step questions to the app).
+- **Live Voice Reliability**: Filtered internal model thinking text out of Gemini native-audio transcripts, prevented silent farewells when transcript arrived before audio, and kept the local voice bar open until TTS finishes speaking instead of closing mid-sentence.
+- **Google Calendar Expiry & Sync Backoff**: Stops repeated token refresh loops when a Google login session expires, notifies you once to sign in again, and applies exponential backoff during temporary network outages.
+- **Atomic Data Storage & Automatic Recovery**: Writes `store.json` atomically so sudden crashes or power loss cannot corrupt settings, and automatically restores from the newest valid backup if the file is damaged.
+- **Phone Share & Local Bridge Stability**: Matches Phone Share file downloads by filename so shelf updates cannot serve the wrong file, and keeps the local OpenBot bridge alive across transient accept errors.
+- **Desktop Click Serialization**: Prevents overlapping clicks from concurrent tasks and avoids repeated clicking on unchanged targets.
+
+### Security
+- **Signed Installer Verification**: Every in-app update checks the published ECDSA P-256 `.sig` signature, version binding, and SHA-256 hash before launching the installer; unsigned or modified installers are refused automatically.
+- **Encrypted Clipboard Vault & Secret Masking**: Stores clipboard history and pinned snippets encrypted with Windows DPAPI outside `store.json`, honors password-manager exclusion formats so copied secrets are skipped, and masks previews that look like passwords or API keys.
+- **Stricter Shell & Command-Surface Protection**: Uses an explicit read-only allowlist before allowing PowerShell commands without an approval card, requires approval before reading sensitive files or launching downloaded executables, and guards against unintended automated typing into terminals or the Run dialog.
+- **Public-Only Network Fetches & Redirect Validation**: Validates resolved IP addresses and every HTTP redirect hop on web fetches and downloads so private/local network addresses remain protected.
+
 ## [0.4.1] - 2026-12-25
 
 ### Added

@@ -549,6 +549,17 @@ pub fn month_name_id(m: u32) -> &'static str {
     }
 }
 
+/// First date from today on with this day, in the given month or the next month that has it.
+fn next_date(today: NaiveDate, day: u32, month: Option<u32>) -> Option<NaiveDate> {
+    (0..=48u32)
+        .filter_map(|n| {
+            let m0 = today.month0() + n;
+            let (y, m) = (today.year() + (m0 / 12) as i32, m0 % 12 + 1);
+            (month.is_none_or(|want| want == m)).then(|| NaiveDate::from_ymd_opt(y, m, day)).flatten()
+        })
+        .find(|d| *d >= today)
+}
+
 pub fn parse_schedule(q: &str) -> Option<ScheduleProposal> {
     let s = q.to_lowercase();
     let is_sched = [
@@ -590,52 +601,25 @@ pub fn parse_schedule(q: &str) -> Option<ScheduleProposal> {
 
     static DATE_NUM_RE: OnceLock<Regex> = OnceLock::new();
     static DATE_MON_RE: OnceLock<Regex> = OnceLock::new();
-    let dn = DATE_NUM_RE.get_or_init(|| Regex::new(r"(?:tanggal|tgl)\s*(\d{1,2})(?:\s*(\d{1,2}))?").unwrap());
+    let dn = DATE_NUM_RE.get_or_init(|| Regex::new(r"(?:tanggal|tgl)\s*(\d{1,2})(?:\s*[/-]\s*(\d{1,2}))?\b").unwrap());
     let dm = DATE_MON_RE.get_or_init(|| {
         Regex::new(r"\b(\d{1,2})\s+(januari|februari|maret|april|mei|juni|juli|agustus|september|oktober|november|desember)\b")
             .unwrap()
     });
 
-    if let Some(cap) = dn.captures(&s) {
-        let day = cap[1].parse::<u32>().unwrap_or(today.day());
-        let mon = cap
-            .get(2)
-            .and_then(|x| x.as_str().parse::<u32>().ok())
-            .unwrap_or(today.month());
-        if let Some(mut d) = NaiveDate::from_ymd_opt(today.year(), mon.clamp(1, 12), day.clamp(1, 31)) {
-            if d < today {
-                let (ny, nm) = if mon == 12 { (today.year() + 1, 1) } else { (today.year(), mon + 1) };
-                if let Some(d2) = NaiveDate::from_ymd_opt(ny, nm, day) {
-                    d = d2;
-                }
-            }
-            target_d = d;
-        }
-    } else if let Some(cap) = dm.captures(&s) {
-        let day = cap[1].parse::<u32>().unwrap_or(today.day());
-        let mon = match &cap[2] {
-            "januari" => 1,
-            "februari" => 2,
-            "maret" => 3,
-            "april" => 4,
-            "mei" => 5,
-            "juni" => 6,
-            "juli" => 7,
-            "agustus" => 8,
-            "september" => 9,
-            "oktober" => 10,
-            "november" => 11,
-            "desember" => 12,
-            _ => today.month(),
-        };
-        if let Some(mut d) = NaiveDate::from_ymd_opt(today.year(), mon, day.clamp(1, 31)) {
-            if d < today {
-                if let Some(d2) = NaiveDate::from_ymd_opt(today.year() + 1, mon, day) {
-                    d = d2;
-                }
-            }
-            target_d = d;
-        }
+    // "tanggal 5 maret" also matches the plain day pattern, so the month name goes first.
+    if let Some(cap) = dm.captures(&s) {
+        const MONTHS: [&str; 12] = [
+            "januari", "februari", "maret", "april", "mei", "juni", "juli", "agustus", "september",
+            "oktober", "november", "desember",
+        ];
+        let day = cap[1].parse::<u32>().ok()?;
+        let mon = MONTHS.iter().position(|m| *m == &cap[2])? as u32 + 1;
+        target_d = next_date(today, day, Some(mon))?;
+    } else if let Some(cap) = dn.captures(&s) {
+        let day = cap[1].parse::<u32>().ok()?;
+        let mon = cap.get(2).and_then(|x| x.as_str().parse::<u32>().ok());
+        target_d = next_date(today, day, mon)?;
     } else if s.contains("lusa") {
         target_d = today + ChronoDur::days(2);
     } else if s.contains("besok") {
@@ -787,6 +771,19 @@ pub async fn run_ask_query_with_attachments(
     executor::run_ask_harness_with_attachments(&svc, run_id, &q, &attachments, cancel).await;
 }
 
+/// Makes sure the note holds the full URL for the Join banner without losing what else it says.
+fn keep_link_in_note(note: &str, url: &str) -> String {
+    if note.contains(url) {
+        return note.to_string();
+    }
+    let bare = url.trim_start_matches("https://").trim_start_matches("http://");
+    if note.contains(bare) {
+        note.replacen(bare, url, 1)
+    } else {
+        format!("{} {url}", note.trim())
+    }
+}
+
 pub fn accept_proposal_to_calendar(
     store: &StoreManager,
     ui: &UiSender,
@@ -813,8 +810,7 @@ pub fn accept_proposal_to_calendar(
             note = link.url;
         }
     } else if let Some(link) = crate::backend::system::detect_meeting_link(&note) {
-        // Normalize to the full URL the Join banner can parse.
-        note = link.url;
+        note = keep_link_in_note(&note, &link.url);
     }
     // Follow-up "masukin linknya <url>" after creating the same event must
     // UPDATE that event, not create a duplicate. Match by title + start time
@@ -951,6 +947,34 @@ mod tests {
         assert_eq!(p3.title, "rapat himpunan");
         assert_eq!(p3.note, "https://meet.google.com/hya-ermn-afg");
         assert!(p3.at_iso.ends_with("T19:45"));
+    }
+
+    #[test]
+    fn schedule_dates_land_in_the_month_that_was_said() {
+        use super::next_date;
+        use chrono::NaiveDate;
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        let today = d(2026, 12, 29);
+        assert_eq!(next_date(today, 5, Some(3)), Some(d(2027, 3, 5)));
+        assert_eq!(next_date(today, 28, None), Some(d(2027, 1, 28)));
+        assert_eq!(next_date(today, 30, None), Some(d(2026, 12, 30)));
+        assert_eq!(next_date(d(2027, 4, 30), 31, None), Some(d(2027, 5, 31)));
+        assert_eq!(next_date(today, 29, Some(2)), Some(d(2028, 2, 29)));
+        assert_eq!(next_date(today, 32, None), None);
+        let iso = |q: &str| parse_schedule(q).unwrap().at_iso;
+        assert!(iso("rapat tanggal 5 maret jam 10").contains("-03-05T10:00"));
+        assert!(iso("rapat tgl 7/8 jam 9").contains("-08-07T09:00"));
+        assert!(iso("rapat tanggal 12 10:30").contains("-12T10:30"));
+    }
+
+    #[test]
+    fn a_note_keeps_its_text_next_to_the_link() {
+        use super::keep_link_in_note;
+        assert_eq!(
+            keep_link_in_note("Bawa laptop. https://meet.google.com/hya-ermn-afg", "https://meet.google.com/hya-ermn-afg"),
+            "Bawa laptop. https://meet.google.com/hya-ermn-afg"
+        );
+        assert_eq!(keep_link_in_note("meet.google.com/x", "https://meet.google.com/x"), "https://meet.google.com/x");
     }
 
     #[test]

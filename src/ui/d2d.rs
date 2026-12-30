@@ -1088,6 +1088,126 @@ impl D2dEngine {
         }
     }
 
+    /// Draws an open circular arc segment between `start_angle` and `end_angle` (in radians).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_arc_segment(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        start_angle: f32,
+        sweep_angle: f32,
+        stroke_w: f32,
+        color: Color,
+    ) {
+        if color.a <= 0.002 || radius <= 0.5 || sweep_angle.abs() <= 0.002 {
+            return;
+        }
+        let Some(b) = self.brush(color) else { return };
+        let Some(rt) = self.target.clone() else { return };
+        let end_angle = start_angle + sweep_angle;
+        let sx = cx + radius * start_angle.cos();
+        let sy = cy + radius * start_angle.sin();
+        let ex = cx + radius * end_angle.cos();
+        let ey = cy + radius * end_angle.sin();
+        unsafe {
+            if let Ok(geom) = self.d2d_factory.CreatePathGeometry() {
+                if let Ok(sink) = geom.Open() {
+                    sink.BeginFigure(Vector2 { X: sx, Y: sy }, D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: Vector2 { X: ex, Y: ey },
+                        size: D2D_SIZE_F {
+                            width: radius,
+                            height: radius,
+                        },
+                        rotationAngle: 0.0,
+                        sweepDirection: if sweep_angle >= 0.0 {
+                            D2D1_SWEEP_DIRECTION_CLOCKWISE
+                        } else {
+                            D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE
+                        },
+                        arcSize: if sweep_angle.abs() > PI {
+                            D2D1_ARC_SIZE_LARGE
+                        } else {
+                            D2D1_ARC_SIZE_SMALL
+                        },
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    let _ = sink.Close();
+                    let style = self.round_stroke_style();
+                    rt.DrawGeometry(&geom, &b, stroke_w, style.as_ref());
+                }
+            }
+        }
+    }
+
+    /// Draws a smooth circular loading spinner arc with a subtle track ring.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_spinner(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        stroke_w: f32,
+        color: Color,
+        now_ms: u64,
+        animated: bool,
+    ) {
+        self.stroke_circle(cx, cy, radius, stroke_w, color.with_alpha(color.a * 0.22));
+        let start = if animated {
+            ((now_ms % 860) as f32 / 860.0) * 2.0 * PI - PI * 0.5
+        } else {
+            -PI * 0.5
+        };
+        let sweep = 0.66 * 2.0 * PI;
+        self.draw_arc_segment(cx, cy, radius, start, sweep, stroke_w, color);
+    }
+
+    /// Draws a speaker icon whose acoustic waves animate smoothly while `speaking` is active.
+    pub fn draw_animated_speaker(
+        &mut self,
+        rect: Rect,
+        color: Color,
+        now_ms: u64,
+        speaking: bool,
+        animated: bool,
+    ) {
+        if !speaking {
+            self.draw_icon(IconId::Volume, rect, color, 1.85, 1.0);
+            return;
+        }
+        self.draw_icon(IconId::VolumeCone, rect, color, 1.85, 1.0);
+        let phase = if animated {
+            (now_ms as f32 / 1000.0) * 6.2
+        } else {
+            1.4
+        };
+        let w1 = 0.45 + 0.55 * (phase.sin() * 0.5 + 0.5);
+        let w2 = 0.22 + 0.78 * ((phase - 1.15).sin() * 0.5 + 0.5);
+        let cx = rect.x + rect.w * 0.48;
+        let cy = rect.center_y();
+        let r1 = rect.w * 0.24;
+        let r2 = rect.w * 0.42;
+        self.draw_arc_segment(
+            cx,
+            cy,
+            r1,
+            -0.68,
+            1.36,
+            1.5,
+            color.with_alpha(color.a * w1),
+        );
+        self.draw_arc_segment(
+            cx,
+            cy,
+            r2,
+            -0.78,
+            1.56,
+            1.5,
+            color.with_alpha(color.a * w2),
+        );
+    }
+
     pub fn fill_linear_rounded_rect(
         &mut self,
         rect: Rect,

@@ -72,7 +72,7 @@ pub(crate) struct SettingsWindowHost<A: UiApp + 'static> {
     visible: bool,
     timer_active: bool,
     timer_interval_ms: u32,
-    animating: bool,
+    desired_timer_ms: u32,
     follow_up_frames: u8,
 }
 
@@ -80,13 +80,17 @@ impl<A: UiApp + 'static> SettingsWindowHost<A> {
     pub fn new(anchor_hwnd: HWND, main_host: Weak<RefCell<WindowHost<A>>>) -> Result<Self, String> {
         let d2d = D2dEngine::new()?;
         let now = Instant::now();
+        let shared_start = main_host
+            .upgrade()
+            .and_then(|rc| rc.try_borrow().ok().map(|m| m.start_time))
+            .unwrap_or(now);
         Ok(Self {
             hwnd: HWND::default(),
             anchor_hwnd,
             main_host,
             d2d,
             input: UiInput::default(),
-            start_time: now,
+            start_time: shared_start,
             last_frame: now,
             pending_surrogate: None,
             tracking_leave: false,
@@ -95,13 +99,13 @@ impl<A: UiApp + 'static> SettingsWindowHost<A> {
             visible: false,
             timer_active: false,
             timer_interval_ms: 0,
-            animating: false,
+            desired_timer_ms: 0,
             follow_up_frames: 0,
         })
     }
 
     fn sync_timer(&mut self) {
-        if !self.visible || self.hwnd.0.is_null() {
+        if !self.visible || self.hwnd.0.is_null() || self.desired_timer_ms == 0 {
             if self.timer_active && !self.hwnd.0.is_null() {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), TIMER_SETTINGS_ID);
@@ -111,8 +115,8 @@ impl<A: UiApp + 'static> SettingsWindowHost<A> {
             }
             return;
         }
-        // True 60 FPS (16ms) during scroll/tab/switch animations, quiet 480ms cadence when idle.
-        let want_ms = if self.animating { 16 } else { 480 };
+        // 16 ms while something moves, slower for a tooltip or caret, once a second when idle; none when hidden.
+        let want_ms = self.desired_timer_ms.clamp(16, 1000);
         if !self.timer_active || self.timer_interval_ms != want_ms {
             self.timer_active = true;
             self.timer_interval_ms = want_ms;
@@ -311,11 +315,11 @@ impl<A: UiApp + 'static> SettingsWindowHost<A> {
         {
             if let Some(main_rc) = self.main_host.upgrade() {
                 if let Ok(mut main) = main_rc.try_borrow_mut() {
-                    let (cursor, anim) =
+                    let (cursor, timer_ms) =
                         main.app
                             .render_settings_window(&mut self.d2d, &self.input, cw, ch);
                     self.last_cursor = cursor;
-                    self.animating = anim;
+                    self.desired_timer_ms = timer_ms;
                 }
             }
             self.d2d.end_frame();
@@ -323,7 +327,7 @@ impl<A: UiApp + 'static> SettingsWindowHost<A> {
 
         if self.follow_up_frames > 0 {
             self.follow_up_frames -= 1;
-            self.animating = true;
+            self.desired_timer_ms = 16;
         }
 
         unsafe {
@@ -422,7 +426,7 @@ unsafe extern "system" fn settings_wnd_proc<A: UiApp + 'static>(
                             repaint_now = true;
                         } else {
                             h.follow_up_frames = h.follow_up_frames.max(1);
-                            h.animating = true;
+                            h.desired_timer_ms = 16;
                             h.sync_timer();
                         }
                     }
@@ -569,7 +573,7 @@ unsafe extern "system" fn settings_wnd_proc<A: UiApp + 'static>(
                 if let Some(rc) = settings_from_hwnd::<A>(hwnd) {
                     let should_paint = rc
                         .try_borrow()
-                        .map(|h| h.visible && (h.animating || h.last_frame.elapsed() >= Duration::from_millis(460)))
+                        .map(|h| h.visible && h.desired_timer_ms > 0)
                         .unwrap_or(false);
                     if should_paint {
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -600,7 +604,7 @@ unsafe extern "system" fn settings_wnd_proc<A: UiApp + 'static>(
             if let Some(rc) = settings_from_hwnd::<A>(hwnd) {
                 let main_weak = if let Ok(mut h) = rc.try_borrow_mut() {
                     h.visible = false;
-                    h.animating = false;
+                    h.desired_timer_ms = 0;
                     h.sync_timer();
                     h.main_host.clone()
                 } else {

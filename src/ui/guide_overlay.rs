@@ -296,6 +296,13 @@ struct GuideOverlayState {
     clear_gen: u64,
 }
 
+impl GuideOverlayState {
+    /// The "Dijeda" pill stays until the user answers it, whatever the agent wants to show.
+    fn waits_for_user(&self) -> bool {
+        self.pending_confirm.is_some() && matches!(self.pointer, AiPointerState::Paused { .. })
+    }
+}
+
 fn sync_esc_pin(st: &GuideOverlayState) {
     let active = st.visible && (!st.steps.is_empty() || st.pointer.is_visible());
     crate::voice::hotkey::set_guide_esc_pin(active);
@@ -400,6 +407,9 @@ impl GuideOverlayController {
         let fallback = live_cursor_pos().unwrap_or_else(primary_screen_center);
         {
             let mut st = self.lock_state();
+            if st.waits_for_user() {
+                return;
+            }
             if let Some(tx) = st.pending_confirm.take() {
                 let _ = tx.send(false);
             }
@@ -423,6 +433,9 @@ impl GuideOverlayController {
         let live_pos = live_cursor_pos();
         {
             let mut st = self.lock_state();
+            if st.waits_for_user() {
+                return;
+            }
             if let Some(tx) = st.pending_confirm.take() {
                 let _ = tx.send(false);
             }
@@ -449,6 +462,9 @@ impl GuideOverlayController {
     pub fn set_pointer_acting(&self, x: i32, y: i32, label: impl Into<String>) {
         {
             let mut st = self.lock_state();
+            if st.waits_for_user() {
+                return;
+            }
             if let Some(tx) = st.pending_confirm.take() {
                 let _ = tx.send(false);
             }
@@ -471,6 +487,9 @@ impl GuideOverlayController {
         let norm_dir = normalize_scroll_dir(dir).to_string();
         {
             let mut st = self.lock_state();
+            if st.waits_for_user() {
+                return;
+            }
             if let Some(tx) = st.pending_confirm.take() {
                 let _ = tx.send(false);
             }
@@ -495,6 +514,9 @@ impl GuideOverlayController {
         let fallback = primary_screen_center();
         {
             let mut st = self.lock_state();
+            if st.waits_for_user() {
+                return;
+            }
             if let Some(tx) = st.pending_confirm.take() {
                 let _ = tx.send(false);
             }

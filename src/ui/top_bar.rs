@@ -93,15 +93,9 @@ pub fn draw_top_bar(
     let btn_w = if compact_bar { 23.0 } else { 26.0 };
     let step_x = if compact_bar { 24.5 } else { 28.0 };
     let ico_sz = if compact_bar { 12.5 } else { 13.5 };
-    let ind_k = (1.0 - (-20.0 * input.dt.max(0.001)).exp()).clamp(0.08, 1.0);
-    if *indicator_x > 0.0
-        && !matches!(active, ActiveTab::Notifs | ActiveTab::Settings)
-    {
-        let cap_r = Rect::new(*indicator_x - (btn_w - 14.0) * 0.5, bar.y, btn_w, 24.0);
-        d2d.fill_rounded_rect(cap_r, 8.0, Color::white(0.095));
-    }
-    let mut has_active_left_tab = false;
-    let mut x = bar.x;
+    let mut visible_tabs: Vec<(ActiveTab, &str, IconId, &str, Rect)> = Vec::with_capacity(7);
+    let mut tx = bar.x;
+    let mut active_target_x: Option<f32> = None;
     for (tab, key, icon, tip) in all_tabs {
         let hidden = key != "glance"
             && hidden_views
@@ -110,7 +104,31 @@ pub fn draw_top_bar(
         if hidden {
             continue;
         }
-        let btn = Rect::new(x, bar.y, btn_w, 24.0);
+        let btn = Rect::new(tx, bar.y, btn_w, 24.0);
+        if active == tab {
+            active_target_x = Some(btn.center_x() - 7.0);
+        }
+        visible_tabs.push((tab, key, icon, tip, btn));
+        tx += step_x;
+    }
+
+    let mut stretch_px = 0.0f32;
+    if let Some(target_x) = active_target_x {
+        let (pos_x, s_px) = hits.step_liquid_px("tb_top_ind", target_x, input.dt);
+        *indicator_x = pos_x;
+        stretch_px = s_px;
+        let mag = stretch_px.abs();
+        let cap_w = btn_w + mag * 1.15;
+        let cap_h = (24.0 - mag * 0.25).max(20.0);
+        let cap_cx = pos_x + 7.0 + stretch_px * 0.25;
+        let cap_r = Rect::new(cap_cx - cap_w * 0.5, bar.y + (24.0 - cap_h) * 0.5, cap_w, cap_h);
+        d2d.fill_rounded_rect(cap_r, 8.0, Color::white(0.095));
+        if mag > 0.6 {
+            d2d.stroke_rounded_rect(cap_r, 8.0, 0.85, Color::white((mag / 7.5) * 0.16));
+        }
+    }
+
+    for (tab, key, icon, tip, btn) in visible_tabs {
         let is_act = active == tab;
         let fg = if is_act {
             Color::white(0.98)
@@ -131,18 +149,6 @@ pub fn draw_top_bar(
         ) {
             act.select_tab = Some(tab);
         }
-        if is_act {
-            has_active_left_tab = true;
-            let target_x = btn.center_x() - 7.0;
-            if *indicator_x <= 0.0 {
-                *indicator_x = target_x;
-            } else {
-                *indicator_x += (target_x - *indicator_x) * ind_k;
-                if (*indicator_x - target_x).abs() < 0.2 {
-                    *indicator_x = target_x;
-                }
-            }
-        }
 
         // Subtle live activity indicator dots on Desk / Music tab buttons
         if tab == ActiveTab::Desk && focus_running {
@@ -150,13 +156,14 @@ pub fn draw_top_bar(
         } else if tab == ActiveTab::Music && media_playing {
             d2d.fill_circle(btn.right() - 4.5, btn.y + 5.0, 2.0, accent);
         }
-
-        x += step_x;
     }
 
-    if has_active_left_tab && *indicator_x > 0.0 {
+    if active_target_x.is_some() && *indicator_x > 0.0 {
+        let mag = stretch_px.abs();
+        let line_w = 14.0 + mag * 1.1;
+        let line_x = *indicator_x + 7.0 + stretch_px * 0.25 - line_w * 0.5;
         d2d.fill_rounded_rect(
-            Rect::new(*indicator_x, bar.bottom() - 1.5, 14.0, 2.0),
+            Rect::new(line_x, bar.bottom() - 1.5, line_w, 2.0),
             1.0,
             Color::white(0.95),
         );
@@ -399,11 +406,33 @@ pub fn draw_island_bottom_bar(
 
     {
         let total_items_w = (n_main as f32) * isl_step + 10.0 + 3.0 * isl_step - (isl_step - isl_btn_w);
-        let mut x = cx - total_items_w * 0.5;
+        let start_x = cx - total_items_w * 0.5;
         let btn_y = pill_cy - 11.5;
-        let mut has_active_main = false;
+        let mut active_target_x: Option<f32> = None;
+        for (i, &(tab, _, _, _)) in visible_tabs.iter().enumerate() {
+            if active == tab {
+                let bx = start_x + i as f32 * isl_step;
+                active_target_x = Some(bx + isl_btn_w * 0.5 - 6.0);
+                break;
+            }
+        }
+        let mut isl_stretch_px = 0.0f32;
+        if let Some(target_x) = active_target_x {
+            let (pos_x, s_px) = hits.step_liquid_px("tb_isl_ind", target_x, input.dt);
+            *indicator_x = pos_x;
+            isl_stretch_px = s_px;
+            let mag = isl_stretch_px.abs();
+            let cap_w = isl_btn_w + mag * 1.05;
+            let cap_h = (23.0 - mag * 0.25).max(19.0);
+            let cap_cx = pos_x + 6.0 + isl_stretch_px * 0.25;
+            d2d.fill_rounded_rect(
+                Rect::new(cap_cx - cap_w * 0.5, btn_y + (23.0 - cap_h) * 0.5, cap_w, cap_h),
+                8.0,
+                Color::white(0.095 * icon_alpha),
+            );
+        }
 
-        let ind_k = (1.0 - (-20.0 * input.dt.max(0.001)).exp()).clamp(0.08, 1.0);
+        let mut x = start_x;
         for (tab, key, icon, tip) in visible_tabs {
             let btn = Rect::new(x, btn_y, isl_btn_w, 23.0);
             let is_act = active == tab;
@@ -421,18 +450,6 @@ pub fn draw_island_bottom_bar(
                 input,
             ) {
                 act.select_tab = Some(tab);
-            }
-            if is_act {
-                has_active_main = true;
-                let target_x = btn.center_x() - 6.0;
-                if *indicator_x <= 0.0 || (*indicator_x - target_x).abs() > 260.0 {
-                    *indicator_x = target_x;
-                } else {
-                    *indicator_x += (target_x - *indicator_x) * ind_k;
-                    if (*indicator_x - target_x).abs() < 0.2 {
-                        *indicator_x = target_x;
-                    }
-                }
             }
             if tab == ActiveTab::Desk && focus_running {
                 d2d.fill_circle(
@@ -452,9 +469,12 @@ pub fn draw_island_bottom_bar(
             x += isl_step;
         }
 
-        if has_active_main && *indicator_x > 0.0 {
+        if active_target_x.is_some() && *indicator_x > 0.0 {
+            let mag = isl_stretch_px.abs();
+            let line_w = 12.0 + mag * 1.05;
+            let line_x = *indicator_x + 6.0 + isl_stretch_px * 0.25 - line_w * 0.5;
             d2d.fill_rounded_rect(
-                Rect::new(*indicator_x, pill_r.bottom() - 2.5, 12.0, 2.0),
+                Rect::new(line_x, pill_r.bottom() - 2.5, line_w, 2.0),
                 1.0,
                 Color::white(0.92 * icon_alpha),
             );

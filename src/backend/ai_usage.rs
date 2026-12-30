@@ -1508,6 +1508,9 @@ fn run_hidden_cli_blocking(exe: &Path, args: &[&str], timeout: Duration) -> Opti
     }
 }
 
+/// `agy usage` takes 9 seconds on a quiet machine and twice that while Antigravity itself is working.
+const AGY_USAGE_TIMEOUT: Duration = Duration::from_secs(25);
+
 async fn try_fetch_agy_usage(force_refresh: bool, allow_spawn: bool) -> Option<AiLimitItem> {
     let now_s = now_unix_secs();
     if let Ok(g) = agy_cache().lock() {
@@ -1563,7 +1566,7 @@ async fn try_fetch_agy_usage(force_refresh: bool, allow_spawn: bool) -> Option<A
     };
 
     let cli_out = tokio::task::spawn_blocking(move || {
-        run_hidden_cli_blocking(&agy_bin, &["usage", "--json"], Duration::from_secs(8))
+        run_hidden_cli_blocking(&agy_bin, &["usage", "--json"], AGY_USAGE_TIMEOUT)
     })
     .await
     .ok()
@@ -1579,7 +1582,7 @@ async fn try_fetch_agy_usage(force_refresh: bool, allow_spawn: bool) -> Option<A
             let auth = p.is_none() && is_agy_auth_error(&out.stderr, &out.stdout);
             if p.is_none() {
                 let reason = if out.timed_out {
-                    "timeout (8s)".to_string()
+                    format!("timeout ({}s)", AGY_USAGE_TIMEOUT.as_secs())
                 } else if auth {
                     "belum login (auth required)".to_string()
                 } else {
@@ -2086,10 +2089,10 @@ mod tests {
 
         if let Some(agy) = find_binary_path(&["agy.exe"], Some(r"agy\bin\agy.exe")) {
             let t0 = std::time::Instant::now();
-            let out = run_hidden_cli_blocking(&agy, &["usage", "--json"], Duration::from_secs(8))
+            let out = run_hidden_cli_blocking(&agy, &["usage", "--json"], AGY_USAGE_TIMEOUT)
                 .expect("hidden CLI should execute without failing spawn");
             assert!(!out.timed_out, "agy usage --json should not hang");
-            assert!(t0.elapsed() < Duration::from_secs(8));
+            assert!(t0.elapsed() < AGY_USAGE_TIMEOUT);
         }
     }
 }

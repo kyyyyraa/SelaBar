@@ -686,7 +686,7 @@ fn draw_companion_card(
             accent.with_alpha(if fh.hovered { 1.0 } else { 0.92 }),
         );
         d2d.draw_text(
-            tr(settings.is_id(), "FOCUS", "FOKUS"),
+            "FOCUS",
             f_pill,
             &TextStyle::default()
                 .size(8.5)

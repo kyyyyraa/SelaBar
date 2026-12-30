@@ -65,6 +65,10 @@ impl ApprovalGate {
             .unwrap_or(false)
     }
 
+    pub fn any_pending(&self) -> bool {
+        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
     pub fn deny_all(&self) {
         let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         for (_, tx) in guard.drain() {
@@ -238,6 +242,7 @@ pub async fn check_dsl_or_prompt(
             ts,
             options: vec![],
             multi_select: false,
+            ..Default::default()
         },
     ));
 

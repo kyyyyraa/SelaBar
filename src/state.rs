@@ -281,6 +281,12 @@ pub struct Settings {
     pub bridge_secret: String,
     #[serde(default = "default_false")]
     pub gcal_enabled: bool,
+    /// Google refused the refresh token, so only a new login can bring the sync back.
+    #[serde(default)]
+    pub gcal_needs_login: bool,
+    /// Record text that looks like a password (hidden and encrypted) instead of skipping it.
+    #[serde(default = "default_true")]
+    pub clipboard_keep_secrets: bool,
     #[serde(default)]
     pub gcal_client_id: String,
     #[serde(default)]
@@ -424,6 +430,8 @@ impl Default for Settings {
             bridge_secret_sealed: String::new(),
             bridge_secret: String::new(),
             gcal_enabled: false,
+            gcal_needs_login: false,
+            clipboard_keep_secrets: true,
             gcal_client_id: String::new(),
             gcal_client_secret_sealed: String::new(),
             gcal_client_secret: String::new(),

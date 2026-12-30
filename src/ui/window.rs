@@ -116,8 +116,8 @@ pub trait UiApp {
         _input: &UiInput,
         _canvas_w: f32,
         _canvas_h: f32,
-    ) -> (CursorKind, bool) {
-        (CursorKind::Arrow, false)
+    ) -> (CursorKind, u32) {
+        (CursorKind::Arrow, 0)
     }
     fn on_settings_window_closed(&mut self) {}
     fn on_shutdown(&mut self) {}
@@ -206,7 +206,7 @@ pub(crate) struct WindowHost<A: UiApp> {
     hotkeys: HotkeyManager,
     store: StoreManager,
     input: UiInput,
-    start_time: Instant,
+    pub(crate) start_time: Instant,
     last_frame: Instant,
     pending_surrogate: Option<u16>,
     tracking_leave: bool,

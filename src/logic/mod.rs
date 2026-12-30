@@ -1,4 +1,6 @@
+pub mod app_guide;
 pub mod ask;
+pub mod desktop_action;
 pub mod executor;
 pub mod grounding;
 pub mod harness;
@@ -8,3 +10,6 @@ pub mod line_dsl;
 pub mod lyrics;
 pub mod memory;
 pub mod router;
+pub(crate) mod screen_reader;
+pub mod shell_policy;
+pub(crate) mod takeover;

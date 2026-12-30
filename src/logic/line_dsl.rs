@@ -1,7 +1,5 @@
 //! Streaming line-by-line action DSL parser and microsecond safety classifier.
 
-use crate::backend::ui_auto::ElementTable;
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum DslCommand {
     PressElem(u32),
@@ -36,79 +34,35 @@ pub enum SafetyVerdict {
     },
 }
 
-const RISKY_STEMS: &[&str] = &[
-    "delete",
-    "hapus",
-    "remove",
-    "format",
-    "pay",
-    "bayar",
-    "transfer",
-    "checkout",
-    "buy",
-    "beli",
-    "send money",
-    "kirim uang",
-    "password",
-    "sandi",
-    "token",
-    "revoke",
-    "uninstall",
-    "reset",
-    "shutdown",
-    "restart",
-    "submit order",
-    "publish",
-    "kirim email",
-    "send email",
-    "authorize",
-    "izinkan",
+const DESTRUCTIVE_KEYS: &[&str] = &["alt+f4", "shift+delete", "ctrl+q", "ctrl+alt+delete"];
+
+/// `canonical` comes from [`crate::backend::input::Chord::canonical`]. Delete is a normal editing
+/// key everywhere except in Explorer, where it removes files.
+pub fn is_destructive_key(canonical: &str, app: &str) -> bool {
+    DESTRUCTIVE_KEYS.contains(&canonical)
+        || (app.eq_ignore_ascii_case("explorer") && matches!(canonical, "delete" | "ctrl+d"))
+}
+
+/// Buttons that spend money, remove an account or change the system. Undoable edits such as
+/// "Delete layer" or "Format cells" are left out, or every editing task would stop to ask.
+const IRREVERSIBLE: &[&str] = &[
+    "bayar", "pay now", "pay with", "checkout", "place order", "buat pesanan", "buy now", "beli sekarang",
+    "beli langsung", "kirim uang", "send money", "transfer sekarang", "konfirmasi transfer", "confirm payment",
+    "konfirmasi pembayaran", "berlangganan sekarang", "subscribe and pay", "hapus akun", "delete account",
+    "delete repository", "hapus permanen", "delete permanently", "permanently delete", "kosongkan recycle bin",
+    "empty recycle bin", "uninstall", "copot pemasangan", "factory reset", "reset this pc", "reset pc ini",
+    "format disk", "format drive", "quick format", "shut down", "matikan komputer", "revoke",
+    // Granting access to an account or device.
+    "authorize", "grant access", "izinkan akses", "beri akses",
 ];
 
-const SAFE_KEYS: &[&str] = &[
-    "enter",
-    "return",
-    "space",
-    "backspace",
-    "pagedown",
-    "pageup",
-    "home",
-    "end",
-    "tab",
-    "shift+tab",
-    "up",
-    "down",
-    "left",
-    "right",
-    "escape",
-    "esc",
-    "ctrl+f",
-    "ctrl+t",
-    "ctrl+w",
-    "ctrl+tab",
-    "ctrl+shift+tab",
-    "ctrl+l",
-    "ctrl+c",
-    "ctrl+v",
-    "ctrl+a",
-    "ctrl+z",
-    "ctrl+plus",
-    "ctrl+=",
-    "ctrl+minus",
-    "ctrl+-",
-    "ctrl+0",
-    "f5",
-    "alt+left",
-    "alt+right",
-];
-
-const DESTRUCTIVE_KEYS: &[&str] = &[
-    "alt+f4",
-    "shift+delete",
-    "shift+del",
-    "ctrl+q",
-    "ctrl+alt+del",
-];
+pub fn irreversible_label(label: &str) -> Option<&'static str> {
+    let low = label.to_lowercase();
+    if matches!(low.trim(), "pay" | "buy" | "beli" | "transfer") {
+        return Some("pembayaran");
+    }
+    IRREVERSIBLE.iter().copied().find(|s| low.contains(s))
+}
 
 #[derive(Debug, Default)]
 pub struct LineCommandParser {
@@ -325,161 +279,9 @@ pub fn parse_dsl_line(line: &str) -> Option<DslCommand> {
     }
 }
 
-fn find_risky_stem(text: &str) -> Option<&'static str> {
-    let lower = text.to_ascii_lowercase();
-    RISKY_STEMS.iter().copied().find(|stem| lower.contains(stem))
-}
-
-fn classify_elem_action(
-    id: u32,
-    extra_text: Option<&str>,
-    table: Option<&ElementTable>,
-) -> SafetyVerdict {
-    if let Some(t) = extra_text {
-        if t.contains('\n') || t.contains('\r') {
-            return SafetyVerdict::NeedsApproval {
-                reason: "Teks multi-baris memerlukan persetujuan.".to_string(),
-            };
-        }
-        if let Some(stem) = find_risky_stem(t) {
-            return SafetyVerdict::NeedsApproval {
-                reason: format!("Teks mengandung kata berisiko ('{}').", stem),
-            };
-        }
-    }
-
-    let Some(tbl) = table else {
-        return SafetyVerdict::SafeFastPath;
-    };
-
-    let Some(elem) = tbl.find_by_id(id) else {
-        return SafetyVerdict::SafeFastPath;
-    };
-
-    if elem.is_password {
-        return SafetyVerdict::NeedsApproval {
-            reason: "Interaksi dengan kolom kata sandi memerlukan persetujuan.".to_string(),
-        };
-    }
-
-    for field in [elem.name.as_str(), elem.automation_id.as_str(), elem.help_text.as_str()] {
-        if let Some(stem) = find_risky_stem(field) {
-            return SafetyVerdict::NeedsApproval {
-                reason: format!("Label elemen mengandung kata berisiko ('{}').", stem),
-            };
-        }
-    }
-
-    if elem.is_dialog {
-        let lbl = if elem.name.trim().is_empty() {
-            format!("Klik #{}", id)
-        } else {
-            format!("Klik {}", elem.name.trim())
-        };
-        return SafetyVerdict::CountdownConfirm {
-            label: lbl,
-            reason: "Elemen berada di dalam dialog konfirmasi/sistem.".to_string(),
-            secs: 12,
-            auto_confirm: true,
-        };
-    }
-
-    SafetyVerdict::SafeFastPath
-}
-
-pub fn classify_dsl_safety(cmd: &DslCommand, table: Option<&ElementTable>) -> SafetyVerdict {
-    match cmd {
-        DslCommand::GuideElem { .. }
-        | DslCommand::GuideXY { .. }
-        | DslCommand::GuideClear
-        | DslCommand::WaitMs(_)
-        | DslCommand::Say(_)
-        | DslCommand::Done(_)
-        | DslCommand::FocusElem(_)
-        | DslCommand::Scroll { .. }
-        | DslCommand::ClickXY(_, _)
-        | DslCommand::DoubleClickXY(_, _)
-        | DslCommand::DragXY(_, _, _, _) => SafetyVerdict::SafeFastPath,
-        DslCommand::PressElem(id) | DslCommand::ClickElem(id) => {
-            classify_elem_action(*id, None, table)
-        }
-        DslCommand::TypeElem { id, text } => classify_elem_action(*id, Some(text), table),
-        DslCommand::Point(desc) => {
-            if let Some(stem) = find_risky_stem(desc) {
-                SafetyVerdict::NeedsApproval {
-                    reason: format!("Target '{}' mengandung kata berisiko ('{}').", desc, stem),
-                }
-            } else {
-                SafetyVerdict::SafeFastPath
-            }
-        }
-        DslCommand::Key(k) => {
-            let norm: String = k
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect::<String>()
-                .to_ascii_lowercase();
-            if DESTRUCTIVE_KEYS.contains(&norm.as_str()) {
-                SafetyVerdict::CountdownConfirm {
-                    label: format!("Tekan {}", k),
-                    reason: format!("Shortcut '{}' dapat menutup atau menghapus data.", k),
-                    secs: 10,
-                    auto_confirm: false,
-                }
-            } else if SAFE_KEYS.contains(&norm.as_str()) || norm.len() == 1 {
-                SafetyVerdict::SafeFastPath
-            } else {
-                SafetyVerdict::SafeFastPath
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::ui_auto::ElementEntry;
-
-    fn sample_table() -> ElementTable {
-        ElementTable {
-            hwnd: 100,
-            pid: 42,
-            window_title: "Browser".to_string(),
-            screen_w: 1920,
-            screen_h: 1080,
-            hash: 1,
-            elements: vec![
-                ElementEntry {
-                    id: 1,
-                    role: "Button".to_string(),
-                    name: "Search".to_string(),
-                    automation_id: "btn_search".to_string(),
-                    ..Default::default()
-                },
-                ElementEntry {
-                    id: 2,
-                    role: "Button".to_string(),
-                    name: "Delete Account".to_string(),
-                    automation_id: "btn_del".to_string(),
-                    ..Default::default()
-                },
-                ElementEntry {
-                    id: 3,
-                    role: "Edit".to_string(),
-                    name: "Password".to_string(),
-                    is_password: true,
-                    ..Default::default()
-                },
-                ElementEntry {
-                    id: 4,
-                    role: "Button".to_string(),
-                    name: "OK".to_string(),
-                    is_dialog: true,
-                    ..Default::default()
-                },
-            ],
-        }
-    }
 
     #[test]
     fn streaming_parser_across_split_chunks() {
@@ -553,75 +355,30 @@ mod tests {
     }
 
     #[test]
-    fn safety_classifier_fast_path_vs_approval() {
-        let tbl = sample_table();
+    fn only_shortcuts_that_close_or_delete_are_destructive() {
+        let risky = |k: &str, app: &str| {
+            is_destructive_key(&crate::backend::input::parse_chord(k).unwrap().canonical(), app)
+        };
+        for k in ["Alt+F4", "shift+del", "Control + Q"] {
+            assert!(risky(k, "chrome"), "{k}");
+        }
+        for k in ["enter", "ctrl+t", "ctrl+z", "delete", "ctrl+d", "ctrl+x"] {
+            assert!(!risky(k, "photoshop"), "{k}");
+        }
+        assert!(risky("delete", "explorer") && risky("ctrl+d", "Explorer"));
+        assert!(!risky("ctrl+c", "explorer"));
+    }
 
-        assert_eq!(
-            classify_dsl_safety(&DslCommand::PressElem(1), Some(&tbl)),
-            SafetyVerdict::SafeFastPath
-        );
-        assert_eq!(
-            classify_dsl_safety(
-                &DslCommand::TypeElem {
-                    id: 1,
-                    text: "rust desktop".to_string(),
-                },
-                Some(&tbl)
-            ),
-            SafetyVerdict::SafeFastPath
-        );
-        assert_eq!(
-            classify_dsl_safety(&DslCommand::Key("ctrl+t".to_string()), Some(&tbl)),
-            SafetyVerdict::SafeFastPath
-        );
-        assert_eq!(
-            classify_dsl_safety(&DslCommand::Key("enter".to_string()), Some(&tbl)),
-            SafetyVerdict::SafeFastPath
-        );
-        assert!(matches!(
-            classify_dsl_safety(&DslCommand::Key("alt+f4".to_string()), Some(&tbl)),
-            SafetyVerdict::CountdownConfirm { .. }
-        ));
-
-        assert!(matches!(
-            classify_dsl_safety(&DslCommand::PressElem(2), Some(&tbl)),
-            SafetyVerdict::NeedsApproval { .. }
-        ));
-        assert!(matches!(
-            classify_dsl_safety(
-                &DslCommand::TypeElem {
-                    id: 3,
-                    text: "abc".to_string(),
-                },
-                Some(&tbl)
-            ),
-            SafetyVerdict::NeedsApproval { .. }
-        ));
-        assert!(matches!(
-            classify_dsl_safety(&DslCommand::PressElem(4), Some(&tbl)),
-            SafetyVerdict::CountdownConfirm { .. }
-        ));
-        assert_eq!(
-            classify_dsl_safety(&DslCommand::ClickXY(10, 20), Some(&tbl)),
-            SafetyVerdict::SafeFastPath
-        );
-        assert_eq!(
-            classify_dsl_safety(&DslCommand::Point("Search".to_string()), Some(&tbl)),
-            SafetyVerdict::SafeFastPath
-        );
-        assert!(matches!(
-            classify_dsl_safety(&DslCommand::Point("Delete Account".to_string()), Some(&tbl)),
-            SafetyVerdict::NeedsApproval { .. }
-        ));
-        assert!(matches!(
-            classify_dsl_safety(
-                &DslCommand::TypeElem {
-                    id: 1,
-                    text: "line1\nline2".to_string(),
-                },
-                Some(&tbl)
-            ),
-            SafetyVerdict::NeedsApproval { .. }
-        ));
+    #[test]
+    fn irreversible_buttons_ask_but_editing_buttons_do_not() {
+        for l in ["Bayar Sekarang", "Pay", "Place order", "Delete account", "Hapus Permanen", "Uninstall"] {
+            assert!(irreversible_label(l).is_some(), "{l}");
+        }
+        for l in [
+            "Search", "Delete layer", "Hapus klip", "Format Cells", "Format Painter", "Reset view", "Payment history",
+            "Remove background", "Show password", "Cari tiket", "Transfer learning", "",
+        ] {
+            assert!(irreversible_label(l).is_none(), "{l}");
+        }
     }
 }

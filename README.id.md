@@ -2,7 +2,7 @@
   <img src="assets/logo.png" alt="SelaBar Logo" width="96" />
 </p>
 
-<h1 align="center">SelaBar v0.4.1</h1>
+<h1 align="center">SelaBar v0.4.2</h1>
 
 <p align="center">
   <strong>Dynamic Island, Dynamic Notch &amp; Desktop AI Companion untuk Windows (Pure Rust + Direct2D)</strong>
@@ -37,7 +37,7 @@
 https://github.com/user-attachments/assets/49cb3445-0cde-4007-9b5c-757abb1a69f5
 
 <p align="center">
-  <a href="https://github.com/kyyyyraa/SelaBar/releases/latest"><strong>⬇ Unduh SelaBar v0.4.1</strong></a> &nbsp;•&nbsp;
+  <a href="https://github.com/kyyyyraa/SelaBar/releases/latest"><strong>⬇ Unduh SelaBar v0.4.2</strong></a> &nbsp;•&nbsp;
   <a href="CHANGELOG.md"><strong>📋 Changelog</strong></a> &nbsp;•&nbsp;
   <a href="https://github.com/kyyyyraa/SelaBar/stargazers"><strong>⭐ Kasih Star di GitHub</strong></a>
 </p>
@@ -79,7 +79,7 @@ https://github.com/user-attachments/assets/49cb3445-0cde-4007-9b5c-757abb1a69f5
   - **Calendar & Sinkronisasi Google Calendar 2-Arah (OAuth 2.0)**: Tampilan kalender bulanan *frameless* dengan kontras tanggal yang jelas, titik warna tiap kalender, **Hari Libur Nasional & Cuti Bersama Indonesia (2025–2027)** offline, dan **Detail Event** saat diklik (avatar peserta, lokasi, **Google Maps**, *Open in Google Calendar*, serta tombol **Join Meeting** 1-klik). Terhubung via Desktop PKCE OAuth (lengkap dengan tombol **Generate & Salin Link**) dengan auto-sync 5 menit dan tambah/edit/hapus jadwal 2-arah.
   - **Chat AI (`Alt+C`) — Multi-Sesi & Pemulihan Konteks (`↻ Lanjut`)**: Selector sesi & channel OpenBot dengan animasi **liquid morph**, tambah/ganti sesi (`+ Baru`, `/new`), tombol **Stop**, serta pemulihan konteks otomatis (**↻ Lanjut** / `"lanjutin"`).
   - **Teleprompter (BARU di v0.4.0)**: Tab teleprompter tepat di bawah webcam dengan fade atas-bawah, garis panduan mata, scrub scroll wheel, editor naskah multiline (tersimpan otomatis), serta **pil kontrol melayang di bawah notch** (Mulai/Jeda, Ulang, Kecepatan `−`/`+`, Ukuran Teks `A-`/`A+`, Edit, dan **Mode Suara**). Aktifkan **Mode Suara** agar teks bergulir halus *hanya saat kamu berbicara* (bandpass vokal 175–3800 Hz + atomic peak-hold + jeda `680ms`) dan otomatis melepas mikrofon saat dijeda/ditutup.
-- **Modal Tutorial & What's New Interaktif (BARU di v0.4.1)**: Otomatis tampil saat install baru dan setiap update versi baru dengan 7 preview animasi fitur, tombol lewati kapan saja (`Lewati` / `Esc`), serta **`Atur di Pengaturan →`** yang langsung membuka tab Pengaturan terkait. Bisa dibuka ulang kapan saja di **Settings → General → App Updates → `Tutorial`**.
+- **Modal Panduan & Yang Baru Interaktif (Diperbarui di v0.4.2)**: Otomatis muncul saat pemasangan baru dan setelah pembaruan versi (menampilkan ringkasan **Yang baru di v0.4.2** khusus saat update) dengan 7 slide animasi alur cara pakai (buka notch & pindah tab, ngobrol suara dengan tutup otomatis saat pamit, tugas layar & kartu izin, atur tab browser lewat suara, musik & lirik, Fokus & Teleprompter, serta Integrasi & Cari pengaturan), tombol lewati kapan saja (`Lewati` / `Esc`), dan pintasan langsung ke bagian Pengaturan terkait. Bisa dibuka ulang kapan saja di **Pengaturan → Umum → Pembaruan Aplikasi → `Panduan`**.
 - **Notifications (+ Klik Kanan DND)**: Pusat riwayat notifikasi Windows dengan tombol salin **OTP** 1-klik, balas cepat, notifikasi update aplikasi, dan mode *Do Not Disturb*.
 
 ### 2. New Mode Ask (`Ctrl+Alt+C`): Kalkulator Instan, Translate & Spotlight Launcher
@@ -112,7 +112,7 @@ https://github.com/user-attachments/assets/49cb3445-0cde-4007-9b5c-757abb1a69f5
 - **Integrasi OpenBot Desktop (2-Arah & MCP)**: Sambungkan SelaBar ke **OpenBot** dengan deteksi otomatis daftar bot & channel (lengkap dengan avatar khas OpenBot), kirim chat AI langsung ke bot pilihanmu, plus **Local MCP Bridge** terenkripsi DPAPI agar OpenBot bisa membaca & mengelola jadwal kalender, tugas, rak file, serta notifikasi SelaBar.
 - **Koneksi Google Calendar (Gmail OAuth 2.0 · 2-Arah)**: Di **Settings → Integrasi**, UI tampil ringkas berupa kartu logo **OpenBot** dan **Google Calendar (Gmail)** — klik logonya untuk membuka pengaturannya. Tersedia tombol **Generate & Salin Link**, sinkronisasi otomatis, serta **Asisten Setup Ramah Pemula**.
 - **Notch Hooks AI Agent & Pilihan Jawaban Interaktif**: Aktifkan hook satu per satu untuk **Claude Code, Codex CLI, OpenCode, Antigravity (`agy`), dan ZCode**, plus tab **Asisten** terpisah untuk `SOUL.md`, **Memory**, dan API Key AI.
-- **Installer Resmi & Notifikasi Auto-Update**: Tersedia `SelaBar-v0.4.0-Setup.exe` (terdaftar resmi di *Windows Settings → Apps*, Start Menu & Desktop shortcut) lengkap dengan cek update otomatis saat startup + tiap 6 jam (popup notch + Notification Hub + tombol unduh 1-klik di **Settings → Umum**).
+- **Installer Resmi & Auto-Update Bertanda Tangan**: Tersedia `SelaBar-v0.4.2-Setup.exe` (terdaftar resmi di *Windows Settings → Apps*, Start Menu & Desktop shortcut) lengkap dengan cek update otomatis saat startup + tiap 6 jam serta verifikasi tanda tangan installer di **Pengaturan → Umum**.
 
 ### 6. Multi-Provider AI (Auto-Fallback), Approval Card & Keamanan
 - Mendukung **Google Gemini (AI Studio API Key)**, **OpenAI-Compatible**, serta **Local / Custom Router** dengan auto-fallback bila salah satu endpoint limit/error, serta mode akses **Auto / Manual**.
@@ -122,8 +122,8 @@ https://github.com/user-attachments/assets/49cb3445-0cde-4007-9b5c-757abb1a69f5
 
 ## Cara Download & Menjalankan (GitHub Releases)
 
-1. **Rekomendasi (Installer)**: Unduh **`SelaBar-v0.4.0-Setup.exe`** dari halaman [GitHub Releases](https://github.com/kyyyyraa/SelaBar/releases/latest) dan jalankan — otomatis memasang ke `%LOCALAPPDATA%\Programs\SelaBar`, membuat shortcut Start Menu & Desktop, serta terdaftar resmi di *Windows Settings → Apps* untuk uninstall bersih.
-2. **Opsi Portabel**: Unduh **`SelaBar-v0.4.0-win64-portable.zip`** atau **`SelaBar.exe`** langsung.
+1. **Rekomendasi (Installer)**: Unduh **`SelaBar-v0.4.2-Setup.exe`** dari halaman [GitHub Releases](https://github.com/kyyyyraa/SelaBar/releases/latest) dan jalankan — otomatis memasang ke `%LOCALAPPDATA%\Programs\SelaBar`, membuat shortcut Start Menu & Desktop, serta terdaftar resmi di *Windows Settings → Apps* untuk uninstall bersih.
+2. **Opsi Portabel**: Unduh **`SelaBar-v0.4.2-win64-portable.zip`** atau **`SelaBar.exe`** langsung.
 3. *(Opsional)* Buka **Settings → Integrasi** dan klik logo **OpenBot** atau **Google Calendar** untuk menyambungkan integrasi 2-arah (atau minta bantuan asisten SelaBar langsung di Chat/Ask!).
 4. *(Opsional)* Untuk mengaktifkan input suara offline (Whisper), tekan `Ctrl+Alt+V` lalu pilih **Download** → pilih versi **CPU (~190 MB)** atau **CUDA (~882 MB)**.
 5. Buka **Settings → Asisten** untuk mengisi Google Gemini (AI Studio API Key), endpoint OpenAI-Compatible, atau Local Router, `SOUL.md`, Memori, serta Mode Akses (**Auto / Manual**).
@@ -149,7 +149,7 @@ Prasyarat: Rust toolchain stabil + Windows 10/11 SDK (`rc.exe`).
 # Jalankan unit test
 cargo test -- --skip resolves_whisper_cuda_and_model_locally
 
-# Build binary release (otomatis menyematkan icon.ico & metadata v0.4.0)
+# Build binary release (otomatis menyematkan icon.ico & metadata v0.4.2)
 cargo build --release --bin SelaBar
 
 # Kemas aset rilis ke folder dist\

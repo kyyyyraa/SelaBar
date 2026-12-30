@@ -170,6 +170,28 @@ pub fn run() {
                 initial_start_on_boot, e
             ));
         }
+        match crate::backend::agent_hooks::upgrade_installed_agent_hooks() {
+            Ok(report) => {
+                if !report.upgraded.is_empty() {
+                    crate::backend::logfile::append(&format!(
+                        "[startup] auto-upgraded active agent hooks: {:?}",
+                        report.upgraded
+                    ));
+                }
+                if !report.failed.is_empty() {
+                    crate::backend::logfile::append(&format!(
+                        "[startup] auto-upgrade agent hooks gagal sebagian: {:?}",
+                        report.failed
+                    ));
+                }
+            }
+            Err(e) => {
+                crate::backend::logfile::append(&format!(
+                    "[startup] auto-upgrade agent hooks gagal: {}",
+                    e
+                ));
+            }
+        }
     });
 
     // Initial async hydration (active SMTC track)
@@ -275,18 +297,32 @@ pub fn run() {
         });
     }
 
+    if let Some(note) = svc.store.take_recovery_note() {
+        svc.ui.send(UiEvent::NotifArrived(crate::backend::notif::internal_notice(
+            "Data SelaBar dipulihkan",
+            &note,
+            crate::backend::notif::LINK_BACKUP,
+        )));
+    }
+
     // Startup + 1-minute background Google Calendar 2-way sync poller
     {
         let u = svc.ui.clone();
         let st = svc.store.clone();
         svc.rt.spawn(async move {
             tokio::time::sleep(Duration::from_secs(4)).await;
+            let mut delay = 60;
             loop {
                 let s = st.get_settings();
-                if s.gcal_enabled && !st.read_gcal_refresh_token(None).is_empty() {
-                    let _ = crate::backend::gcal::sync_events(&st, &u).await;
+                let mut ok = true;
+                if s.gcal_enabled
+                    && !s.gcal_needs_login
+                    && !st.read_gcal_refresh_token(None).is_empty()
+                {
+                    ok = crate::backend::gcal::sync_events(&st, &u).await.is_ok();
                 }
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                delay = crate::backend::gcal::next_sync_delay_secs(delay, ok);
+                tokio::time::sleep(Duration::from_secs(delay)).await;
             }
         });
     }

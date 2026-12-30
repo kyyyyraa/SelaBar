@@ -41,6 +41,8 @@ fn copy_clip_entry(entry: &ClipboardEntry) {
             }
         }
         let _ = clipboard::copy_image_bytes_silent(entry.image.as_bytes());
+    } else if entry.kind == clipboard::KIND_SECRET {
+        let _ = clipboard::copy_secret_silent(&entry.text);
     } else {
         let _ = clipboard::copy_text_silent(&entry.text);
     }
@@ -386,37 +388,42 @@ pub fn draw_files(
 ) {
     let hdr = Rect::new(notch_rect.x + 14.0, notch_rect.y + 38.0, notch_rect.w - 28.0, 26.0);
 
-    // 1. Segmented Control: Clipboard | Files (smooth sliding highlight pill)
+    // 1. Segmented Control: Clipboard | Files (liquid sliding highlight pill with directional stretch)
     let seg_r = Rect::new(hdr.x, hdr.y, 136.0, 26.0);
     d2d.fill_rounded_rect(seg_r, 13.0, Color::white(0.06));
     d2d.stroke_rounded_rect(seg_r, 13.0, 1.0, Color::white(0.09));
 
     let seg_target = if state.sub == FilesSubTab::Files { 1.0 } else { 0.0 };
-    smooth_var(&mut state.seg_anim, seg_target, 18.0, input.dt);
+    let (seg_pos, seg_stretch) = hits.step_segmented("files_sub_tab", seg_target, input.dt);
+    state.seg_anim = seg_pos;
 
     let clip_btn = Rect::new(seg_r.x + 3.0, seg_r.y + 3.0, 72.0, 20.0);
     let files_btn = Rect::new(seg_r.x + 76.0, seg_r.y + 3.0, 57.0, 20.0);
-    let pill_x = clip_btn.x + (files_btn.x - clip_btn.x) * state.seg_anim;
-    let pill_w = clip_btn.w + (files_btn.w - clip_btn.w) * state.seg_anim;
-    let active_pill = Rect::new(pill_x, seg_r.y + 3.0, pill_w, 20.0);
-    d2d.fill_rounded_rect(active_pill, 10.0, Color::white(0.16));
-    d2d.stroke_rounded_rect(active_pill, 10.0, 1.0, Color::white(0.16));
+    let base_x = clip_btn.x + (files_btn.x - clip_btn.x) * seg_pos.clamp(0.0, 1.0);
+    let base_w = clip_btn.w + (files_btn.w - clip_btn.w) * seg_pos.clamp(0.0, 1.0);
+    let extra_w = (seg_stretch.abs() * 14.0).min(12.0);
+    let pill_w = (base_w + extra_w).min(seg_r.w - 6.0);
+    let pill_h = (20.0 - seg_stretch.abs() * 2.2).max(17.5);
+    let min_px = seg_r.x + 3.0;
+    let max_px = (seg_r.right() - 3.0 - pill_w).max(min_px);
+    let pill_x = (base_x + base_w * 0.5 + seg_stretch * 6.0 - pill_w * 0.5).clamp(min_px, max_px);
+    let active_pill = Rect::new(pill_x, seg_r.y + (seg_r.h - pill_h) * 0.5, pill_w, pill_h);
+    d2d.fill_rounded_rect(active_pill, pill_h * 0.5, Color::white(0.16));
+    d2d.stroke_rounded_rect(active_pill, pill_h * 0.5, 1.0, Color::white(0.16));
 
     let segs: [(FilesSubTab, &str, &str, Rect); 2] = [
         (FilesSubTab::Clipboard, "files_tab_clip", "Clipboard", clip_btn),
         (FilesSubTab::Files, "files_tab_files", "Files", files_btn),
     ];
-    for (tab_kind, hit_id, label, br) in segs {
+    for (idx, (tab_kind, hit_id, label, br)) in segs.into_iter().enumerate() {
         let active = state.sub == tab_kind;
         let h = hits.register(hit_id.to_string(), br, CursorKind::Pointer, None, input);
         if !active && h.hovered {
             d2d.fill_rounded_rect(br, 10.0, Color::white(0.06));
         }
-        let fg = if active {
-            Color::white(0.96)
-        } else {
-            Color::white(if h.hovered { 0.85 } else { 0.56 })
-        };
+        let act_w = (1.0 - (seg_pos - idx as f32).abs()).clamp(0.0, 1.0);
+        let idle_fg = Color::white(if h.hovered { 0.85 } else { 0.56 });
+        let fg = idle_fg.lerp(Color::white(0.96), act_w);
         d2d.draw_text(
             label,
             br,
@@ -1083,8 +1090,15 @@ fn draw_clipboard_cards(
                     }
                 } else {
                     let is_f = is_file_clip(entry);
+                    let is_secret = entry.kind == clipboard::KIND_SECRET;
                     d2d.draw_icon(
-                        if is_f { IconId::FileText } else { IconId::AlignLeft },
+                        if is_secret {
+                            IconId::Lock
+                        } else if is_f {
+                            IconId::FileText
+                        } else {
+                            IconId::AlignLeft
+                        },
                         Rect::new(card.x + 11.0, card.y + 10.5, 11.0, 11.0),
                         Color::white(0.55),
                         1.85,
@@ -1099,8 +1113,11 @@ fn draw_clipboard_cards(
                             .color(Color::white(0.55))
                             .vcenter(),
                     );
+                    let masked = is_secret.then(|| {
+                        format!("{}\n{}", tr(is_id, "Password", "Kata sandi"), clipboard::mask_secret(&entry.text))
+                    });
                     d2d.draw_text(
-                        &entry.text,
+                        masked.as_deref().unwrap_or(&entry.text),
                         Rect::new(card.x + 11.0, card.y + 30.0, card.w - 22.0, 62.0),
                         &TextStyle::default()
                             .size(11.0)
@@ -1737,24 +1754,18 @@ fn draw_phone_share(
         state.phone_open = false;
         return;
     }
-    let copied = input.now_ms < state.phone_link_copied_until_ms;
-    let copy_r = Rect::new(stop_r.x - 84.0, strip.y, 78.0, 22.0);
-    if draw_pill_btn(
+    let copy_r = Rect::new(stop_r.x - 94.0, strip.y, 88.0, 22.0);
+    if crate::ui::widgets::draw_copy_btn(
         d2d,
         hits,
         "phone_share_copy",
         copy_r,
-        if copied {
-            tr(is_id, "Copied!", "Tersalin!")
-        } else {
-            tr(is_id, "Copy link", "Salin link")
-        },
-        false,
-        Some(if copied { Color::rgb(52, 211, 153) } else { accent }),
+        "Copy URL",
         input,
     ) {
         let _ = clipboard::copy_text_silent(&snap.url);
-        state.phone_link_copied_until_ms = input.now_ms + 1600;
+        hits.mark_copied("phone_share_copy", input.now_ms);
+        state.phone_link_copied_until_ms = input.now_ms + 1_200;
     }
 
     let body_y = strip.y + 28.0;

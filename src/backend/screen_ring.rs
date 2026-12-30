@@ -25,6 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN,
 };
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+};
 
 /// Scoped RAII guard for per-monitor V2 physical-pixel coordinates on the current thread
 /// (ported from DeskDive's `PhysicalPixels`, Apache-2.0/MIT). Safe on pooled Tokio threads.
@@ -67,6 +70,10 @@ const NOISY_TILE_THRESHOLD: f32 = 1.5;
 const NOISY_TILE_STREAK: u8 = 3;
 const MAX_JPEG_WIDTH: u32 = 1280;
 const JPEG_QUALITY: u8 = 70;
+/// At 1280 px, 12 px labels on a 1920 px screen are unreadable and the model starts zooming.
+/// Enough for buttons and icons. Small text reaches the model through OCR.
+const AGENT_JPEG_WIDTH: u32 = 1280;
+const AGENT_JPEG_QUALITY: u8 = 78;
 
 #[derive(Debug, Clone)]
 pub struct CapturedScreenFrame {
@@ -124,6 +131,30 @@ pub fn compute_mad_96x60(prev: &[u8; 96 * 60], curr: &[u8; 96 * 60]) -> f32 {
         sum += (prev[i] as i32 - curr[i] as i32).unsigned_abs() as u64;
     }
     sum as f32 / THUMB_LEN as f32
+}
+
+/// Blacks out everything that lies in none of `rects` `(x, y, w, h)`.
+fn keep_only_rects(bgra: &mut [u8], w: i32, h: i32, origin: (i32, i32), rects: &[(i32, i32, i32, i32)]) {
+    let stride = w.max(0) as usize * 4;
+    if stride == 0 {
+        return;
+    }
+    for (y, row) in bgra.chunks_exact_mut(stride).take(h.max(0) as usize).enumerate() {
+        let sy = origin.1 + y as i32;
+        let mut spans: Vec<(i32, i32)> = rects
+            .iter()
+            .filter(|r| sy >= r.1 && sy < r.1 + r.3)
+            .map(|r| ((r.0 - origin.0).clamp(0, w), (r.0 + r.2 - origin.0).clamp(0, w)))
+            .collect();
+        spans.sort_unstable();
+        let mut dark_from = 0;
+        for (a, b) in spans.into_iter().chain([(w, w)]) {
+            if a > dark_from {
+                row[dark_from as usize * 4..a as usize * 4].fill(0);
+            }
+            dark_from = dark_from.max(b);
+        }
+    }
 }
 
 /// Masks pixels outside `rect_ltrb` (`(left, top, right, bottom)` in screen coords) to pure black (`0x000000`).
@@ -246,7 +277,7 @@ impl NoisyTileTracker {
     }
 }
 
-struct GdiDib {
+pub(crate) struct GdiDib {
     hdc_mem: HDC,
     hbmp: windows::Win32::Graphics::Gdi::HBITMAP,
     old_obj: HGDIOBJ,
@@ -258,7 +289,19 @@ struct GdiDib {
 unsafe impl Send for GdiDib {}
 
 impl GdiDib {
-    unsafe fn ensure(&mut self, hdc_screen: HDC, w: i32, h: i32) -> bool {
+    pub(crate) fn dc(&self) -> HDC {
+        self.hdc_mem
+    }
+
+    /// Top-down BGRA pixels of the last blit. Empty before the first `ensure`.
+    pub(crate) fn pixels(&self) -> &[u8] {
+        if self.bits.is_null() {
+            return &[];
+        }
+        unsafe { std::slice::from_raw_parts(self.bits, self.w as usize * self.h as usize * 4) }
+    }
+
+    pub(crate) unsafe fn ensure(&mut self, hdc_screen: HDC, w: i32, h: i32) -> bool {
         if w <= 0 || h <= 0 {
             return false;
         }
@@ -348,6 +391,37 @@ impl Drop for GdiDib {
     }
 }
 
+/// Monitor (in physical pixels) that shows the window the user works in. The agent looks at and
+/// clicks on this one, so apps on a second screen work too.
+pub fn active_monitor_rect() -> (i32, i32, i32, i32) {
+    let _px = PhysicalPixels::enter();
+    monitor_rect_of(foreground_non_self_hwnd_and_rect().0)
+}
+
+fn monitor_rect_of(hwnd: isize) -> (i32, i32, i32, i32) {
+    unsafe {
+        if hwnd != 0 {
+            let mon = MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let r = mi.rcMonitor;
+                if r.right > r.left && r.bottom > r.top {
+                    return (r.left, r.top, r.right - r.left, r.bottom - r.top);
+                }
+            }
+        }
+        (
+            0,
+            0,
+            GetSystemMetrics(SM_CXSCREEN).max(1),
+            GetSystemMetrics(SM_CYSCREEN).max(1),
+        )
+    }
+}
+
 fn foreground_non_self_hwnd_and_rect() -> (isize, Option<(i32, i32, i32, i32)>) {
     unsafe {
         let self_pid = std::process::id();
@@ -421,6 +495,15 @@ fn encode_bgra_to_jpeg_scaled(
     let mut encoder = JpegEncoder::new_with_quality(&mut cursor, quality);
     encoder.encode_image(&final_img).ok()?;
     Some((jpeg_bytes, out_w, out_h))
+}
+
+fn intersect_rect(
+    a: (i32, i32, i32, i32),
+    b: (i32, i32, i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
+    let (x0, y0) = (a.0.max(b.0), a.1.max(b.1));
+    let (x1, y1) = ((a.0 + a.2).min(b.0 + b.2), (a.1 + a.3).min(b.1 + b.3));
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
 }
 
 /// Captures an exact physical-pixel screen rectangle `(x, y, w, h)` directly as a high-quality JPEG
@@ -510,24 +593,25 @@ struct ScreenRingInner {
     dib: Mutex<GdiDib>,
     worker: Mutex<Option<JoinHandle<()>>>,
     changed: Arc<tokio::sync::Notify>,
+    closeup: Mutex<Option<CapturedScreenFrame>>,
+    /// When the agent last changed the screen. Older frames show the state before that.
+    acted_at_ms: AtomicU64,
+    /// Area covered by the newest screenshot; `norm_x`/`norm_y` are relative to it.
+    view: Mutex<Option<(i32, i32, i32, i32)>>,
+    /// Area covered by the newest close-up, for `on_closeup` coordinates.
+    closeup_view: Mutex<Option<(i32, i32, i32, i32)>>,
 }
 
 impl ScreenRingInner {
-    fn capture_raw_and_gate(
-        &self,
-        force_accept: bool,
-    ) -> Option<CapturedScreenFrame> {
+    /// One copy of the active monitor, with everything outside the active window blacked out in
+    /// private mode.
+    fn grab(&self) -> Option<(Vec<u8>, crate::backend::screen_probe::Area, isize)> {
         let _px = PhysicalPixels::enter();
         let private = self.private_mode.load(Ordering::Relaxed);
-        let uia_hash = self.uia_hash.load(Ordering::Relaxed);
         let (target_hwnd, target_rect) = foreground_non_self_hwnd_and_rect();
+        let (sx, sy, sw, sh) = monitor_rect_of(target_hwnd);
 
-        let (mut bgra, sw, sh, sx, sy) = unsafe {
-            let sw = GetSystemMetrics(SM_CXSCREEN);
-            let sh = GetSystemMetrics(SM_CYSCREEN);
-            if sw <= 0 || sh <= 0 {
-                return None;
-            }
+        let mut bgra = unsafe {
             let hdc_screen = GetDC(None);
             if hdc_screen.0.is_null() {
                 return None;
@@ -544,8 +628,8 @@ impl ScreenRingInner {
                 sw,
                 sh,
                 Some(hdc_screen),
-                0,
-                0,
+                sx,
+                sy,
                 SRCCOPY | CAPTUREBLT,
             )
             .is_ok();
@@ -554,18 +638,32 @@ impl ScreenRingInner {
             if !blt_ok || !flushed {
                 return None;
             }
-            let byte_len = (sw as usize) * (sh as usize) * 4;
-            let slice = std::slice::from_raw_parts(dib.bits, byte_len);
-            (slice.to_vec(), sw, sh, 0i32, 0i32)
+            dib.pixels().to_vec()
         };
 
         if private {
             if let Some(rect) = target_rect {
-                mask_outside_rect_bgra(&mut bgra, sw as u32, sh as u32, sx, sy, rect);
+                let desktop = crate::backend::open_windows::Desktop::now();
+                let more: Vec<_> = if desktop.front == target_hwnd { desktop.active_rects() } else { Vec::new() };
+                if more.len() > 1 {
+                    keep_only_rects(&mut bgra, sw, sh, (sx, sy), &more);
+                } else {
+                    mask_outside_rect_bgra(&mut bgra, sw as u32, sh as u32, sx, sy, rect);
+                }
             } else {
                 bgra.fill(0);
             }
         }
+        *self.view.lock().unwrap_or_else(|e| e.into_inner()) = Some((sx, sy, sw, sh));
+        Some((bgra, (sx, sy, sw, sh), target_hwnd))
+    }
+
+    fn capture_raw_and_gate(
+        &self,
+        force_accept: bool,
+    ) -> Option<CapturedScreenFrame> {
+        let uia_hash = self.uia_hash.load(Ordering::Relaxed);
+        let (bgra, (sx, sy, sw, sh), target_hwnd) = self.grab()?;
 
         let curr_thumb = downsample_96x60_gray(&bgra, sw as u32, sh as u32);
         let now_ms = now_epoch_ms();
@@ -676,6 +774,10 @@ impl ScreenRingService {
                 dib: Mutex::new(GdiDib::default()),
                 worker: Mutex::new(None),
                 changed: Arc::new(tokio::sync::Notify::new()),
+                closeup: Mutex::new(None),
+                acted_at_ms: AtomicU64::new(0),
+                view: Mutex::new(None),
+                closeup_view: Mutex::new(None),
             }),
         }
     }
@@ -774,7 +876,9 @@ impl ScreenRingService {
     pub fn capture_now_if_stale(&self, max_age_ms: u64) -> Option<CapturedScreenFrame> {
         let now_ms = now_epoch_ms();
         if let Some(latest) = self.latest_frame() {
-            if now_ms.saturating_sub(latest.captured_at_ms) <= max_age_ms {
+            let after_action =
+                latest.captured_at_ms >= self.inner.acted_at_ms.load(Ordering::Relaxed);
+            if after_action && now_ms.saturating_sub(latest.captured_at_ms) <= max_age_ms {
                 return Some(latest);
             }
         }
@@ -789,47 +893,79 @@ impl ScreenRingService {
         self.inner.uia_hash.store(hash, Ordering::Relaxed);
     }
 
-    /// Captures a lightweight 96x60 luma thumbnail (zero JPEG encoding) for fast before/after
-    /// local visual effect verification after desktop actions.
-    pub fn capture_gray_thumb_now(&self) -> Option<[u8; THUMB_LEN]> {
-        let _px = PhysicalPixels::enter();
-        let (bgra, sw, sh) = unsafe {
-            let sw = GetSystemMetrics(SM_CXSCREEN);
-            let sh = GetSystemMetrics(SM_CYSCREEN);
-            if sw <= 0 || sh <= 0 {
-                return None;
-            }
-            let hdc_screen = GetDC(None);
-            if hdc_screen.0.is_null() {
-                return None;
-            }
-            let mut dib = self.inner.dib.lock().unwrap_or_else(|e| e.into_inner());
-            if !dib.ensure(hdc_screen, sw, sh) {
-                let _ = ReleaseDC(None, hdc_screen);
-                return None;
-            }
-            let blt_ok = BitBlt(
-                dib.hdc_mem,
-                0,
-                0,
-                sw,
-                sh,
-                Some(hdc_screen),
-                0,
-                0,
-                SRCCOPY | CAPTUREBLT,
-            )
-            .is_ok();
-            let flushed = GdiFlush().as_bool();
-            let _ = ReleaseDC(None, hdc_screen);
-            if !blt_ok || !flushed {
-                return None;
-            }
-            let byte_len = (sw as usize) * (sh as usize) * 4;
-            let slice = std::slice::from_raw_parts(dib.bits, byte_len);
-            (slice.to_vec(), sw as u32, sh as u32)
+    /// Leaves a close-up for the next observation the model receives.
+    pub fn set_pending_closeup(&self, frame: CapturedScreenFrame) {
+        *self.inner.closeup_view.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h));
+        *self.inner.closeup.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+    }
+
+    pub fn take_pending_closeup(&self) -> Option<CapturedScreenFrame> {
+        self.inner.closeup.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Call after every click, key or scroll, so no later step reads a frame from before it.
+    pub fn note_action(&self) {
+        self.inner.acted_at_ms.store(now_epoch_ms(), Ordering::Relaxed);
+    }
+
+    pub fn view_rect(&self) -> (i32, i32, i32, i32) {
+        self.inner
+            .view
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(active_monitor_rect)
+    }
+
+    pub fn closeup_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        *self.inner.closeup_view.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The raw picture behind [`Self::capture_for_agent`], private mode included.
+    pub fn pixels(&self) -> Option<(Vec<u8>, crate::backend::screen_probe::Area, isize)> {
+        self.inner.grab()
+    }
+
+    /// A screenshot sharp enough to read small labels. Bypasses the ring, which stays small for
+    /// the live video stream.
+    pub fn capture_for_agent(&self) -> Option<CapturedScreenFrame> {
+        let (bgra, (x, y, w, h), target_hwnd) = self.inner.grab()?;
+        let (jpeg_bytes, width, height) = encode_bgra_to_jpeg_scaled(
+            &bgra,
+            w as u32,
+            h as u32,
+            AGENT_JPEG_WIDTH,
+            AGENT_JPEG_QUALITY,
+        )?;
+        Some(CapturedScreenFrame {
+            seq: 0,
+            captured_at_ms: now_epoch_ms(),
+            width,
+            height,
+            screen_x: x,
+            screen_y: y,
+            screen_w: w,
+            screen_h: h,
+            target_hwnd,
+            jpeg_bytes,
+            diff_score: 100.0,
+        })
+    }
+
+    /// Sharp crop of `rect`, blacked out outside the active window while private mode is on.
+    pub fn capture_closeup(
+        &self,
+        rect: (i32, i32, i32, i32),
+        max_edge: u32,
+    ) -> Option<CapturedScreenFrame> {
+        let allowed = if self.inner.private_mode.load(Ordering::Relaxed) {
+            let _px = PhysicalPixels::enter();
+            let (l, t, r, b) = foreground_non_self_hwnd_and_rect().1?;
+            intersect_rect(rect, (l, t, r - l, b - t))?
+        } else {
+            rect
         };
-        Some(downsample_96x60_gray(&bgra, sw, sh))
+        capture_region_jpeg(allowed, max_edge)
     }
 }
 
@@ -887,6 +1023,26 @@ mod tests {
         assert!(uia4);
         assert!(mad4 > 0.9);
         assert!(!tracker.is_tile_suppressed(0));
+    }
+
+    #[test]
+    fn closeup_in_private_mode_never_leaves_the_active_window() {
+        let win = (100, 100, 800, 600);
+        assert_eq!(intersect_rect((0, 0, 300, 300), win), Some((100, 100, 200, 200)));
+        assert_eq!(intersect_rect((200, 200, 50, 50), win), Some((200, 200, 50, 50)));
+        assert_eq!(intersect_rect((1000, 100, 50, 50), win), None);
+    }
+
+    #[test]
+    fn a_menu_and_its_window_stay_visible_in_private_mode() {
+        let mut px = vec![200u8; 10 * 6 * 4];
+        keep_only_rects(&mut px, 10, 6, (100, 50), &[(101, 51, 4, 3), (103, 52, 5, 3)]);
+        for y in 0..6 {
+            for x in 0..10 {
+                let kept = ((1..5).contains(&x) && (1..4).contains(&y)) || ((3..8).contains(&x) && (2..5).contains(&y));
+                assert_eq!(px[(y * 10 + x) * 4] == 200, kept, "({x},{y})");
+            }
+        }
     }
 
     #[test]

@@ -166,7 +166,7 @@ async fn do_term(svc: &BackendServices, cmd: &str) -> String {
 
     let s = svc.store.get_settings();
     let needs_approval = s.dn_ai_access_mode.eq_ignore_ascii_case("manual")
-        || !crate::logic::executor::is_read_only_shell(c);
+        || !crate::logic::shell_policy::is_read_only_shell(c);
     if needs_approval {
         let (id, rx) = svc.approval.register();
         let ts = SystemTime::now()

@@ -236,6 +236,7 @@ pub fn draw_conversation(
     live_running: bool,
     live_ok: Option<bool>,
     voice_live: bool,
+    voice_rms: [f32; 5],
     state: &mut ConvoTabState,
     comp_renderer: &mut CompanionRenderer,
     comp_state: &mut CompanionState,
@@ -1078,7 +1079,9 @@ pub fn draw_conversation(
         if inp_h > 38.0 {
             cap_style.radius = 13.0;
         }
-        cap_style.pad_right = 62.0;
+        let is_mic_recording = voice_live && svc.voice.is_recording();
+        let mic_w = if is_mic_recording { 50.0 } else { 22.0 };
+        cap_style.pad_right = if is_mic_recording { 86.0 } else { 62.0 };
         let placeholder = match &state.target_mode {
             ChatTargetMode::OpenBotAgent { name, .. } if settings.openbot_enabled => {
                 format!("Tanya {} (OpenBot)...", name)
@@ -1101,29 +1104,62 @@ pub fn draw_conversation(
             append_unique_attachments(&mut state.attachments, act.pasted_attachments, 6);
         }
 
-        let mic_r = Rect::new(inp_r.right() - 52.0, inp_r.bottom() - 27.0, 22.0, 22.0);
+        let mic_r = Rect::new(inp_r.right() - 30.0 - mic_w, inp_r.bottom() - 27.0, mic_w, 22.0);
         let mh = hits.register(
             "convo_mic_btn",
             mic_r,
             CursorKind::Pointer,
-            Some(format!("Live Voice AI ({})", settings.hotkey_voice)),
+            Some(if is_mic_recording {
+                "Stop Live Voice (Esc)".to_string()
+            } else {
+                format!("Live Voice AI ({})", settings.hotkey_voice)
+            }),
             input,
         );
-        d2d.fill_circle(
-            mic_r.center_x(),
-            mic_r.center_y(),
-            11.0,
-            Color::white(if mh.hovered { 0.16 } else { 0.08 }),
-        );
-        d2d.draw_icon(
-            IconId::Mic,
-            Rect::new(mic_r.center_x() - 5.5, mic_r.center_y() - 5.5, 11.0, 11.0),
-            Color::white(if mh.hovered { 0.96 } else { 0.72 }),
-            2.0,
-            1.0,
-        );
+        if is_mic_recording {
+            let em = Color::rgb(52, 211, 153);
+            d2d.fill_rounded_rect(
+                mic_r,
+                11.0,
+                em.with_alpha(if mh.hovered { 0.28 } else { 0.18 }),
+            );
+            d2d.stroke_rounded_rect(mic_r, 11.0, 1.0, em.with_alpha(0.55));
+            d2d.draw_icon(
+                IconId::Mic,
+                Rect::new(mic_r.x + 5.5, mic_r.center_y() - 5.5, 11.0, 11.0),
+                em,
+                2.0,
+                1.0,
+            );
+            crate::ui::widgets::draw_mic_spectrum(
+                d2d,
+                Rect::new(mic_r.x + 19.0, mic_r.center_y() - 6.0, 25.0, 12.0),
+                &voice_rms,
+                true,
+                em,
+            );
+        } else {
+            d2d.fill_circle(
+                mic_r.center_x(),
+                mic_r.center_y(),
+                11.0,
+                Color::white(if mh.hovered { 0.16 } else { 0.08 }),
+            );
+            d2d.draw_icon(
+                IconId::Mic,
+                Rect::new(mic_r.center_x() - 5.5, mic_r.center_y() - 5.5, 11.0, 11.0),
+                Color::white(if mh.hovered { 0.96 } else { 0.72 }),
+                2.0,
+                1.0,
+            );
+        }
         if mh.clicked {
-            executor::start_voice_session(svc.clone(), PttMode::Command, true);
+            if is_mic_recording {
+                svc.stop_all_voice();
+                svc.ui.send(UiEvent::VoiceLiveActive(false));
+            } else {
+                executor::start_voice_session(svc.clone(), PttMode::Command, true);
+            }
             return;
         }
 

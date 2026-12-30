@@ -46,7 +46,7 @@ struct CachedRef {
     scroll_gen: u64,
 }
 
-unsafe fn read_runtime_id(el: &IUIAutomationElement) -> Vec<i32> {
+pub(crate) unsafe fn read_runtime_id(el: &IUIAutomationElement) -> Vec<i32> {
     let Ok(psa) = el.GetRuntimeId() else {
         return Vec::new();
     };
@@ -215,19 +215,19 @@ unsafe fn invoke_or_click_element(
         if let Ok(sel) =
             el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         {
-            if sel.Select().is_ok() {
+            if reached(&sel.Select()) {
                 return true;
             }
         }
         if let Ok(inv) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
-            if inv.Invoke().is_ok() {
+            if reached(&inv.Invoke()) {
                 return true;
             }
         }
         if let Ok(acc) = el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
             UIA_LegacyIAccessiblePatternId,
         ) {
-            if acc.DoDefaultAction().is_ok() {
+            if reached(&acc.DoDefaultAction()) {
                 return true;
             }
         }
@@ -2071,6 +2071,17 @@ mod tests {
     use super::{compute_wheel_delta, format_interactive_tag, is_youtube_skip_ad_label};
 
     #[test]
+    fn a_busy_app_counts_as_pressed_so_nothing_presses_again() {
+        use windows_core::{Error, HRESULT};
+        let timeout = Error::from_hresult(HRESULT(0x8013_1505_u32 as i32));
+        let refused = Error::from_hresult(HRESULT(0x8004_0201_u32 as i32));
+        assert!(super::reached(&Ok(())) && super::reached(&Err(timeout.clone())));
+        assert!(!super::reached(&Err(refused.clone())));
+        assert!(super::pressed(Err(timeout), "Invoke").is_ok());
+        assert!(super::pressed(Err(refused), "Invoke").is_err());
+    }
+
+    #[test]
     fn youtube_skip_ad_label_matcher() {
         assert!(is_youtube_skip_ad_label("Lewati iklan"));
         assert!(is_youtube_skip_ad_label("  Lewati  "));
@@ -2302,24 +2313,23 @@ pub fn compute_element_table_hash(elements: &[ElementEntry]) -> u64 {
     h
 }
 
-static LAST_ELEMENT_TABLE: OnceLock<Mutex<ElementTable>> = OnceLock::new();
+static SHOWN_ELEMENT_TABLE: Mutex<Option<ElementTable>> = Mutex::new(None);
 
-fn store_element_table(table: &ElementTable) {
-    let slot = LAST_ELEMENT_TABLE.get_or_init(|| Mutex::new(ElementTable::default()));
-    if let Ok(mut g) = slot.lock() {
-        *g = table.clone();
-    }
+/// Records the table the model was shown. `#7` always means item 7 of this table: renumbering on a
+/// later capture would silently point it at another control.
+pub fn remember_shown_table(table: &ElementTable) {
+    *SHOWN_ELEMENT_TABLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(table.clone());
 }
 
-pub fn cached_element_table() -> Option<ElementTable> {
-    let slot = LAST_ELEMENT_TABLE.get_or_init(|| Mutex::new(ElementTable::default()));
-    slot.lock()
-        .ok()
+pub fn shown_element_table() -> Option<ElementTable> {
+    SHOWN_ELEMENT_TABLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
         .filter(|t| t.hwnd != 0 || !t.elements.is_empty())
-        .map(|t| t.clone())
 }
 
-fn role_name_for_control_type(ct: i32) -> &'static str {
+pub(crate) fn role_name_for_control_type(ct: i32) -> &'static str {
     if ct == UIA_ButtonControlTypeId.0 {
         "Button"
     } else if ct == UIA_EditControlTypeId.0 {
@@ -2402,17 +2412,11 @@ pub fn capture_element_table(target_hwnd: Option<isize>, max_items: usize) -> El
         UIA_IsPasswordPropertyId, UIA_NamePropertyId, UIA_ProcessIdPropertyId,
         UIA_WindowIsModalPropertyId,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId, SM_CXSCREEN, SM_CYSCREEN,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, GetWindowThreadProcessId};
 
     let hwnd = pick_target_hwnd(target_hwnd);
-    let (screen_w, screen_h) = unsafe {
-        (
-            GetSystemMetrics(SM_CXSCREEN).max(1),
-            GetSystemMetrics(SM_CYSCREEN).max(1),
-        )
-    };
+    let (screen_x, screen_y, screen_w, screen_h) =
+        crate::backend::screen_ring::active_monitor_rect();
     if hwnd == 0 || max_items == 0 {
         return ElementTable {
             screen_w,
@@ -2431,6 +2435,7 @@ pub fn capture_element_table(target_hwnd: Option<isize>, max_items: usize) -> El
     };
 
     let elements = std::thread::spawn(move || unsafe {
+        let _px = crate::backend::screen_ring::PhysicalPixels::enter();
         let init_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let out = (|| -> Vec<ElementEntry> {
             let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(
@@ -2519,7 +2524,6 @@ pub fn capture_element_table(target_hwnd: Option<isize>, max_items: usize) -> El
                 let ct = el.CachedControlType().map(|c| c.0).unwrap_or(0);
                 let role = role_name_for_control_type(ct).to_string();
                 let enabled = el.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
-                let el_pid = el.CachedProcessId().unwrap_or(pid as i32) as u32;
                 let automation_id = el
                     .CachedAutomationId()
                     .map(|s| s.to_string())
@@ -2589,13 +2593,13 @@ pub fn capture_element_table(target_hwnd: Option<isize>, max_items: usize) -> El
                     rect,
                     cx,
                     cy,
-                    norm_x: norm_coord(cx, screen_w),
-                    norm_y: norm_coord(cy, screen_h),
+                    norm_x: norm_coord(cx - screen_x, screen_w),
+                    norm_y: norm_coord(cy - screen_y, screen_h),
                     enabled,
                     is_password,
                     is_dialog,
                     hwnd,
-                    pid: el_pid,
+                    pid,
                     runtime_id,
                 });
                 next_id += 1;
@@ -2611,7 +2615,7 @@ pub fn capture_element_table(target_hwnd: Option<isize>, max_items: usize) -> El
     .unwrap_or_default();
 
     let hash = compute_element_table_hash(&elements);
-    let table = ElementTable {
+    ElementTable {
         hwnd,
         pid,
         window_title,
@@ -2619,9 +2623,7 @@ pub fn capture_element_table(target_hwnd: Option<isize>, max_items: usize) -> El
         screen_h,
         elements,
         hash,
-    };
-    store_element_table(&table);
-    table
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2649,38 +2651,46 @@ fn verify_hwnd_pid(hwnd: isize, expected_pid: u32) -> Result<HWND, String> {
     Ok(h)
 }
 
-unsafe fn find_element_in_hwnd_bg(
+pub(crate) unsafe fn find_by_runtime_id(
     uia: &IUIAutomation,
-    elem: &ElementEntry,
+    root: &IUIAutomationElement,
+    runtime_id: &[i32],
 ) -> Option<IUIAutomationElement> {
     use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
     use windows::Win32::System::Variant::{VARIANT, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_I4};
     use windows::Win32::UI::Accessibility::UIA_RuntimeIdPropertyId;
 
+    if runtime_id.is_empty() {
+        return None;
+    }
+    let psa = SafeArrayCreateVector(VT_I4, 0, runtime_id.len() as u32);
+    if psa.is_null() {
+        return None;
+    }
+    for (idx, val) in runtime_id.iter().enumerate() {
+        let i = idx as i32;
+        let mut v = *val;
+        let _ = SafeArrayPutElement(psa, &i, &mut v as *mut i32 as *mut _);
+    }
+    let mut var = VARIANT::default();
+    var.Anonymous.Anonymous = core::mem::ManuallyDrop::new(VARIANT_0_0 {
+        vt: windows::Win32::System::Variant::VARENUM(VT_ARRAY.0 | VT_I4.0),
+        wReserved1: 0,
+        wReserved2: 0,
+        wReserved3: 0,
+        Anonymous: VARIANT_0_0_0 { parray: psa },
+    });
+    let cond = uia.CreatePropertyCondition(UIA_RuntimeIdPropertyId, &var).ok()?;
+    root.FindFirst(TreeScope_Descendants, &cond).ok()
+}
+
+unsafe fn find_element_in_hwnd_bg(
+    uia: &IUIAutomation,
+    elem: &ElementEntry,
+) -> Option<IUIAutomationElement> {
     let root = uia.ElementFromHandle(HWND(elem.hwnd as *mut _)).ok()?;
-    if !elem.runtime_id.is_empty() {
-        let len = elem.runtime_id.len() as u32;
-        let psa = SafeArrayCreateVector(VT_I4, 0, len);
-        if !psa.is_null() {
-            for (idx, val) in elem.runtime_id.iter().enumerate() {
-                let i = idx as i32;
-                let mut v = *val;
-                let _ = SafeArrayPutElement(psa, &i, &mut v as *mut i32 as *mut _);
-            }
-            let mut var = VARIANT::default();
-            var.Anonymous.Anonymous = core::mem::ManuallyDrop::new(VARIANT_0_0 {
-                vt: windows::Win32::System::Variant::VARENUM(VT_ARRAY.0 | VT_I4.0),
-                wReserved1: 0,
-                wReserved2: 0,
-                wReserved3: 0,
-                Anonymous: VARIANT_0_0_0 { parray: psa },
-            });
-            if let Ok(cond) = uia.CreatePropertyCondition(UIA_RuntimeIdPropertyId, &var) {
-                if let Ok(found) = root.FindFirst(TreeScope_Descendants, &cond) {
-                    return Some(found);
-                }
-            }
-        }
+    if let Some(found) = find_by_runtime_id(uia, &root, &elem.runtime_id) {
+        return Some(found);
     }
 
     // Fallback: match by name & approximate center within the same hwnd only.
@@ -2739,78 +2749,48 @@ pub fn bg_press_element(elem: &ElementEntry) -> Result<String, String> {
         UIA_ExpandCollapsePatternId,
     };
 
-    let res = run_with_bg_element(elem, |el| unsafe {
+    run_with_bg_element(elem, |el| unsafe {
+        // Use the first pattern the control offers and stop there.
         if let Ok(inv) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
-            if inv.Invoke().is_ok() {
-                return Ok("Element invoked via InvokePattern.".to_string());
-            }
+            return pressed(inv.Invoke(), "Invoke");
         }
         if let Ok(tog) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
-            if tog.Toggle().is_ok() {
-                return Ok("Element toggled via TogglePattern.".to_string());
-            }
+            return pressed(tog.Toggle(), "Toggle");
         }
         if let Ok(sel) =
             el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         {
-            if sel.Select().is_ok() {
-                return Ok("Element selected via SelectionItemPattern.".to_string());
-            }
+            return pressed(sel.Select(), "Select");
         }
         if let Ok(ec) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
             UIA_ExpandCollapsePatternId,
         ) {
-            let st = ec.CurrentExpandCollapseState().ok();
-            let op_ok = if st == Some(ExpandCollapseState_Collapsed) {
-                ec.Expand().is_ok()
+            return if ec.CurrentExpandCollapseState().ok() == Some(ExpandCollapseState_Collapsed) {
+                pressed(ec.Expand(), "Expand")
             } else {
-                ec.Collapse().is_ok()
+                pressed(ec.Collapse(), "Collapse")
             };
-            if op_ok {
-                return Ok("Element toggled via ExpandCollapsePattern.".to_string());
-            }
         }
-        if let Ok(acc) = el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
-            UIA_LegacyIAccessiblePatternId,
-        ) {
-            if acc.DoDefaultAction().is_ok() {
-                return Ok("Element activated via LegacyIAccessible::DoDefaultAction.".to_string());
-            }
-        }
-        Err("No supported UIA press pattern.".to_string())
-    });
-
-    if res.is_ok() {
-        return res;
-    }
-    bg_click_xy(elem.hwnd, elem.pid, elem.cx, elem.cy, false)
+        Err("Elemen ini tidak punya pola tekan UIA.".to_string())
+    })
 }
 
-pub fn bg_type_element(elem: &ElementEntry, text: &str) -> Result<String, String> {
-    let text_owned = text.to_string();
-    let res = run_with_bg_element(elem, move |el| unsafe {
-        if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
-            let bstr = windows_core::BSTR::from(text_owned.as_str());
-            if vp.SetValue(&bstr).is_ok() {
-                return Ok("Text set via ValuePattern.".to_string());
-            }
-        }
-        Err("ValuePattern not supported on target element.".to_string())
-    });
-    if res.is_ok() {
-        return res;
+/// Whether a UIA press got to the control. A timeout means the app is still busy with it, so another
+/// way of pressing would press twice.
+fn reached(res: &windows_core::Result<()>) -> bool {
+    const UIA_E_TIMEOUT: i32 = 0x8013_1505_u32 as i32;
+    match res {
+        Ok(()) => true,
+        Err(e) => e.code().0 == UIA_E_TIMEOUT,
     }
-    // Background fallback: post WM_CHAR directly to the verified hwnd after focusing element.
-    let h = verify_hwnd_pid(elem.hwnd, elem.pid)?;
-    let _ = bg_focus_element(elem);
-    unsafe {
-        use windows::Win32::Foundation::{LPARAM, WPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CHAR};
-        for ch in text.encode_utf16() {
-            let _ = PostMessageW(Some(h), WM_CHAR, WPARAM(ch as usize), LPARAM(0));
-        }
+}
+
+fn pressed(res: windows_core::Result<()>, pattern: &str) -> Result<String, String> {
+    match &res {
+        Ok(()) => Ok(format!("Ditekan ({pattern}).")),
+        Err(_) if reached(&res) => Ok(format!("Ditekan ({pattern}), aplikasinya masih memproses.")),
+        Err(e) => Err(format!("{pattern} gagal: {:?}", e.code())),
     }
-    Ok("Text posted via WM_CHAR.".to_string())
 }
 
 pub fn bg_focus_element(elem: &ElementEntry) -> Result<String, String> {
@@ -2819,167 +2799,6 @@ pub fn bg_focus_element(elem: &ElementEntry) -> Result<String, String> {
             .map(|_| "Element focused via UIA SetFocus.".to_string())
             .map_err(|e| format!("SetFocus gagal: {:?}", e))
     })
-}
-
-fn pack_lparam_xy(x: i32, y: i32) -> windows::Win32::Foundation::LPARAM {
-    let lo = (x as i16 as u16) as u32;
-    let hi = ((y as i16 as u16) as u32) << 16;
-    windows::Win32::Foundation::LPARAM((lo | hi) as isize)
-}
-
-pub fn bg_click_xy(
-    hwnd: isize,
-    expected_pid: u32,
-    sx: i32,
-    sy: i32,
-    right_click: bool,
-) -> Result<String, String> {
-    use windows::Win32::Foundation::WPARAM;
-    use windows::Win32::Graphics::Gdi::ScreenToClient;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    };
-
-    let h = verify_hwnd_pid(hwnd, expected_pid)?;
-    unsafe {
-        let mut pt = POINT { x: sx, y: sy };
-        let _ = ScreenToClient(h, &mut pt);
-        let lp = pack_lparam_xy(pt.x, pt.y);
-        if right_click {
-            let _ = PostMessageW(Some(h), WM_RBUTTONDOWN, WPARAM(0x0002), lp);
-            let _ = PostMessageW(Some(h), WM_RBUTTONUP, WPARAM(0), lp);
-            Ok(format!("Background right-click posted at ({}, {}).", pt.x, pt.y))
-        } else {
-            let _ = PostMessageW(Some(h), WM_LBUTTONDOWN, WPARAM(0x0001), lp);
-            let _ = PostMessageW(Some(h), WM_LBUTTONUP, WPARAM(0), lp);
-            Ok(format!("Background click posted at ({}, {}).", pt.x, pt.y))
-        }
-    }
-}
-
-pub fn bg_double_click_xy(
-    hwnd: isize,
-    expected_pid: u32,
-    sx: i32,
-    sy: i32,
-) -> Result<String, String> {
-    use windows::Win32::Foundation::WPARAM;
-    use windows::Win32::Graphics::Gdi::ScreenToClient;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        PostMessageW, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    };
-
-    let h = verify_hwnd_pid(hwnd, expected_pid)?;
-    unsafe {
-        let mut pt = POINT { x: sx, y: sy };
-        let _ = ScreenToClient(h, &mut pt);
-        let lp = pack_lparam_xy(pt.x, pt.y);
-        let _ = PostMessageW(Some(h), WM_LBUTTONDOWN, WPARAM(0x0001), lp);
-        let _ = PostMessageW(Some(h), WM_LBUTTONUP, WPARAM(0), lp);
-        let _ = PostMessageW(Some(h), WM_LBUTTONDBLCLK, WPARAM(0x0001), lp);
-        let _ = PostMessageW(Some(h), WM_LBUTTONUP, WPARAM(0), lp);
-        Ok(format!("Background double-click posted at ({}, {}).", pt.x, pt.y))
-    }
-}
-
-pub fn bg_scroll_xy(
-    hwnd: isize,
-    expected_pid: u32,
-    sx: i32,
-    sy: i32,
-    wheel_delta: i32,
-) -> Result<String, String> {
-    use windows::Win32::Foundation::WPARAM;
-    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_MOUSEWHEEL};
-
-    let h = verify_hwnd_pid(hwnd, expected_pid)?;
-    unsafe {
-        let delta_hi = ((wheel_delta as i16 as u16) as usize) << 16;
-        let lp = pack_lparam_xy(sx, sy);
-        let _ = PostMessageW(Some(h), WM_MOUSEWHEEL, WPARAM(delta_hi), lp);
-        Ok(format!("Background scroll delta={} posted at ({}, {}).", wheel_delta, sx, sy))
-    }
-}
-
-fn vk_from_key_name(key: &str) -> Option<u32> {
-    match key.trim().to_lowercase().as_str() {
-        "enter" | "return" => Some(0x0D),
-        "tab" => Some(0x09),
-        "esc" | "escape" => Some(0x1B),
-        "space" => Some(0x20),
-        "backspace" | "back" => Some(0x08),
-        "delete" | "del" => Some(0x2E),
-        "up" => Some(0x26),
-        "down" => Some(0x28),
-        "left" => Some(0x25),
-        "right" => Some(0x27),
-        "home" => Some(0x24),
-        "end" => Some(0x23),
-        "pgup" | "pageup" => Some(0x21),
-        "pgdn" | "pagedown" => Some(0x22),
-        "f1" => Some(0x70),
-        "f2" => Some(0x71),
-        "f3" => Some(0x72),
-        "f4" => Some(0x73),
-        "f5" => Some(0x74),
-        "f6" => Some(0x75),
-        "f7" => Some(0x76),
-        "f8" => Some(0x77),
-        "f9" => Some(0x78),
-        "f10" => Some(0x79),
-        "f11" => Some(0x7A),
-        "f12" => Some(0x7B),
-        other if other.len() == 1 => {
-            let c = other.as_bytes()[0].to_ascii_uppercase();
-            if c.is_ascii_alphanumeric() {
-                Some(c as u32)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-pub fn bg_send_key(hwnd: isize, expected_pid: u32, key_spec: &str) -> Result<String, String> {
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP};
-
-    let spec = key_spec.trim();
-    if spec.is_empty() {
-        return Err("key_spec kosong.".to_string());
-    }
-    let low = spec.to_lowercase();
-    if low.contains('+')
-        && (low.contains("ctrl") || low.contains("alt") || low.contains("shift") || low.contains("win"))
-    {
-        return Err(format!(
-            "Kombinasi modifier '{}' memerlukan mode Drive (Background Mode tidak dapat mengirim chord modifier via PostMessageW).",
-            spec
-        ));
-    }
-
-    let h = verify_hwnd_pid(hwnd, expected_pid)?;
-    if let Some(vk) = vk_from_key_name(spec) {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_KEYDOWN, WPARAM(vk as usize), LPARAM(0));
-            let _ = PostMessageW(
-                Some(h),
-                WM_KEYUP,
-                WPARAM(vk as usize),
-                LPARAM(0xC000_0001u32 as isize),
-            );
-        }
-        Ok(format!("Background key '{}' posted.", spec))
-    } else if spec.chars().count() == 1 {
-        let ch = spec.chars().next().unwrap();
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_CHAR, WPARAM(ch as usize), LPARAM(0));
-        }
-        Ok(format!("Background char '{}' posted.", ch))
-    } else {
-        Err(format!("Tombol '{}' tidak dikenali untuk Background Mode.", spec))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3146,55 +2965,765 @@ pub fn type_text_paced(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct DriveYieldGuard {
-    cursor_x: i32,
-    cursor_y: i32,
-    last_input_tick: u32,
+// ---------------------------------------------------------------------------
+// Antigravity Question Mirror: pure conversation/option matchers + UIA-only selector
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgySurface {
+    DesktopApp,
+    Ide,
+    Cli,
+    Other,
 }
 
-impl DriveYieldGuard {
-    pub fn capture() -> Self {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-        use windows::Win32::UI::WindowsAndMessaging::GetPhysicalCursorPos;
-        let _px = crate::backend::screen_ring::PhysicalPixels::enter();
-        unsafe {
-            let mut pt = POINT::default();
-            let _ = GetPhysicalCursorPos(&mut pt);
-            let mut lii = LASTINPUTINFO {
-                cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-                dwTime: 0,
-            };
-            let _ = GetLastInputInfo(&mut lii);
-            Self {
-                cursor_x: pt.x,
-                cursor_y: pt.y,
-                last_input_tick: lii.dwTime,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgyQuestionMode {
+    Blocking,
+    MirrorInForeground,
+    RedirectToAppOnly,
+}
+
+pub fn classify_agy_surface(transcript_path: &str) -> AgySurface {
+    let norm = transcript_path.trim().replace('\\', "/").to_lowercase();
+    if norm.contains("/antigravity-cli/") || norm.ends_with("/antigravity-cli") {
+        AgySurface::Cli
+    } else if norm.contains("/antigravity-ide/") || norm.ends_with("/antigravity-ide") {
+        AgySurface::Ide
+    } else if norm.contains("/antigravity/") || norm.ends_with("/antigravity") {
+        AgySurface::DesktopApp
+    } else {
+        AgySurface::Other
+    }
+}
+
+pub fn is_agy_desktop_process_stem(stem: &str, surface: AgySurface) -> bool {
+    let s = stem.trim().to_lowercase();
+    match surface {
+        AgySurface::DesktopApp => s == "antigravity",
+        AgySurface::Ide => s == "antigravity ide",
+        AgySurface::Cli | AgySurface::Other => false,
+    }
+}
+
+pub fn decide_agy_question_mode(
+    tool: &str,
+    surface: AgySurface,
+    multi_select: bool,
+    question_count: usize,
+    fg_matches_conversation: bool,
+) -> AgyQuestionMode {
+    if multi_select || question_count > 1 {
+        return AgyQuestionMode::RedirectToAppOnly;
+    }
+    if !tool.eq_ignore_ascii_case("antigravity") {
+        return AgyQuestionMode::Blocking;
+    }
+    if matches!(surface, AgySurface::Cli | AgySurface::Other) {
+        return AgyQuestionMode::Blocking;
+    }
+    if fg_matches_conversation {
+        AgyQuestionMode::MirrorInForeground
+    } else {
+        AgyQuestionMode::Blocking
+    }
+}
+
+pub fn normalize_uia_match_text(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn is_trivial_user_input(norm: &str) -> bool {
+    if norm.chars().count() < 8 {
+        return true;
+    }
+    matches!(
+        norm,
+        "continue"
+            | "lanjut"
+            | "lanjutkan"
+            | "teruskan"
+            | "proceed"
+            | "go ahead"
+            | "yes please"
+            | "oke lanjut"
+            | "ok lanjut"
+            | "terima kasih"
+            | "thank you"
+    )
+}
+
+fn distinctive_snippet(raw: &str, max_chars: usize) -> String {
+    let norm = normalize_uia_match_text(raw);
+    if norm.chars().count() <= max_chars {
+        return norm;
+    }
+    let prefix: String = norm.chars().take(max_chars).collect();
+    if let Some(sp) = prefix.rfind(' ') {
+        if sp >= max_chars / 2 {
+            return prefix[..sp].trim().to_string();
+        }
+    }
+    prefix.trim().to_string()
+}
+
+/// Pure check for whether the currently focused Antigravity window visibly displays THIS conversation.
+/// Requires a distinctive non-trivial `last_user_input` snippet (or full question text >= 12 chars)
+/// inside the foreground window's title or visible UIA text. Returns `false` when uncertain.
+pub fn conversation_matches_visible_texts(
+    last_user_input: &str,
+    question_text: &str,
+    window_title: &str,
+    visible_texts: &[String],
+) -> bool {
+    let mut needles: Vec<String> = Vec::new();
+    let trimmed_input = last_user_input.trim();
+    if !trimmed_input.is_empty() {
+        let first_line = trimmed_input
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        let fl_snip = distinctive_snippet(first_line, 72);
+        if !is_trivial_user_input(&fl_snip) {
+            needles.push(fl_snip);
+        }
+        let full_snip = distinctive_snippet(trimmed_input, 72);
+        if !is_trivial_user_input(&full_snip) && !needles.contains(&full_snip) {
+            needles.push(full_snip);
+        }
+    }
+    let q_norm = distinctive_snippet(question_text, 96);
+    if q_norm.chars().count() >= 12 && !needles.contains(&q_norm) {
+        needles.push(q_norm);
+    }
+    if needles.is_empty() {
+        return false;
+    }
+
+    let title_norm = normalize_uia_match_text(window_title);
+    if needles.iter().any(|n| title_norm.contains(n.as_str())) {
+        return true;
+    }
+
+    let mut joined = String::new();
+    for t in visible_texts {
+        let tn = normalize_uia_match_text(t);
+        if tn.is_empty() {
+            continue;
+        }
+        if needles.iter().any(|n| tn.contains(n.as_str())) {
+            return true;
+        }
+        if joined.len() < 32_000 {
+            if !joined.is_empty() {
+                joined.push(' ');
+            }
+            joined.push_str(&tn);
+        }
+    }
+    needles.iter().any(|n| joined.contains(n.as_str()))
+}
+
+/// Exact full-text option matcher for Antigravity `<label><span>{id}</span><div>{text}</div></label>`
+/// and plain option elements. Rejects partial/substring matches.
+pub fn option_label_matches_uia_name(
+    uia_name: &str,
+    option_label: &str,
+    option_id: &str,
+    option_index_1based: usize,
+) -> bool {
+    let nu = normalize_uia_match_text(uia_name);
+    let no = normalize_uia_match_text(option_label);
+    if nu.is_empty() || no.is_empty() {
+        return false;
+    }
+    if nu == no {
+        return true;
+    }
+    if option_index_1based > 0 {
+        let num_space = format!("{option_index_1based} {no}");
+        let num_dot = format!("{option_index_1based}. {no}");
+        if nu == num_space || nu == num_dot {
+            return true;
+        }
+    }
+    let nid = normalize_uia_match_text(option_id);
+    if !nid.is_empty() && nid != no {
+        if nu == format!("{nid} {no}") || nu == format!("{nid}. {no}") {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_antigravity_submit_button_name(uia_name: &str) -> bool {
+    let n = normalize_uia_match_text(uia_name);
+    matches!(
+        n.as_str(),
+        "submit"
+            | "submit enter"
+            | "submit ↵"
+            | "submit ⏎"
+            | "submit return"
+            | "kirim"
+            | "kirim enter"
+            | "kirim ↵"
+    )
+}
+
+pub fn select_unique_index(indices: &[usize]) -> Result<usize, &'static str> {
+    match indices.len() {
+        0 => Err("not_found"),
+        1 => Ok(indices[0]),
+        _ => Err("ambiguous"),
+    }
+}
+
+/// Accepts ONLY genuine Antigravity question option elements:
+/// - elements whose AutomationId starts with `ask-opt-` (excluding the `__write_in__` row), OR
+/// - `RadioButton` elements (single-select question options, excluding write-in).
+/// Rejects ordinary `Button`, `ListItem`, `MenuItem`, `CheckBox`, etc. so options named e.g.
+/// "Review" or "Settings" can never activate an unrelated app button.
+pub fn is_genuine_agy_option_element(control_type: i32, automation_id: &str) -> bool {
+    let aid = automation_id.trim();
+    if aid.contains("__write_in__") {
+        return false;
+    }
+    if aid.starts_with("ask-opt-") {
+        return true;
+    }
+    control_type == UIA_RadioButtonControlTypeId.0
+}
+
+/// Ensures UIA scan completed over ALL discovered elements without hitting node cap or timeout.
+/// Uniqueness ("exactly one match") is unproven if any nodes remained unexamined.
+pub fn validate_complete_scan(
+    scanned: usize,
+    total: usize,
+    timed_out: bool,
+) -> Result<(), &'static str> {
+    if timed_out {
+        return Err("scan_timed_out");
+    }
+    if scanned < total {
+        return Err("scan_node_limit_truncated");
+    }
+    Ok(())
+}
+
+/// Checks whether a candidate option bounding rect lies inside the question group directly below
+/// the matched question header (used as an extra safety guard for RadioButtons without `ask-opt-*`).
+pub fn radio_belongs_to_question_group(question_rect: Option<RECT>, opt_rect: Option<RECT>) -> bool {
+    let (Some(qr), Some(or)) = (question_rect, opt_rect) else {
+        return false;
+    };
+    if qr.right <= qr.left || qr.bottom <= qr.top || or.right <= or.left || or.bottom <= or.top {
+        return false;
+    }
+    let dy = or.top - qr.top;
+    // Option rows render below (or closely aligned with) the question header within the same card.
+    dy >= -12 && dy <= 520 && or.left >= qr.left - 120 && or.right <= qr.right + 280
+}
+
+unsafe fn collect_window_uia_texts(hwnd: isize, max_nodes: usize, budget: Duration) -> Vec<String> {
+    let mut out = Vec::new();
+    let started = std::time::Instant::now();
+    let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+    let should_uninit = hr.is_ok();
+    if let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+    {
+        if let Ok(root) = uia.ElementFromHandle(HWND(hwnd as *mut _)) {
+            if let Ok(cond) = uia.CreateTrueCondition() {
+                if let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) {
+                    let total = arr.Length().unwrap_or(0).max(0) as usize;
+                    for i in 0..total.min(max_nodes) {
+                        if started.elapsed() >= budget {
+                            break;
+                        }
+                        let Ok(el) = arr.GetElement(i as i32) else {
+                            continue;
+                        };
+                        let ct = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
+                        if ct != UIA_TextControlTypeId.0
+                            && ct != UIA_ButtonControlTypeId.0
+                            && ct != UIA_RadioButtonControlTypeId.0
+                            && ct != UIA_ListItemControlTypeId.0
+                            && ct != UIA_GroupControlTypeId.0
+                        {
+                            continue;
+                        }
+                        if let Ok(nm) = el.CurrentName() {
+                            let s = nm.to_string();
+                            if !s.trim().is_empty() {
+                                out.push(s);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+    if should_uninit {
+        CoUninitialize();
+    }
+    out
+}
 
-    pub fn user_interfered(&self) -> bool {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-        use windows::Win32::UI::WindowsAndMessaging::GetPhysicalCursorPos;
-        let _px = crate::backend::screen_ring::PhysicalPixels::enter();
-        unsafe {
-            let mut pt = POINT::default();
-            if GetPhysicalCursorPos(&mut pt).is_ok() {
-                let dx = (pt.x - self.cursor_x).abs();
-                let dy = (pt.y - self.cursor_y).abs();
-                if dx > 12 || dy > 12 {
-                    return true;
-                }
-            }
-            let mut lii = LASTINPUTINFO {
-                cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-                dwTime: 0,
-            };
-            if GetLastInputInfo(&mut lii).as_bool() && lii.dwTime != self.last_input_tick {
+/// Checks if the foreground window is the Antigravity app AND visibly shows this exact conversation.
+/// Read-only: never moves mouse, never changes focus, never types.
+pub fn check_agy_conversation_in_foreground(
+    surface: AgySurface,
+    last_user_input: &str,
+    question_text: &str,
+) -> Option<isize> {
+    if !matches!(surface, AgySurface::DesktopApp | AgySurface::Ide) {
+        return None;
+    }
+    let (hwnd, stem, title) = crate::backend::system::foreground_window_info();
+    if hwnd == 0 || !is_agy_desktop_process_stem(&stem, surface) {
+        return None;
+    }
+    let texts = unsafe { collect_window_uia_texts(hwnd, 900, Duration::from_millis(240)) };
+    if conversation_matches_visible_texts(last_user_input, question_text, &title, &texts) {
+        Some(hwnd)
+    } else {
+        None
+    }
+}
+
+unsafe fn invoke_element_uia_only(el: &IUIAutomationElement, ct: i32) -> bool {
+    if ct == UIA_RadioButtonControlTypeId.0 || ct == UIA_ListItemControlTypeId.0 {
+        if let Ok(sel) =
+            el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+        {
+            if sel.Select().is_ok() {
                 return true;
             }
-            false
         }
+    }
+    if let Ok(inv) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+        if inv.Invoke().is_ok() {
+            return true;
+        }
+    }
+    if let Ok(sel) =
+        el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+    {
+        if sel.Select().is_ok() {
+            return true;
+        }
+    }
+    if let Ok(acc) = el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+        UIA_LegacyIAccessiblePatternId,
+    ) {
+        if acc.DoDefaultAction().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Selects and submits an exact single-choice option inside the Antigravity desktop window
+/// using UI Automation ONLY (`Select` / `Invoke` — NEVER mouse movement, clicks, or typing).
+/// Verifies both full question text AND an exact unique option match before acting.
+pub fn answer_agy_question_via_uia(
+    hwnd_hint: isize,
+    surface: AgySurface,
+    question_text: &str,
+    option_label: &str,
+    option_id: &str,
+    option_index_1based: usize,
+) -> Result<(), String> {
+    if !matches!(surface, AgySurface::DesktopApp | AgySurface::Ide) {
+        return Err("bukan aplikasi desktop Antigravity".to_string());
+    }
+    let q_norm = normalize_uia_match_text(question_text);
+    let o_norm = normalize_uia_match_text(option_label);
+    if q_norm.is_empty() || o_norm.is_empty() {
+        return Err("teks pertanyaan atau opsi kosong".to_string());
+    }
+
+    let target_hwnd = if let Some((stem, _)) = crate::backend::system::window_stem_and_title(hwnd_hint)
+    {
+        if is_agy_desktop_process_stem(&stem, surface) {
+            hwnd_hint
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let target_hwnd = if target_hwnd != 0 {
+        target_hwnd
+    } else {
+        let (fg_hwnd, fg_stem, _) = crate::backend::system::foreground_window_info();
+        if fg_hwnd != 0 && is_agy_desktop_process_stem(&fg_stem, surface) {
+            fg_hwnd
+        } else {
+            return Err("jendela Antigravity tidak ditemukan".to_string());
+        }
+    };
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = hr.is_ok();
+        let res = (|| -> Result<(), String> {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("UIA init gagal: {e}"))?;
+            let root = uia
+                .ElementFromHandle(HWND(target_hwnd as *mut _))
+                .map_err(|e| format!("UIA window gagal: {e}"))?;
+            let true_cond = uia
+                .CreateTrueCondition()
+                .map_err(|e| format!("UIA cond gagal: {e}"))?;
+            let text_cond = uia
+                .CreatePropertyCondition(
+                    UIA_ControlTypePropertyId,
+                    &make_uia_i4(UIA_TextControlTypeId.0),
+                )
+                .ok();
+
+            const MAX_SCAN_NODES: usize = 8000;
+            const SCAN_BUDGET: Duration = Duration::from_millis(1200);
+
+            let scan_window = |root_el: &IUIAutomationElement| -> Result<
+                (bool, Vec<(IUIAutomationElement, i32, bool)>, Vec<IUIAutomationElement>),
+                String,
+            > {
+                let arr = root_el
+                    .FindAll(TreeScope_Descendants, &true_cond)
+                    .map_err(|e| format!("UIA FindAll gagal: {e}"))?;
+                let total = arr.Length().unwrap_or(0).max(0) as usize;
+                if total > MAX_SCAN_NODES {
+                    return Err(format!(
+                        "pemindaian UIA terpotong batas node ({total} > {MAX_SCAN_NODES})"
+                    ));
+                }
+                let started = std::time::Instant::now();
+                let mut question_found = false;
+                let mut question_rect: Option<RECT> = None;
+                let mut joined_text = String::new();
+                let mut raw_opts: Vec<(IUIAutomationElement, i32, bool, Option<RECT>)> = Vec::new();
+                let mut seen_rids: HashSet<Vec<i32>> = HashSet::new();
+                let mut submit_btns: Vec<IUIAutomationElement> = Vec::new();
+                let mut scanned = 0usize;
+                let mut timed_out = false;
+
+                for i in 0..total {
+                    if started.elapsed() >= SCAN_BUDGET {
+                        timed_out = true;
+                        break;
+                    }
+                    scanned += 1;
+                    let Ok(el) = arr.GetElement(i as i32) else {
+                        continue;
+                    };
+                    let ct = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
+                    let enabled = el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+                    let aid = el
+                        .CurrentAutomationId()
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+
+                    let label = extract_uia_label(&el, ct, text_cond.as_ref());
+                    if !label.is_empty() {
+                        let ln = normalize_uia_match_text(&label);
+                        if !question_found {
+                            if ln.contains(&q_norm) {
+                                question_found = true;
+                                question_rect = el.CurrentBoundingRectangle().ok();
+                            } else if ct == UIA_TextControlTypeId.0 && joined_text.len() < 48_000 {
+                                if !joined_text.is_empty() {
+                                    joined_text.push(' ');
+                                }
+                                joined_text.push_str(&ln);
+                                if joined_text.contains(&q_norm) {
+                                    question_found = true;
+                                    question_rect = el.CurrentBoundingRectangle().ok();
+                                }
+                            }
+                        }
+
+                        if enabled
+                            && is_genuine_agy_option_element(ct, &aid)
+                            && option_label_matches_uia_name(
+                                &label,
+                                option_label,
+                                option_id,
+                                option_index_1based,
+                            )
+                        {
+                            let rid = read_runtime_id(&el);
+                            if rid.is_empty() || seen_rids.insert(rid) {
+                                let is_ask_opt_id = aid.trim().starts_with("ask-opt-");
+                                let rect = el.CurrentBoundingRectangle().ok();
+                                raw_opts.push((el.clone(), ct, is_ask_opt_id, rect));
+                            }
+                        }
+
+                        if enabled
+                            && ct == UIA_ButtonControlTypeId.0
+                            && is_antigravity_submit_button_name(&label)
+                        {
+                            submit_btns.push(el);
+                        }
+                    }
+                }
+
+                validate_complete_scan(scanned, total, timed_out)
+                    .map_err(|why| format!("pemindaian UIA tidak tuntas ({why})"))?;
+
+                // Keep `ask-opt-*` matches directly; any fallback RadioButton without `ask-opt-*`
+                // must also lie within the matched question group's vertical region.
+                let matched_opts: Vec<(IUIAutomationElement, i32, bool)> = raw_opts
+                    .into_iter()
+                    .filter(|(_, _, is_ask_opt, rect)| {
+                        *is_ask_opt || radio_belongs_to_question_group(question_rect, *rect)
+                    })
+                    .map(|(el, ct, is_ask_opt, _)| (el, ct, is_ask_opt))
+                    .collect();
+
+                Ok((question_found, matched_opts, submit_btns))
+            };
+
+            let (q_found, matched_opts, _) = scan_window(&root)?;
+            if !q_found {
+                return Err("teks pertanyaan utuh tidak ditemukan di aplikasi".to_string());
+            }
+
+            // If Antigravity's exact `ask-opt-*` radio elements exist among matches, prefer them;
+            // still require strictly ONE unambiguous match.
+            let has_ask_opt = matched_opts.iter().any(|(_, _, is_ask)| *is_ask);
+            let filtered_indices: Vec<usize> = matched_opts
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, _, is_ask))| !has_ask_opt || *is_ask)
+                .map(|(idx, _)| idx)
+                .collect();
+            let chosen_idx = select_unique_index(&filtered_indices)
+                .map_err(|why| format!("opsi tidak unik ({why})"))?;
+            let (ref chosen_el, chosen_ct, _) = matched_opts[chosen_idx];
+
+            if !invoke_element_uia_only(chosen_el, chosen_ct) {
+                return Err("pola UIA Select/Invoke tidak tersedia pada opsi".to_string());
+            }
+
+            // Antigravity single-select radio auto-submits after 200ms; wait 320ms, then invoke
+            // Submit ONLY if the exact same question and a unique enabled Submit button remain.
+            std::thread::sleep(Duration::from_millis(320));
+            if let Ok((still_q, _, submit_btns)) = scan_window(&root) {
+                if still_q && submit_btns.len() == 1 {
+                    let _ = invoke_element_uia_only(&submit_btns[0], UIA_ButtonControlTypeId.0);
+                }
+            }
+            Ok(())
+        })();
+        if should_uninit {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+#[cfg(test)]
+mod agy_mirror_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_agy_surfaces_and_never_mirrors_cli() {
+        assert_eq!(
+            classify_agy_surface(r"C:\Users\dev\.gemini\antigravity\brain\abc\transcript.jsonl"),
+            AgySurface::DesktopApp
+        );
+        assert_eq!(
+            classify_agy_surface("/home/dev/.gemini/antigravity-ide/brain/abc/transcript.jsonl"),
+            AgySurface::Ide
+        );
+        assert_eq!(
+            classify_agy_surface(r"C:\Users\dev\.gemini\antigravity-cli\brain\abc\transcript.jsonl"),
+            AgySurface::Cli
+        );
+        assert_eq!(classify_agy_surface(""), AgySurface::Other);
+
+        assert!(is_agy_desktop_process_stem("Antigravity", AgySurface::DesktopApp));
+        assert!(!is_agy_desktop_process_stem("windowsterminal", AgySurface::DesktopApp));
+        assert!(!is_agy_desktop_process_stem("antigravity", AgySurface::Cli));
+        assert!(is_agy_desktop_process_stem("Antigravity IDE", AgySurface::Ide));
+
+        // Desktop app open on this conversation -> Mirror
+        assert_eq!(
+            decide_agy_question_mode("antigravity", AgySurface::DesktopApp, false, 1, true),
+            AgyQuestionMode::MirrorInForeground
+        );
+        // Desktop app not in front or different conversation -> Blocking
+        assert_eq!(
+            decide_agy_question_mode("antigravity", AgySurface::DesktopApp, false, 1, false),
+            AgyQuestionMode::Blocking
+        );
+        // CLI always stays Blocking for single-choice even if fg_matches_conversation were true
+        assert_eq!(
+            decide_agy_question_mode("antigravity", AgySurface::Cli, false, 1, true),
+            AgyQuestionMode::Blocking
+        );
+        // Multi-select or multi-question ALWAYS redirects so partial answer is never sent
+        assert_eq!(
+            decide_agy_question_mode("antigravity", AgySurface::DesktopApp, true, 1, true),
+            AgyQuestionMode::RedirectToAppOnly
+        );
+        assert_eq!(
+            decide_agy_question_mode("antigravity", AgySurface::DesktopApp, false, 2, false),
+            AgyQuestionMode::RedirectToAppOnly
+        );
+        assert_eq!(
+            decide_agy_question_mode("claude", AgySurface::Other, true, 1, false),
+            AgyQuestionMode::RedirectToAppOnly
+        );
+    }
+
+    #[test]
+    fn conversation_match_requires_distinctive_evidence_and_rejects_doubt() {
+        let visible = vec![
+            "Antigravity".to_string(),
+            "Tolong rapikan hook pertanyaan di SelaBar 0.4.2".to_string(),
+            "Siap, sedang dicek".to_string(),
+        ];
+        // Exact conversation match via lastUserInput
+        assert!(conversation_matches_visible_texts(
+            "Tolong rapikan hook pertanyaan di SelaBar 0.4.2",
+            "Mau pakai mode mana?",
+            "Antigravity",
+            &visible
+        ));
+        // Different conversation open -> must return false
+        assert!(!conversation_matches_visible_texts(
+            "Bantu bikin landing page toko roti",
+            "Pilih warna utama tema?",
+            "Antigravity",
+            &visible
+        ));
+        // Short/ambiguous input + short question -> when in doubt, assume NOT open
+        assert!(!conversation_matches_visible_texts(
+            "ok",
+            "Lanjut?",
+            "Antigravity",
+            &["ok".to_string(), "Lanjut?".to_string()]
+        ));
+        assert!(!conversation_matches_visible_texts(
+            "continue",
+            "Pilih?",
+            "Antigravity",
+            &["continue".to_string()]
+        ));
+    }
+
+    #[test]
+    fn option_matcher_requires_full_text_and_unique_match() {
+        assert!(option_label_matches_uia_name(
+            "Pakai SQLite lokal",
+            "Pakai SQLite lokal",
+            "1",
+            1
+        ));
+        // Antigravity numbered `<label><span>1</span><div>text</div></label>`
+        assert!(option_label_matches_uia_name(
+            "1 Pakai SQLite lokal",
+            "Pakai SQLite lokal",
+            "1",
+            1
+        ));
+        assert!(option_label_matches_uia_name(
+            "2.  Pakai   Postgres",
+            "Pakai Postgres",
+            "2",
+            2
+        ));
+        // Reject partial/substring matches!
+        assert!(!option_label_matches_uia_name(
+            "Pakai SQLite",
+            "Pakai SQLite lokal",
+            "1",
+            1
+        ));
+        assert!(!option_label_matches_uia_name(
+            "1 Pakai SQLite lokal (extra)",
+            "Pakai SQLite lokal",
+            "1",
+            1
+        ));
+
+        assert_eq!(select_unique_index(&[]), Err("not_found"));
+        assert_eq!(select_unique_index(&[3]), Ok(3));
+        assert_eq!(select_unique_index(&[1, 3]), Err("ambiguous"));
+
+        assert!(is_antigravity_submit_button_name("Submit"));
+        assert!(is_antigravity_submit_button_name("Submit Enter"));
+        assert!(is_antigravity_submit_button_name("Submit ↵"));
+        assert!(!is_antigravity_submit_button_name("Skip"));
+        assert!(!is_antigravity_submit_button_name("Continue"));
+        assert!(!is_antigravity_submit_button_name("Cancel"));
+    }
+
+    #[test]
+    fn genuine_option_filter_rejects_ordinary_buttons_menus_lists_and_truncated_scans() {
+        // Genuine Antigravity option elements
+        assert!(is_genuine_agy_option_element(
+            UIA_RadioButtonControlTypeId.0,
+            "ask-opt-0-1"
+        ));
+        assert!(is_genuine_agy_option_element(
+            UIA_RadioButtonControlTypeId.0,
+            ""
+        ));
+        // Write-in option row must never be selected as a choice
+        assert!(!is_genuine_agy_option_element(
+            UIA_RadioButtonControlTypeId.0,
+            "ask-opt-0-__write_in__"
+        ));
+        // Ordinary app buttons / list items / menu items (e.g. "Review", "Settings") MUST be rejected!
+        assert!(!is_genuine_agy_option_element(UIA_ButtonControlTypeId.0, ""));
+        assert!(!is_genuine_agy_option_element(UIA_ListItemControlTypeId.0, ""));
+        assert!(!is_genuine_agy_option_element(UIA_MenuItemControlTypeId.0, ""));
+        assert!(!is_genuine_agy_option_element(UIA_CheckBoxControlTypeId.0, ""));
+
+        // Complete scan validation: truncated or timed-out scans MUST fail
+        assert_eq!(validate_complete_scan(250, 250, false), Ok(()));
+        assert_eq!(
+            validate_complete_scan(200, 250, false),
+            Err("scan_node_limit_truncated")
+        );
+        assert_eq!(
+            validate_complete_scan(250, 250, true),
+            Err("scan_timed_out")
+        );
+
+        // Question group proximity guard for fallback RadioButtons
+        let q_rect = RECT {
+            left: 300,
+            top: 400,
+            right: 800,
+            bottom: 430,
+        };
+        let opt_below = RECT {
+            left: 300,
+            top: 445,
+            right: 780,
+            bottom: 475,
+        };
+        let unrelated_top_bar = RECT {
+            left: 300,
+            top: 60,
+            right: 450,
+            bottom: 90,
+        };
+        assert!(radio_belongs_to_question_group(Some(q_rect), Some(opt_below)));
+        assert!(!radio_belongs_to_question_group(
+            Some(q_rect),
+            Some(unrelated_top_bar)
+        ));
+        assert!(!radio_belongs_to_question_group(None, Some(opt_below)));
     }
 }

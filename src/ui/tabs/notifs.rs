@@ -1,7 +1,7 @@
 use crate::backend::notif;
 use crate::backend::store::StoreManager;
 use crate::backend::system;
-use crate::events::{UiEvent, UiSender};
+use crate::events::UiSender;
 use crate::state::{now_unix_ms, NotifEntry, Settings};
 use crate::ui::d2d::{Color, D2dEngine, Rect, TextStyle};
 use crate::ui::icons::IconId;
@@ -450,8 +450,8 @@ fn open_notif_item(
     ui: &UiSender,
     rt: &tokio::runtime::Handle,
 ) {
-    if n.launch == "selabar://update" {
-        ui.send(UiEvent::OpenUpdateSettings);
+    if let Some(ev) = notif::internal_link_event(&n.launch) {
+        ui.send(ev);
     } else {
         let hint = if n.raw_app.trim().is_empty() {
             n.app.clone()

@@ -591,6 +591,79 @@ pub fn match_uia_fuzzy(query: &str, table: &ElementTable) -> Option<GroundedTarg
     Some(target_from_elem(best_el, 1, best_score, "uia_fuzzy"))
 }
 
+fn normalized_label(s: &str) -> String {
+    // "Save (Ctrl+S)" and "Save" are the same button.
+    let head = s.split(" (").next().unwrap_or(s);
+    let head = if head.trim().is_empty() { s } else { head };
+    head.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Visible, enabled controls whose label is exactly the query, one per position.
+pub fn exact_label_matches(query: &str, table: &ElementTable) -> Vec<GroundedTarget> {
+    let whole = normalized_label(query);
+    if whole.is_empty() || is_visual_region_query(query) {
+        return Vec::new();
+    }
+    let (ordinal, role_hint, tokens) = parse_query_hints(query);
+    if ordinal.is_some() {
+        return Vec::new();
+    }
+    let core = normalized_label(&tokens.join(" "));
+    let mut out: Vec<GroundedTarget> = Vec::new();
+    for el in table.elements.iter().filter(|e| e.enabled && !e.is_password) {
+        let name = normalized_label(&el.name);
+        let role_ok = role_hint.is_none_or(|r| r.matches(&el.role));
+        if name.is_empty() || !(name == whole || (role_ok && name == core)) {
+            continue;
+        }
+        if is_disallowed_uia_match(el, table, query, role_hint)
+            || out.iter().any(|t| (t.x - el.cx).abs() <= 8 && (t.y - el.cy).abs() <= 8)
+        {
+            continue;
+        }
+        out.push(target_from_elem(el, 1, 1.0, "uia_exact"));
+    }
+    out
+}
+
+fn rect_has(r: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
+    x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3
+}
+
+/// Corrects a visual hit with what the app says is on screen. Dexter always returns some point,
+/// also when the target is not there, so its answer alone is not proof.
+pub fn reconcile_with_uia(query: &str, hit: GroundedTarget, table: &ElementTable) -> GroundedTarget {
+    if hit.tier == 1 {
+        return hit;
+    }
+    let near = |t: &GroundedTarget| (t.x - hit.x).abs() + (t.y - hit.y).abs();
+    if let Some(best) = exact_label_matches(query, table).into_iter().min_by_key(near) {
+        return best;
+    }
+    let Some(like) = match_uia_fuzzy(query, table).filter(|t| t.confidence >= 0.84) else {
+        return hit;
+    };
+    let inside = rect_has(like.rect, hit.x, hit.y);
+    let small = like.rect.2 <= 420 && like.rect.3 <= 160;
+    if (inside && small) || (!inside && hit.source == "dexter") {
+        return GroundedTarget { source: "uia_label".to_string(), ..like };
+    }
+    hit
+}
+
+/// True when the control under the point has a label that shares no word with the query.
+pub fn label_contradicts(query: &str, label: &str) -> bool {
+    let (_, _, tokens) = parse_query_hints(query);
+    let label = normalized_label(label);
+    !tokens.is_empty()
+        && !label.is_empty()
+        && !tokens.iter().any(|t| token_match_strength(&label, t) > 0.0)
+}
+
 fn top_candidates(table: &ElementTable, query: &str, limit: usize) -> Vec<ElementEntry> {
     let (_, role_hint, tokens) = parse_query_hints(query);
     let query_clean = tokens.join(" ");
@@ -1564,6 +1637,81 @@ mod tests {
         .await;
         assert_eq!(hit_fb.as_ref().and_then(|h| h.elem_id), Some(5));
         assert_eq!(hit_fb.as_ref().map(|h| h.source.as_str()), Some("uia_fuzzy"));
+    }
+
+    fn button(id: u32, name: &str, x: i32, y: i32) -> ElementEntry {
+        ElementEntry {
+            id,
+            role: "Button".to_string(),
+            name: name.to_string(),
+            cx: x,
+            cy: y,
+            rect: (x - 40, y - 14, 80, 28),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn toolbar() -> ElementTable {
+        ElementTable {
+            hwnd: 1,
+            screen_w: 1920,
+            screen_h: 1200,
+            elements: vec![
+                button(1, "Save (Ctrl+S)", 100, 40),
+                button(2, "OpenAI 1", 300, 400),
+                button(3, "OpenAI 2", 300, 440),
+                button(4, "Hapus", 700, 400),
+                button(5, "Hapus", 700, 440),
+                ElementEntry { role: "MenuItem".to_string(), ..button(6, "Edit", 60, 10) },
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn dexter_at(x: i32, y: i32) -> GroundedTarget {
+        GroundedTarget {
+            x,
+            y,
+            rect: (x - 14, y - 14, 28, 28),
+            elem_id: None,
+            tier: 3,
+            confidence: 0.9,
+            source: "dexter".to_string(),
+        }
+    }
+
+    #[test]
+    fn an_exact_label_beats_the_visual_guess() {
+        let t = toolbar();
+        let one = |q: &str| exact_label_matches(q, &t).iter().map(|h| (h.x, h.y)).collect::<Vec<_>>();
+        assert_eq!(one("OpenAI 2"), [(300, 440)]);
+        assert_eq!(one("tombol Save"), [(100, 40)]);
+        assert_eq!(one("Edit"), [(60, 10)]);
+        assert_eq!(one("Hapus").len(), 2);
+        assert!(one("ikon gerigi").is_empty());
+        // Points taken from the real log, where "OpenAI 2" was clicked all over the screen.
+        for p in [(1139, 267), (440, 676), (741, 962), (289, 419)] {
+            let h = reconcile_with_uia("OpenAI 2", dexter_at(p.0, p.1), &t);
+            assert_eq!((h.x, h.y), (300, 440));
+        }
+    }
+
+    #[test]
+    fn the_visual_guess_picks_between_equal_labels_and_stays_when_uia_knows_nothing() {
+        let t = toolbar();
+        let h = reconcile_with_uia("Hapus", dexter_at(690, 455), &t);
+        assert_eq!((h.x, h.y), (700, 440));
+        let icon = reconcile_with_uia("ikon gerigi", dexter_at(1800, 40), &t);
+        assert_eq!((icon.x, icon.y), (1800, 40));
+    }
+
+    #[test]
+    fn a_label_without_a_shared_word_is_suspicious() {
+        assert!(label_contradicts("OpenAI 2", "Gmail"));
+        assert!(!label_contradicts("tombol Export", "Export video"));
+        assert!(!label_contradicts("tombol", "Gmail"));
+        assert!(!label_contradicts("OpenAI 2", ""));
     }
 
     #[test]

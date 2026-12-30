@@ -432,7 +432,7 @@ pub async fn start_oauth_flow(
         ui.send(UiEvent::GcalAuthDone {
             ok: false,
             email: String::new(),
-            message: "Izin Google Calendar belum dicentang saat login Google. Klik Generate & Salin Link ulang lalu centang semua izin Google Calendar.".to_string(),
+            message: "Izin Google Calendar belum dicentang saat login Google. Klik Generate & Copy Link ulang lalu centang semua izin Google Calendar.".to_string(),
         });
         return;
     }
@@ -446,6 +446,7 @@ pub async fn start_oauth_flow(
     let expires_at = Utc::now().timestamp() + expires_in.saturating_sub(60).max(60);
     let mut patch = Map::new();
     patch.insert("gcalEnabled".to_string(), Value::Bool(true));
+    patch.insert("gcalNeedsLogin".to_string(), Value::Bool(false));
     patch.insert("gcalTokenExpiresAt".to_string(), json!(expires_at));
     if !email.is_empty() {
         patch.insert("gcalAccountEmail".to_string(), Value::String(email.clone()));
@@ -482,9 +483,57 @@ async fn fetch_google_email(access_token: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub const NEEDS_LOGIN_MSG: &str =
+    "Sesi Google berakhir. Login ulang di Settings → Integrations → Google Calendar.";
+
+/// These answers are final: the same token will never work again, so retrying is pointless.
+fn refresh_is_dead(status: u16, body: &Value) -> bool {
+    matches!(status, 400 | 401)
+        && matches!(
+            body.get("error").and_then(|v| v.as_str()),
+            Some("invalid_grant" | "unauthorized_client" | "invalid_client")
+        )
+}
+
+/// Stops the sync until the user logs in again and tells them once.
+fn mark_needs_login(store: &StoreManager, ui: Option<&UiSender>, reason: &str) {
+    if store.get_settings().gcal_needs_login {
+        return;
+    }
+    let mut patch = Map::new();
+    patch.insert("gcalNeedsLogin".to_string(), Value::Bool(true));
+    store.patch_settings(ui, patch);
+    crate::backend::logfile::append(&format!("[gcal] sync dihentikan, perlu login ulang: {reason}"));
+    if let Some(ui) = ui {
+        ui.send(UiEvent::NotifArrived(crate::backend::notif::internal_notice(
+            "Google Calendar perlu login ulang",
+            "Sinkronisasi berhenti karena sesi Google berakhir. Klik Open untuk login lagi.",
+            crate::backend::notif::LINK_GCAL,
+        )));
+    }
+}
+
+/// Seconds until the next background sync: every minute normally, backing off to 30 minutes
+/// while Google or the network keeps failing.
+pub fn next_sync_delay_secs(previous: u64, ok: bool) -> u64 {
+    if ok {
+        60
+    } else {
+        (previous * 2).clamp(60, 1800)
+    }
+}
+
 pub async fn ensure_valid_access_token(
     store: &StoreManager,
     ui: Option<&UiSender>,
+) -> Result<String, String> {
+    access_token_via(store, ui, GOOGLE_TOKEN_URL).await
+}
+
+async fn access_token_via(
+    store: &StoreManager,
+    ui: Option<&UiSender>,
+    token_url: &str,
 ) -> Result<String, String> {
     let settings = store.get_settings();
     if !settings.gcal_enabled {
@@ -494,6 +543,9 @@ pub async fn ensure_valid_access_token(
     let current = store.read_gcal_access_token(ui);
     if !current.is_empty() && settings.gcal_token_expires_at > now_s + 60 {
         return Ok(current);
+    }
+    if settings.gcal_needs_login {
+        return Err(NEEDS_LOGIN_MSG.to_string());
     }
 
     let refresh = store.read_gcal_refresh_token(ui);
@@ -514,7 +566,7 @@ pub async fn ensure_valid_access_token(
     let body = form_encode(&pairs);
 
     let resp = http_client()
-        .post(GOOGLE_TOKEN_URL)
+        .post(token_url)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(body)
         .send()
@@ -529,6 +581,11 @@ pub async fn ensure_valid_access_token(
             .or_else(|| val.get("error"))
             .and_then(|v| v.as_str())
             .unwrap_or("Refresh token ditolak");
+        // Ignore the verdict when the user logged in again while this request was in flight.
+        if refresh_is_dead(status, &val) && store.read_gcal_refresh_token(ui) == refresh {
+            mark_needs_login(store, ui, desc);
+            return Err(NEEDS_LOGIN_MSG.to_string());
+        }
         return Err(format!("Sesi Google berakhir ({status}): {desc}"));
     }
 
@@ -892,7 +949,10 @@ pub async fn sync_events(store: &StoreManager, ui: &UiSender) -> Result<usize, S
     let mut token = match ensure_valid_access_token(store, Some(ui)).await {
         Ok(t) => t,
         Err(e) => {
-            crate::backend::logfile::append(&format!("[gcal] token error: {}", e));
+            // `mark_needs_login` already logged this once; the calendar tab retries every 15 s.
+            if e != NEEDS_LOGIN_MSG {
+                crate::backend::logfile::append(&format!("[gcal] token error: {}", e));
+            }
             ui.send(UiEvent::GcalSyncDone {
                 ok: false,
                 count: 0,
@@ -1257,6 +1317,7 @@ pub fn disconnect(store: &StoreManager, ui: &UiSender) {
     store.write_gcal_refresh_token(Some(ui), "");
     let mut patch = Map::new();
     patch.insert("gcalEnabled".to_string(), Value::Bool(false));
+    patch.insert("gcalNeedsLogin".to_string(), Value::Bool(false));
     patch.insert("gcalAccountEmail".to_string(), Value::String(String::new()));
     patch.insert("gcalTokenExpiresAt".to_string(), json!(0));
     patch.insert("gcalLastSyncMs".to_string(), json!(0));
@@ -1286,6 +1347,81 @@ pub fn disconnect(store: &StoreManager, ui: &UiSender) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers each request with the next canned body and counts them.
+    fn token_server(answers: Vec<(u16, &'static str)>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/token", l.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for (status, body) in answers {
+                let Ok((mut s, _)) = l.accept() else { return };
+                h.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, hits)
+    }
+
+    fn logged_in_store(name: &str) -> StoreManager {
+        let dir = std::env::temp_dir().join(format!("selabar-gcal-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = StoreManager::new_in_dir(&dir);
+        let patch = json!({ "gcalEnabled": true, "gcalClientId": "cid" });
+        store.patch_settings(None, patch.as_object().cloned().unwrap());
+        store.write_gcal_refresh_token(None, "refresh-lama");
+        store
+    }
+
+    #[tokio::test]
+    async fn revoked_token_stops_retrying_and_notifies_once() {
+        let store = logged_in_store("dead");
+        let (ui, rx) = UiSender::pair();
+        let revoked = r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#;
+        let (url, hits) = token_server(vec![(400, revoked), (400, revoked)]);
+        for _ in 0..5 {
+            let e = access_token_via(&store, Some(&ui), &url).await.unwrap_err();
+            assert_eq!(e, NEEDS_LOGIN_MSG);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "Google must be asked only once");
+        let notices = rx.try_iter().filter(|e| matches!(e, UiEvent::NotifArrived(_))).count();
+        assert_eq!(notices, 1);
+        let _ = std::fs::remove_dir_all(store.data_dir());
+    }
+
+    #[tokio::test]
+    async fn temporary_google_errors_do_not_log_the_user_out() {
+        let store = logged_in_store("temp");
+        let ok = r#"{"access_token":"baru","expires_in":3600}"#;
+        let (url, hits) = token_server(vec![(503, "{}"), (429, r#"{"error":"rate_limit"}"#), (200, ok)]);
+        assert!(access_token_via(&store, None, &url).await.is_err());
+        assert!(access_token_via(&store, None, &url).await.is_err());
+        assert!(!store.get_settings().gcal_needs_login);
+        assert_eq!(access_token_via(&store, None, &url).await.unwrap(), "baru");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        let _ = std::fs::remove_dir_all(store.data_dir());
+    }
+
+    #[test]
+    fn sync_backs_off_while_failing_and_recovers() {
+        let mut d = 60;
+        let seen: Vec<u64> = (0..7)
+            .map(|_| {
+                d = next_sync_delay_secs(d, false);
+                d
+            })
+            .collect();
+        assert_eq!(seen, [120, 240, 480, 960, 1800, 1800, 1800]);
+        assert_eq!(next_sync_delay_secs(d, true), 60);
+    }
 
     #[test]
     fn pkce_s256_matches_rfc7636_test_vector() {

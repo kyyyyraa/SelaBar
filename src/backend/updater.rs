@@ -1,4 +1,4 @@
-use crate::backend::system;
+use crate::backend::{release_sig, system};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -348,6 +348,27 @@ pub async fn check_latest_release() -> UpdateCheckOutcome {
     })
 }
 
+/// Fetches the `.sig` published next to the installer.
+async fn fetch_signature(client: &reqwest::Client, asset_url: &str) -> Result<String, String> {
+    const UNSIGNED: &str =
+        "Installer ini belum punya tanda tangan resmi, jadi tidak dipasang otomatis. Cek halaman rilis di GitHub.";
+    let resp = client
+        .get(format!("{asset_url}.sig"))
+        .send()
+        .await
+        .map_err(|e| format!("Gagal mengambil tanda tangan installer: {e}"))?;
+    if resp.status().as_u16() == 404 {
+        return Err(UNSIGNED.to_string());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Gagal mengambil tanda tangan installer: HTTP {}", resp.status().as_u16()));
+    }
+    if resp.content_length().is_some_and(|n| n > 4096) {
+        return Err(UNSIGNED.to_string());
+    }
+    resp.text().await.map_err(|e| format!("Gagal mengambil tanda tangan installer: {e}"))
+}
+
 pub async fn download_and_launch_installer(info: &UpdateReleaseInfo) -> Result<String, String> {
     let fname = sanitize_asset_filename(&info.asset_name);
     let is_exe = fname
@@ -387,6 +408,8 @@ pub async fn download_and_launch_installer(info: &UpdateReleaseInfo) -> Result<S
         .timeout(Duration::from_secs(180))
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;
+
+    let signature = fetch_signature(&client, &info.asset_url).await?;
 
     let mut resp = client
         .get(&info.asset_url)
@@ -439,6 +462,21 @@ pub async fn download_and_launch_installer(info: &UpdateReleaseInfo) -> Result<S
         return Err("Installer file is invalid or corrupted.".to_string());
     }
 
+    let bytes = tokio::fs::read(&part_path)
+        .await
+        .map_err(|e| format!("Failed to read installer: {}", e))?;
+    let checked = tokio::task::spawn_blocking({
+        let (version, name) = (info.version.clone(), clean_name.clone());
+        move || release_sig::verify(release_sig::RELEASE_PUBLIC_KEY, &signature, &version, &name, &bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Err(e) = checked {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        crate::backend::logfile::append(&format!("[updater] {clean_name} ditolak: {e}"));
+        return Err(format!("Update dibatalkan: {e}."));
+    }
+
     let _ = tokio::fs::remove_file(&final_path).await;
     tokio::fs::rename(&part_path, &final_path)
         .await
@@ -457,6 +495,23 @@ pub async fn download_and_launch_installer(info: &UpdateReleaseInfo) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unsigned_release_is_refused_before_the_installer_is_downloaded() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/Setup.exe", l.local_addr().unwrap());
+        let asked = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let n = s.read(&mut buf).unwrap();
+            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+        let err = fetch_signature(&reqwest::Client::new(), &url).await.unwrap_err();
+        assert!(err.contains("tanda tangan"), "{err}");
+        assert!(asked.join().unwrap().starts_with("GET /Setup.exe.sig "));
+    }
 
     #[test]
     fn semver_parsing_and_comparison() {

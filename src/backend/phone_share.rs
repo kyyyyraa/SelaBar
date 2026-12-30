@@ -813,7 +813,14 @@ async fn handle_client(sess: Arc<SessionInner>, mut stream: TcpStream, peer_addr
         if let Some(idx_s) = path.strip_prefix("/api/file/") {
             if let Ok(idx) = idx_s.parse::<usize>() {
                 let files = list_shelf_files(&sess.store);
-                if let Some(fpath) = files.get(idx) {
+                // The list can shift between showing the page and tapping a file.
+                let same_name = |p: &PathBuf| {
+                    query.get("name").is_none_or(|n| {
+                        p.file_name().and_then(|f| f.to_str()).is_some_and(|f| f == n)
+                    })
+                };
+                let wanted = files.get(idx).filter(|p| same_name(p)).or_else(|| files.iter().find(|p| same_name(p)));
+                if let Some(fpath) = wanted {
                     if let Ok(mut file) = tokio::fs::File::open(fpath).await {
                         if let Ok(meta) = file.metadata().await {
                             sess.touch();

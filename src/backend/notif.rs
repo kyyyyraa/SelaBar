@@ -270,6 +270,36 @@ pub fn normalize_logo_path(raw: &str) -> String {
     percent_decode_utf8(stripped)
 }
 
+pub const LINK_UPDATE: &str = "selabar://update";
+pub const LINK_GCAL: &str = "selabar://gcal";
+pub const LINK_BACKUP: &str = "selabar://backup";
+
+/// A notification from SelaBar itself. `link` decides what Open does.
+pub fn internal_notice(title: &str, body: &str, link: &str) -> crate::events::NotifPayload {
+    crate::events::NotifPayload {
+        id: format!("selabar-{}", crate::state::now_unix_ms()),
+        launch: link.to_string(),
+        app: "SelaBar".to_string(),
+        raw_app: "SelaBar".to_string(),
+        title: title.to_string(),
+        body: body.to_string(),
+        ..Default::default()
+    }
+}
+
+/// What to do when a SelaBar notification is opened. `None` for notifications from other apps.
+pub fn internal_link_event(launch: &str) -> Option<crate::events::UiEvent> {
+    use crate::events::UiEvent;
+    match launch {
+        LINK_UPDATE | LINK_BACKUP => Some(UiEvent::OpenUpdateSettings),
+        LINK_GCAL => Some(UiEvent::OpenIntegrationSettings {
+            target: "gcal".to_string(),
+            open_guide: false,
+        }),
+        _ => None,
+    }
+}
+
 pub fn percent_decode_utf8(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

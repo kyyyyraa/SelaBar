@@ -828,7 +828,7 @@ pub(crate) fn make_uia_i4(val: i32) -> windows::Win32::System::Variant::VARIANT 
     var
 }
 
-fn strip_browser_title_suffix(raw: &str) -> String {
+pub(crate) fn strip_browser_title_suffix(raw: &str) -> String {
     let mut s = raw.trim().to_lowercase();
     for suf in [
         "— zen browser",
@@ -1746,7 +1746,7 @@ fn launch_specific_browser_with_url(tok: &str, full_url: &str) -> Option<isize> 
     None
 }
 
-fn window_title(hwnd: isize) -> String {
+pub(crate) fn window_title(hwnd: isize) -> String {
     let mut buf = [0u16; 512];
     let n = unsafe {
         windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(
@@ -5461,6 +5461,112 @@ impl Drop for KillChildOnDrop {
     }
 }
 
+/// Reads a pipe to the end on its own thread, forwarding only the first 128 KB.
+fn drain_capped<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut pipe) = pipe {
+        std::thread::spawn(move || {
+            let mut sent = 0usize;
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if sent < 128 * 1024 {
+                    sent += n;
+                    let _ = tx.send(buf[..n].to_vec());
+                }
+            }
+        });
+    }
+    rx
+}
+
+/// Process name (lowercase, no `.exe`) and title of the window in front.
+pub fn foreground_app() -> (String, String) {
+    let (_, stem, title) = foreground_window_info();
+    (stem, title)
+}
+
+/// Foreground window HWND, lowercase process stem (no `.exe`), and window title.
+pub fn foreground_window_info() -> (isize, String, String) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return (0, String::new(), String::new());
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let mut buf = [0u16; 512];
+        let n = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
+        (
+            hwnd.0 as isize,
+            process_stem_and_path(pid).0.to_lowercase(),
+            String::from_utf16_lossy(&buf[..n]),
+        )
+    }
+}
+
+/// Returns lowercase process stem and title for an existing visible window HWND.
+pub fn window_stem_and_title(hwnd: isize) -> Option<(String, String)> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    };
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        let h = HWND(hwnd as *mut _);
+        if !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let mut buf = [0u16; 512];
+        let n = GetWindowTextW(h, &mut buf).max(0) as usize;
+        Some((
+            process_stem_and_path(pid).0.to_lowercase(),
+            String::from_utf16_lossy(&buf[..n]),
+        ))
+    }
+}
+
+/// True when keystrokes would land in a terminal or the Run dialog, where text becomes a command.
+pub fn foreground_accepts_commands() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let (stem, _) = process_stem_and_path(pid);
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut buf).max(0) as usize;
+        is_command_surface(&stem, &String::from_utf16_lossy(&buf[..n]))
+    }
+}
+
+fn is_command_surface(stem: &str, class: &str) -> bool {
+    matches!(
+        stem,
+        "powershell" | "pwsh" | "powershell_ise" | "cmd" | "windowsterminal" | "wt" | "conhost"
+            | "openconsole" | "wsl" | "bash" | "mintty" | "alacritty" | "wezterm-gui"
+            // Start search runs a full command line when it gets one.
+            | "searchhost" | "searchapp" | "startmenuexperiencehost"
+    ) || class == "ConsoleWindowClass"
+        || (stem == "explorer" && class == "#32770")
+}
+
 pub async fn run_sandboxed_shell(cmd: &str) -> Value {
     run_sandboxed_shell_in_dir(cmd, None, None).await
 }
@@ -5510,6 +5616,7 @@ pub async fn run_sandboxed_shell_in_dir(
     }
 
     let cmd_str = trimmed.to_string();
+    let limit_secs: u64 = if crate::logic::shell_policy::is_long_running(trimmed) { 600 } else { 30 };
     let res = tokio::task::spawn_blocking(move || {
         let mut ps_cmd = Command::new("powershell.exe");
         silent(&mut ps_cmd)
@@ -5522,25 +5629,29 @@ pub async fn run_sandboxed_shell_in_dir(
                 ps_cmd.current_dir(p);
             }
         }
-        let child = match ps_cmd.spawn() {
+        let mut child = match ps_cmd.spawn() {
             Ok(c) => c,
             Err(e) => return (false, -1, format!("gagal menjalankan powershell: {}", e)),
         };
 
+        // Drain both pipes while the command runs: a full pipe blocks PowerShell until the timeout.
+        let out_rx = drain_capped(child.stdout.take());
+        let err_rx = drain_capped(child.stderr.take());
+
         let mut guard = KillChildOnDrop(Some(child));
         let started = Instant::now();
-        loop {
+        let status = loop {
             if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
                 drop(guard);
                 return (false, -3, "dibatalkan oleh pengguna".to_string());
             }
             let status_res = guard.0.as_mut().unwrap().try_wait();
             match status_res {
-                Ok(Some(_)) => break,
+                Ok(Some(st)) => break st,
                 Ok(None) => {
-                    if started.elapsed() >= Duration::from_secs(30) {
+                    if started.elapsed() >= Duration::from_secs(limit_secs) {
                         drop(guard);
-                        return (false, -2, "timeout (30s)".to_string());
+                        return (false, -2, format!("timeout ({limit_secs}s)"));
                     }
                     std::thread::sleep(Duration::from_millis(40));
                 }
@@ -5549,34 +5660,35 @@ pub async fn run_sandboxed_shell_in_dir(
                     return (false, -1, format!("gagal menunggu powershell: {}", e));
                 }
             }
-        }
-
-        let Some(finished_child) = guard.0.take() else {
-            return (false, -3, "dibatalkan oleh pengguna".to_string());
         };
-        match finished_child.wait_with_output() {
-            Ok(out) => {
-                let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-                let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-                let combined = if stderr.is_empty() {
-                    stdout
-                } else {
-                    format!("{}\n{}", stdout, stderr)
-                };
-                let capped = if combined.len() > 60_000 {
-                    let mut end = 60_000;
-                    while end > 0 && !combined.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    format!("{}\n…(dipotong)", &combined[..end])
-                } else {
-                    combined
-                };
-                let code = out.status.code().unwrap_or(-1);
-                (code == 0, code, capped.trim().to_string())
+
+        // A program started by the command may keep the pipe open, so do not wait for it forever.
+        let take = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
+            let mut all = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while let Ok(part) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                all.extend_from_slice(&part);
             }
-            Err(e) => (false, -1, format!("gagal membaca output powershell: {}", e)),
-        }
+            String::from_utf8_lossy(&all).to_string()
+        };
+        let stdout = take(out_rx);
+        let stderr = take(err_rx);
+        let combined = if stderr.is_empty() {
+            stdout
+        } else {
+            format!("{}\n{}", stdout, stderr)
+        };
+        let capped = if combined.len() > 60_000 {
+            let mut end = 60_000;
+            while end > 0 && !combined.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}\n…(dipotong)", &combined[..end])
+        } else {
+            combined
+        };
+        let code = status.code().unwrap_or(-1);
+        (code == 0, code, capped.trim().to_string())
     })
     .await;
 
@@ -5791,7 +5903,7 @@ pub async fn search_files(query: &str, hint: Option<&str>) -> Value {
     json!(hits)
 }
 
-fn is_sensitive_read_path(path: &Path) -> bool {
+pub(crate) fn is_sensitive_read_path(path: &Path) -> bool {
     let low = path.to_string_lossy().replace('/', "\\").to_lowercase();
     let fname = path
         .file_name()
@@ -7380,6 +7492,24 @@ fn route_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shell_output_larger_than_the_pipe_does_not_stall() {
+        let started = std::time::Instant::now();
+        let r = super::run_sandboxed_shell("'x' * 200000; [Console]::Error.WriteLine('e' * 100000)").await;
+        assert_eq!(r["ok"], true, "{}", r["code"]);
+        assert!(r["out"].as_str().unwrap().len() > 50_000);
+        assert!(started.elapsed().as_secs() < 25, "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn terminals_and_the_run_dialog_count_as_command_surfaces() {
+        assert!(super::is_command_surface("windowsterminal", "CASCADIA_HOSTING_WINDOW_CLASS"));
+        assert!(super::is_command_surface("python", "ConsoleWindowClass"));
+        assert!(super::is_command_surface("explorer", "#32770"));
+        assert!(!super::is_command_surface("explorer", "CabinetWClass"));
+        assert!(!super::is_command_surface("chrome", "Chrome_WidgetWin_1"));
+    }
 
     #[test]
     fn voip_tracker_ends_after_consecutive_misses() {

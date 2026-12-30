@@ -1028,23 +1028,28 @@ pub fn draw_teleprompter_bottom_pill(
             .vcenter()
             .nowrap(),
     );
-    // Mini 3-bar reactive voice meter on right end of Voice pill
+    // Mini 5-bar shared reactive voice spectrum on right end of Voice pill
     if state.voice_mode {
-        let bx0 = voice_r.right() - 19.0;
         let lvl = if state.playing { state.voice_rms } else { 0.0 };
-        for i in 0..3 {
-            let phase = ((input.now_ms as f32 / 140.0) + i as f32 * 1.3).sin() * 0.5 + 0.5;
-            let bh = if state.playing && state.voice_speaking {
-                (3.0 + (lvl * 8.0 + phase * 3.0)).clamp(3.0, 11.0)
-            } else {
-                3.0
-            };
-            d2d.fill_rounded_rect(
-                Rect::new(bx0 + i as f32 * 3.8, cy - bh * 0.5, 2.0, bh),
-                1.0,
-                voice_active_col.with_alpha(if state.voice_speaking { 0.96 } else { 0.45 } * ease),
-            );
-        }
+        let rms5 = if state.playing && state.voice_speaking {
+            [
+                (lvl * 0.62).clamp(0.0, 1.0),
+                (lvl * 0.90).clamp(0.0, 1.0),
+                lvl.clamp(0.0, 1.0),
+                (lvl * 0.84).clamp(0.0, 1.0),
+                (lvl * 0.56).clamp(0.0, 1.0),
+            ]
+        } else {
+            [lvl * 0.25; 5]
+        };
+        let spec_r = Rect::new(voice_r.right() - 25.0, cy - 6.0, 20.0, 12.0);
+        crate::ui::widgets::draw_mic_spectrum(
+            d2d,
+            spec_r,
+            &rms5,
+            state.playing,
+            voice_active_col.with_alpha(ease),
+        );
     }
     if voice_hit.clicked {
         state.voice_mode = !state.voice_mode;

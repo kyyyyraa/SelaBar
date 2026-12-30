@@ -467,6 +467,10 @@ pub fn popup_target_size(
                 let opt_cnt = req.options.len().min(6) as f32;
                 let has_desc = req.options.iter().take(6).any(|o| !o.description.is_empty());
                 let row_h = if has_desc { 42.0 } else { 32.0 };
+                let has_hint = req.mirror_status != crate::events::MirrorCardStatus::None
+                    || req.multi_select
+                    || req.question_count > 1;
+                let hint_h = if has_hint { 26.0 } else { 0.0 };
                 let title_h = d2d
                     .measure_text(
                         &req.title,
@@ -475,7 +479,7 @@ pub fn popup_target_size(
                     )
                     .1
                     .clamp(18.0, 38.0);
-                let h = (66.0 + title_h + opt_cnt * (row_h + 6.0)).clamp(154.0, 344.0);
+                let h = (66.0 + title_h + hint_h + opt_cnt * (row_h + 6.0)).clamp(154.0, 372.0);
                 (468.0, h)
             } else {
                 let det_st = TextStyle::default().size(11.0).line_height(15.0);
@@ -1158,7 +1162,7 @@ pub fn draw_popup(
 
                     let btn_y = card.bottom() - 30.0;
                     let allow_lbl = if req.tool == "calendar_add" {
-                        crate::state::tr(settings.is_id(), "Save  ↵", "Simpan  ↵")
+                        crate::state::tr(settings.is_id(), "Save  ↵", "Save  ↵")
                     } else {
                         "Run  ↵"
                     };
@@ -1986,23 +1990,36 @@ pub fn draw_popup(
 
                 let stop_r = Rect::new(notch_rect.right() - 42.0, notch_rect.center_y() - 14.0, 28.0, 28.0);
                 let kb_r = Rect::new(stop_r.x - 34.0, notch_rect.center_y() - 14.0, 28.0, 28.0);
-                // 5-bar live RMS audio waveform beside Listening label
-                let bars_x = kb_r.x - 38.0;
-                let t = input.now_ms as f32 / 1000.0;
-                for (i, &rms_val) in rms.iter().enumerate() {
-                    let idle_wave = 0.14 + 0.08 * ((t * 4.5 + i as f32 * 0.9).sin() * 0.5 + 0.5);
-                    let lvl = rms_val.max(idle_wave).clamp(0.08, 1.0);
-                    let bh = 4.0 + lvl * 18.0;
-                    let bx = bars_x + i as f32 * 6.0;
-                    let by = notch_rect.center_y() - bh * 0.5;
-                    let col = if rms_val > 0.18 {
-                        Color::rgb(52, 211, 153)
-                    } else {
-                        Color::white(0.68)
-                    };
-                    d2d.fill_rounded_rect(Rect::new(bx, by, 3.0, bh), 1.5, col);
-                }
+                // Shared 5-bar real-time RMS spectrum + lit mic indicator (silence = flat, voice = live)
+                let spec_r = Rect::new(kb_r.x - 42.0, notch_rect.center_y() - 10.0, 32.0, 20.0);
+                crate::ui::widgets::draw_mic_spectrum(
+                    d2d,
+                    spec_r,
+                    rms,
+                    true,
+                    Color::rgb(52, 211, 153),
+                );
+                let mic_badge_r = Rect::new(spec_r.x - 22.0, notch_rect.center_y() - 9.0, 18.0, 18.0);
+                d2d.fill_circle(
+                    mic_badge_r.center_x(),
+                    mic_badge_r.center_y(),
+                    9.0,
+                    Color::rgba(52, 211, 153, 0.16),
+                );
+                d2d.draw_icon(
+                    IconId::Mic,
+                    Rect::new(
+                        mic_badge_r.center_x() - 5.5,
+                        mic_badge_r.center_y() - 5.5,
+                        11.0,
+                        11.0,
+                    ),
+                    Color::rgb(52, 211, 153),
+                    1.9,
+                    1.0,
+                );
 
+                let t = input.now_ms as f32 / 1000.0;
                 let lbl_x = if *live {
                     let dx = comp_r.right() + 11.0;
                     let dy = notch_rect.center_y();
@@ -2016,7 +2033,7 @@ pub fn draw_popup(
                 let lbl_r = Rect::new(
                     lbl_x,
                     notch_rect.y + 4.0,
-                    (bars_x - lbl_x - 8.0).max(70.0),
+                    (mic_badge_r.x - lbl_x - 8.0).max(70.0),
                     notch_rect.h - 10.0,
                 );
                 d2d.draw_text(
@@ -2516,7 +2533,7 @@ pub fn draw_popup(
                 Color::white(if uh.hovered { 0.88 } else { 1.0 }),
             );
             d2d.draw_text(
-                crate::state::tr(is_id, "Update", "Perbarui"),
+                "Update",
                 upd_r,
                 &TextStyle::default()
                     .size(11.0)
@@ -2588,7 +2605,7 @@ pub fn draw_popup(
                 crate::state::tr(
                     is_id,
                     "Click Update to download & install from GitHub.",
-                    "Klik Perbarui untuk unduh & pasang dari GitHub.",
+                    "Klik Update untuk download & install dari GitHub.",
                 ),
                 Rect::new(mid_x, top_y + 35.0, mid_w, 32.0),
                 &TextStyle::default()
@@ -2599,6 +2616,7 @@ pub fn draw_popup(
         }
 
         PopupState::Approval { req, .. } => {
+            let is_id = settings.is_id();
             let pad_x = 14.0;
             let top_y = notch_rect.y + if privacy.mic || privacy.camera { 20.0 } else { 14.0 };
             let is_internal = svc.approval.has_pending(&req.id)
@@ -2655,7 +2673,9 @@ pub fn draw_popup(
                         .vcenter(),
                 );
                 if ch.clicked || esc_pressed {
-                    if !svc.approval.respond(&req.id, "deny") {
+                    if req.mirror_mode {
+                        svc.pipe.dismiss_mirror(&req.id);
+                    } else if !svc.approval.respond(&req.id, "deny") {
                         svc.pipe.respond(&req.id, "dismiss");
                     }
                     act.dismiss = true;
@@ -2717,26 +2737,92 @@ pub fn draw_popup(
                 let mut opt_y = top_y + 16.0 + th_clamped + 10.0;
                 let opt_x = notch_rect.x + pad_x;
                 let opt_w = notch_rect.w - pad_x * 2.0;
+                let effective_status = if req.mirror_status != crate::events::MirrorCardStatus::None
+                {
+                    req.mirror_status
+                } else if req.multi_select || req.question_count > 1 {
+                    crate::events::MirrorCardStatus::AnswerInAntigravityApp
+                } else {
+                    crate::events::MirrorCardStatus::None
+                };
+                let options_locked = effective_status != crate::events::MirrorCardStatus::None
+                    || req.multi_select
+                    || req.question_count > 1;
+
+                if effective_status != crate::events::MirrorCardStatus::None {
+                    let (hint_text, hcol) = match effective_status {
+                        crate::events::MirrorCardStatus::SendingToAntigravity => (
+                            crate::state::tr(
+                                is_id,
+                                "Sending to Antigravity...",
+                                "Mengirim ke Antigravity...",
+                            ),
+                            Color::rgb(125, 211, 252),
+                        ),
+                        crate::events::MirrorCardStatus::AnswerInAntigravityApp => (
+                            crate::state::tr(
+                                is_id,
+                                "Answer in the Antigravity app",
+                                "Jawab di aplikasi Antigravity",
+                            ),
+                            Color::rgb(251, 191, 36),
+                        ),
+                        crate::events::MirrorCardStatus::AnswerInAntigravityTerminal => (
+                            crate::state::tr(
+                                is_id,
+                                "Answer in Antigravity terminal",
+                                "Jawab di terminal Antigravity",
+                            ),
+                            Color::rgb(251, 191, 36),
+                        ),
+                        crate::events::MirrorCardStatus::None => ("", Color::rgb(251, 191, 36)),
+                    };
+                    let hr = Rect::new(opt_x, opt_y, opt_w, 20.0);
+                    d2d.fill_rounded_rect(hr, 6.0, hcol.with_alpha(0.14));
+                    d2d.stroke_rounded_rect(hr, 6.0, 1.0, hcol.with_alpha(0.36));
+                    d2d.draw_text(
+                        hint_text,
+                        Rect::new(hr.x + 8.0, hr.y, hr.w - 16.0, hr.h),
+                        &TextStyle::default()
+                            .size(10.0)
+                            .semibold()
+                            .color(hcol)
+                            .vcenter()
+                            .nowrap()
+                            .ellipsis(),
+                    );
+                    opt_y += 26.0;
+                }
+
                 let has_desc = req.options.iter().take(6).any(|o| !o.description.is_empty());
                 let row_h = if has_desc { 42.0 } else { 32.0 };
 
-                let mut chosen: Option<(String, String)> = None;
+                let mut chosen: Option<(usize, String, String)> = None;
                 for (idx, opt) in req.options.iter().take(6).enumerate() {
                     let row_r = Rect::new(opt_x, opt_y, opt_w, row_h);
-                    let oh = hits.register(
-                        format!("appr_opt_{}", idx),
-                        row_r,
-                        CursorKind::Pointer,
-                        Some(format!("Tekan {} atau klik untuk memilih", idx + 1)),
-                        input,
-                    );
+                    let oh = if options_locked {
+                        crate::ui::widgets::HitResult::default()
+                    } else {
+                        hits.register(
+                            format!("appr_opt_{}", idx),
+                            row_r,
+                            CursorKind::Pointer,
+                            Some(format!(
+                                "{} {}",
+                                crate::state::tr(is_id, "Press", "Tekan"),
+                                idx + 1
+                            )),
+                            input,
+                        )
+                    };
+                    let dim = if options_locked { 0.62 } else { 1.0 };
                     d2d.fill_rounded_rect(
                         row_r,
                         10.0,
                         if oh.hovered {
                             badge_col.with_alpha(0.22)
                         } else {
-                            Color::white(0.065)
+                            Color::white(0.065 * dim)
                         },
                     );
                     d2d.stroke_rounded_rect(
@@ -2746,7 +2832,7 @@ pub fn draw_popup(
                         if oh.hovered {
                             badge_col.with_alpha(0.75)
                         } else {
-                            Color::white(0.12)
+                            Color::white(0.12 * dim)
                         },
                     );
                     // Numbered pill [1]..[6]
@@ -2757,7 +2843,7 @@ pub fn draw_popup(
                         if oh.hovered {
                             badge_col
                         } else {
-                            Color::white(0.12)
+                            Color::white(0.12 * dim)
                         },
                     );
                     d2d.draw_text(
@@ -2769,7 +2855,7 @@ pub fn draw_popup(
                             .color(if oh.hovered {
                                 Color::rgb(12, 12, 16)
                             } else {
-                                Color::white(0.86)
+                                Color::white(0.86 * dim)
                             })
                             .center()
                             .vcenter(),
@@ -2784,7 +2870,7 @@ pub fn draw_popup(
                             &TextStyle::default()
                                 .size(11.5)
                                 .semibold()
-                                .color(Color::white(0.95))
+                                .color(Color::white(0.95 * dim))
                                 .vcenter()
                                 .ellipsis(),
                         );
@@ -2793,7 +2879,7 @@ pub fn draw_popup(
                             Rect::new(tx, row_r.y + 22.0, tw, 15.0),
                             &TextStyle::default()
                                 .size(9.8)
-                                .color(Color::white(0.55))
+                                .color(Color::white(0.55 * dim))
                                 .vcenter()
                                 .ellipsis(),
                         );
@@ -2804,29 +2890,46 @@ pub fn draw_popup(
                             &TextStyle::default()
                                 .size(11.5)
                                 .semibold()
-                                .color(Color::white(0.95))
+                                .color(Color::white(0.95 * dim))
                                 .vcenter()
                                 .ellipsis(),
                         );
                     }
 
-                    // Keyboard shortcut 1..6 (VK '1' = 0x31)
-                    let vk_num = 0x31u32 + idx as u32;
-                    let key_picked = input
-                        .keys
-                        .iter()
-                        .any(|k| k.vk == vk_num && !k.ctrl && !k.alt);
-                    if oh.clicked || key_picked {
-                        chosen = Some((opt.id.clone(), opt.label.clone()));
+                    // Keyboard shortcut 1..6 (VK '1' = 0x31) — disabled while sending or app-only
+                    if !options_locked {
+                        let vk_num = 0x31u32 + idx as u32;
+                        let key_picked = input
+                            .keys
+                            .iter()
+                            .any(|k| k.vk == vk_num && !k.ctrl && !k.alt);
+                        if oh.clicked || key_picked {
+                            chosen = Some((idx, opt.id.clone(), opt.label.clone()));
+                        }
                     }
                     opt_y += row_h + 6.0;
                 }
 
-                if let Some((oid, olbl)) = chosen {
-                    if !svc.approval.respond(&req.id, "allow") {
-                        svc.pipe.respond_option(&req.id, &oid, &olbl);
+                if let Some((oidx, oid, olbl)) = chosen {
+                    if req.mirror_mode {
+                        let active = svc.pipe.answer_mirror_option(
+                            &svc.rt,
+                            svc.ui.clone(),
+                            &req.id,
+                            &oid,
+                            &olbl,
+                            oidx + 1,
+                        );
+                        if !active {
+                            // Late click after card finished elsewhere: close silently without acting.
+                            act.dismiss = true;
+                        }
+                    } else {
+                        if !svc.approval.respond(&req.id, "allow") {
+                            svc.pipe.respond_option(&req.id, &oid, &olbl);
+                        }
+                        act.dismiss = true;
                     }
-                    act.dismiss = true;
                 }
             } else {
                 // ---- CLASSIC BINARY ALLOW / DENY APPROVAL CARD ----
@@ -3804,6 +3907,11 @@ pub fn draw_popup(
                         // focus for typing, so a failed native reply can still
                         // paste into the right window later.
                         crate::backend::win::capture_paste_target(svc.ui.get_hwnd());
+                    } else if let Some(ev) =
+                        crate::backend::notif::internal_link_event(&payload.launch)
+                    {
+                        svc.ui.send(ev);
+                        act.dismiss = true;
                     } else {
                         let h = if payload.raw_app.trim().is_empty() {
                             payload.app.clone()
@@ -3825,7 +3933,7 @@ pub fn draw_popup(
                     }
                 }
                 if let Some(otp) = extract_otp_code(&payload.body) {
-                    let lbl = format!("Salin {}", otp);
+                    let lbl = format!("Copy {}", otp);
                     let w_otp = (lbl.len() as f32 * 6.5 + 18.0).clamp(74.0, 118.0);
                     rx -= w_otp + 6.0;
                     if draw_pill_btn(

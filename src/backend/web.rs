@@ -3,12 +3,15 @@ use crate::events::{HourlyWeatherPoint, WeatherGeoCandidate, WeatherSnapshot};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Mutex, OnceLock};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const WEB_UA: &str = concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 SelaBar/", env!("CARGO_PKG_VERSION"));
 const MAX_FETCH_BYTES: usize = 512 * 1024;
+const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const CACHE_TTL_SECS: u64 = 120;
 const CACHE_MAX_ENTRIES: usize = 64;
 
@@ -26,6 +29,68 @@ fn shared_client() -> Result<&'static reqwest::Client, String> {
         Ok(c) => Ok(c),
         Err(e) => Err(e.clone()),
     }
+}
+
+/// Resolves names but only hands out public addresses, so neither a hostname pointing at the LAN
+/// nor DNS rebinding can turn a fetch into a request to the user's own network.
+struct PublicOnlyResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|a| !is_forbidden_ip(a.ip()))
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("{host} mengarah ke alamat lokal/privat").into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Client for URLs chosen by the model or a web page. Every redirect hop is validated before it
+/// is requested. `total_timeout` is `None` for downloads, which only time out when data stalls.
+fn build_guarded_client(total_timeout: Option<Duration>) -> Result<reqwest::Client, String> {
+    let mut b = reqwest::Client::builder()
+        .user_agent(WEB_UA)
+        .connect_timeout(Duration::from_secs(8))
+        .read_timeout(Duration::from_secs(30))
+        .dns_resolver(Arc::new(PublicOnlyResolver))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 8 {
+                return attempt.error("terlalu banyak redirect");
+            }
+            match is_public_http_url(attempt.url().as_str()) {
+                Ok(()) => attempt.follow(),
+                Err(e) => attempt.error(e),
+            }
+        }));
+    if let Some(t) = total_timeout {
+        b = b.timeout(t);
+    }
+    b.build().map_err(|e| format!("http client gagal: {}", e))
+}
+
+fn guarded_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| build_guarded_client(Some(Duration::from_secs(15))))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// reqwest hides the useful part ("mengarah ke alamat lokal") in the error source chain.
+fn describe_fetch_error(e: &reqwest::Error) -> String {
+    let mut out = e.to_string();
+    let mut src = std::error::Error::source(e);
+    while let Some(s) = src {
+        out = s.to_string();
+        src = s.source();
+    }
+    out
 }
 
 struct WebTtlCache {
@@ -89,10 +154,30 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_forbidden_v4(v4);
     }
-    let seg0 = ip.segments()[0];
+    let seg = ip.segments();
+    // NAT64 and 6to4 carry an IPv4 address that must obey the same rules.
+    let embedded = match (seg[0], seg[1]) {
+        (0x0064, 0xff9b) => Some((seg[6], seg[7])),
+        (0x2002, _) => Some((seg[1], seg[2])),
+        _ => None,
+    };
+    if let Some((hi, lo)) = embedded {
+        let (h, l) = (hi.to_be_bytes(), lo.to_be_bytes());
+        if is_forbidden_v4(Ipv4Addr::new(h[0], h[1], l[0], l[1])) {
+            return true;
+        }
+    }
+    let seg0 = seg[0];
     let is_ula = (seg0 & 0xfe00) == 0xfc00;
     let is_link_local = (seg0 & 0xffc0) == 0xfe80;
     ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local
+}
+
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_v4(v4),
+        IpAddr::V6(v6) => is_forbidden_v6(v6),
+    }
 }
 
 pub fn is_public_http_url(url: &str) -> Result<(), String> {
@@ -134,11 +219,7 @@ pub fn is_public_http_url(url: &str) -> Result<(), String> {
         return Err("URL jaringan lokal/localhost tidak diizinkan".to_string());
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        let blocked = match ip {
-            IpAddr::V4(v4) => is_forbidden_v4(v4),
-            IpAddr::V6(v6) => is_forbidden_v6(v6),
-        };
-        if blocked {
+        if is_forbidden_ip(ip) {
             return Err("Alamat IP lokal/privat tidak diizinkan".to_string());
         }
         return Ok(());
@@ -350,16 +431,15 @@ pub async fn web_fetch(url: &str, max_chars: usize) -> Result<String, String> {
         }
     }
 
-    let cl = shared_client()?;
-    let resp = cl
+    let cl = guarded_client()?;
+    let mut resp = cl
         .get(trimmed)
         .header("Accept", "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.8")
         .header("Accept-Language", "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7")
         .send()
         .await
-        .map_err(|e| format!("gagal mengambil halaman web: {}", e))?;
+        .map_err(|e| format!("gagal mengambil halaman web: {}", describe_fetch_error(&e)))?;
 
-    is_public_http_url(resp.url().as_str())?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("halaman mengembalikan HTTP {}", status.as_u16()));
@@ -370,16 +450,16 @@ pub async fn web_fetch(url: &str, max_chars: usize) -> Result<String, String> {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_lowercase();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("gagal membaca respons web: {}", e))?;
-    let slice = if bytes.len() > MAX_FETCH_BYTES {
-        &bytes[..MAX_FETCH_BYTES]
-    } else {
-        &bytes[..]
-    };
-    let raw = String::from_utf8_lossy(slice);
+    let mut body: Vec<u8> = Vec::new();
+    while body.len() < MAX_FETCH_BYTES {
+        match resp.chunk().await {
+            Ok(Some(c)) => body.extend_from_slice(&c),
+            Ok(None) => break,
+            Err(e) => return Err(format!("gagal membaca respons web: {}", e)),
+        }
+    }
+    body.truncate(MAX_FETCH_BYTES);
+    let raw = String::from_utf8_lossy(&body);
     let cleaned = if content_type.contains("html") || raw.trim_start().starts_with('<') {
         strip_html_to_text(&raw)
     } else {
@@ -392,6 +472,174 @@ pub async fn web_fetch(url: &str, max_chars: usize) -> Result<String, String> {
         g.put(cache_key, cleaned.chars().take(6000).collect(), Instant::now());
     }
     Ok(cleaned.chars().take(cap).collect())
+}
+
+fn filename_from_disposition(header: &str) -> Option<String> {
+    let mut plain = None;
+    for part in header.split(';').map(str::trim) {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let v = v.trim().trim_matches('"');
+        match k.trim().to_ascii_lowercase().as_str() {
+            "filename*" => {
+                let enc = v.rsplit("''").next().unwrap_or(v);
+                return Some(notif::percent_decode_utf8(enc));
+            }
+            "filename" => plain = Some(v.to_string()),
+            _ => {}
+        }
+    }
+    plain
+}
+
+fn extension_for_mime(mime: &str) -> Option<&'static str> {
+    Some(match mime.split(';').next().unwrap_or("").trim() {
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "application/json" => "json",
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        "text/html" => "html",
+        "audio/mpeg" => "mp3",
+        "video/mp4" => "mp4",
+        _ => return None,
+    })
+}
+
+/// Downloads a public file into `dir` and returns its path and size.
+///
+/// `allow_programs` must be true only after the user approved a program: the server decides the
+/// final name, so an innocent-looking URL can still turn out to be an installer.
+pub async fn download_file(
+    url: &str,
+    filename: &str,
+    dir: &Path,
+    allow_programs: bool,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<(PathBuf, u64), String> {
+    is_public_http_url(url.trim())?;
+    download_with(build_guarded_client(None)?, url, filename, dir, allow_programs, cancel).await
+}
+
+async fn download_with(
+    client: reqwest::Client,
+    url: &str,
+    filename: &str,
+    dir: &Path,
+    allow_programs: bool,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<(PathBuf, u64), String> {
+    use crate::backend::phone_share::{numbered_filename, sanitize_filename};
+    use crate::logic::shell_policy::is_executable_name;
+    use tokio::io::AsyncWriteExt;
+
+    let mut resp = client
+        .get(url.trim())
+        .send()
+        .await
+        .map_err(|e| format!("gagal mengunduh: {}", describe_fetch_error(&e)))?;
+    if !resp.status().is_success() {
+        return Err(format!("server menjawab HTTP {}", resp.status().as_u16()));
+    }
+    let too_big = || "file lebih besar dari batas 2 GB".to_string();
+    let expected = resp.content_length();
+    if expected.is_some_and(|n| n > MAX_DOWNLOAD_BYTES) {
+        return Err(too_big());
+    }
+
+    let header = |name: reqwest::header::HeaderName| {
+        resp.headers()
+            .get(name)
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).to_string())
+            .unwrap_or_default()
+    };
+    let mime = header(reqwest::header::CONTENT_TYPE).to_ascii_lowercase();
+    let from_url = notif::percent_decode_utf8(resp.url().path().rsplit('/').next().unwrap_or(""));
+    let raw_name = [
+        filename.trim().to_string(),
+        filename_from_disposition(&header(reqwest::header::CONTENT_DISPOSITION)).unwrap_or_default(),
+        from_url,
+    ]
+    .into_iter()
+    .find(|n| !n.trim().is_empty())
+    .unwrap_or_else(|| "unduhan".to_string());
+    let mut name = sanitize_filename(&raw_name);
+    if !name.contains('.') {
+        if let Some(ext) = extension_for_mime(&mime) {
+            name = format!("{name}.{ext}");
+        }
+    }
+    if !allow_programs && is_executable_name(&name) {
+        return Err(format!(
+            "file ini ternyata program/skrip ({name}). Panggil lagi download_file dengan filename=\"{name}\" supaya pengguna bisa memberi izin."
+        ));
+    }
+
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|e| format!("folder tujuan tidak bisa dibuat: {}", e))?;
+    let part = dir.join(format!(".selabar-{}.part", crate::state::now_unix_ms()));
+    let result = async {
+        let mut file = tokio::fs::File::create(&part)
+            .await
+            .map_err(|e| format!("gagal membuat file: {}", e))?;
+        let mut total = 0u64;
+        let mut head: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("unduhan terputus: {}", describe_fetch_error(&e)))?
+        {
+            if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("unduhan dibatalkan".to_string());
+            }
+            total += chunk.len() as u64;
+            if total > MAX_DOWNLOAD_BYTES {
+                return Err(too_big());
+            }
+            if head.len() < 2 {
+                head.extend(chunk.iter().take(2 - head.len()));
+            }
+            file.write_all(&chunk).await.map_err(|e| format!("gagal menulis file: {}", e))?;
+        }
+        file.flush().await.map_err(|e| format!("gagal menulis file: {}", e))?;
+        if expected.is_some_and(|n| n != total) {
+            return Err("unduhan tidak lengkap, coba lagi".to_string());
+        }
+        if !allow_programs && head == b"MZ" {
+            return Err("isi file ini program Windows padahal namanya bukan, jadi dibatalkan".to_string());
+        }
+        Ok(total)
+    }
+    .await;
+    let total = match result {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(e);
+        }
+    };
+
+    let mut target = dir.join(&name);
+    let mut n = 2;
+    while target.exists() {
+        target = dir.join(numbered_filename(&name, n));
+        n += 1;
+    }
+    if let Err(e) = tokio::fs::rename(&part, &target).await {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(format!("gagal menyimpan file: {}", e));
+    }
+    // Mark of the Web: lets SmartScreen and Office treat it like a browser download.
+    let mut zone = target.as_os_str().to_os_string();
+    zone.push(":Zone.Identifier");
+    let _ = std::fs::write(zone, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    Ok((target, total))
 }
 
 async fn wikipedia_lang_search(
@@ -1178,6 +1426,115 @@ mod tests {
         assert!(is_public_http_url("http://0x7f.0.0.1/").is_err());
         assert!(is_public_http_url("http://0177.0.0.1/").is_err());
         assert!(is_public_http_url("http://2130706433/").is_err());
+    }
+
+    /// Serves canned responses on loopback and counts how many requests arrived.
+    fn serve(responses: Vec<Vec<u8>>) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for body in responses {
+                let Ok((mut s, _)) = l.accept() else { return };
+                h.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(&body);
+            }
+        });
+        (port, hits)
+    }
+
+    fn http_ok(headers: &str, body: &[u8]) -> Vec<u8> {
+        let mut v = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",
+            body.len(),
+            headers
+        )
+        .into_bytes();
+        v.extend_from_slice(body);
+        v
+    }
+
+    #[tokio::test]
+    async fn hostnames_resolving_to_the_local_network_are_never_contacted() {
+        let (port, hits) = serve(vec![http_ok("", b"rahasia")]);
+        // `localhost` stands in for any public-looking name whose DNS answer is a private address.
+        let err = guarded_client()
+            .unwrap()
+            .get(format!("http://localhost:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(describe_fetch_error(&err).contains("lokal/privat"), "{err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn redirects_into_the_local_network_stop_before_the_request() {
+        let (inner_port, inner_hits) = serve(vec![http_ok("", b"rahasia")]);
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{inner_port}/admin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (port, hits) = serve(vec![redirect.into_bytes()]);
+        // A literal IP skips the resolver, which lets the first hop reach the test server.
+        let err = guarded_client()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(describe_fetch_error(&err).contains("tidak diizinkan"), "{err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(inner_hits.load(Ordering::SeqCst), 0, "redirect target must not be contacted");
+    }
+
+    #[test]
+    fn private_ipv4_wrapped_in_ipv6_is_blocked() {
+        for ip in ["::ffff:192.168.1.1", "64:ff9b::c0a8:101", "2002:7f00:1::", "::1", "fe80::1"] {
+            assert!(is_forbidden_ip(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(!is_forbidden_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!is_forbidden_ip("8.8.8.8".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn downloads_are_named_safely_and_programs_need_permission() {
+        let dir = std::env::temp_dir().join(format!("selabar-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let exe_header = "Content-Disposition: attachment; filename=\"..\\setup.exe\"\r\n";
+        let cut_short =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\nConnection: close\r\n\r\nabc".to_vec();
+        let (port, _) = serve(vec![
+            http_ok("", b"satu"),
+            http_ok("", b"dua"),
+            http_ok(exe_header, b"MZ.."),
+            http_ok("", b"MZ.."),
+            http_ok(exe_header, b"MZ.."),
+            cut_short,
+        ]);
+        let get = |path: &str, name: &str, allow: bool| {
+            let (url, name, dir) = (format!("http://127.0.0.1:{port}/{path}"), name.to_string(), dir.clone());
+            async move { download_with(reqwest::Client::new(), &url, &name, &dir, allow, None).await }
+        };
+
+        let (first, size) = get("laporan%20a.pdf", "", false).await.unwrap();
+        assert_eq!((first.file_name().unwrap().to_str(), size), (Some("laporan a.pdf"), 4));
+        let (second, _) = get("x", "../laporan a.pdf", false).await.unwrap();
+        assert_eq!(second.file_name().unwrap().to_str(), Some("laporan a 2.pdf"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"satu", "existing files are never overwritten");
+
+        assert!(get("get?id=1", "", false).await.unwrap_err().contains("setup.exe"));
+        assert!(get("foto.jpg", "", false).await.unwrap_err().contains("program Windows"));
+        let (exe, _) = get("get?id=1", "", true).await.unwrap();
+        assert_eq!(exe.parent(), Some(dir.as_path()));
+        assert!(get("putus.zip", "", false).await.is_err());
+
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(left.len(), 3, "failed downloads must not leave files behind: {left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

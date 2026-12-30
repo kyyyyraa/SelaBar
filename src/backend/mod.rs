@@ -2,6 +2,7 @@ pub mod agent_hooks;
 pub mod ai_usage;
 pub mod approval_gate;
 pub mod audio_out;
+pub mod browser_tabs;
 pub mod bridge_server;
 pub mod click_through;
 pub mod clipboard;
@@ -10,6 +11,7 @@ pub mod dexter;
 pub mod display;
 pub mod drop_target;
 pub mod gcal;
+pub mod input;
 pub mod installer;
 pub mod integrations;
 pub mod logfile;
@@ -20,13 +22,20 @@ pub mod phone_share;
 pub mod pipe_server;
 pub mod privacy;
 pub mod rates;
+pub mod screen_probe;
+pub mod open_windows;
+pub mod screen_text;
+pub mod user_input;
 pub mod screen_ring;
 pub mod screenshot;
 pub mod smtc;
+pub mod release_sig;
 pub mod store;
+pub mod vault;
 pub mod system;
 pub mod translate;
 pub mod ui_auto;
+pub mod ui_point;
 pub mod updater;
 pub mod web;
 pub mod win;
@@ -227,4 +236,47 @@ mod tests {
         assert_ne!(ctrl.active_run_id(), 0);
         assert!(!ctrl.is_running());
     }
+}
+
+/// Services on a throwaway data folder. Only typing is approved, every other card is refused. All are listed in the
+/// returned log.
+#[cfg(test)]
+pub(crate) fn test_services(
+    dir: &std::path::Path,
+    rt: tokio::runtime::Handle,
+) -> (BackendServices, Arc<Mutex<Vec<String>>>) {
+    let (ui, rx) = UiSender::pair();
+    let approval = ApprovalGate::new();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (gate, log) = (approval.clone(), Arc::clone(&asked));
+    std::thread::spawn(move || {
+        while let Ok(ev) = rx.recv() {
+            if let crate::events::UiEvent::AiApprovalRequested(req) = ev {
+                log.lock().unwrap().push(format!("{}: {}", req.title, req.detail));
+                // The test window belongs to powershell.exe, so typing into it asks. Nothing else may pass.
+                let ok = req.title == "Ketik ke terminal?";
+                gate.respond(&req.id, if ok { "allow" } else { "deny" });
+            }
+        }
+    });
+    let svc = BackendServices {
+        store: StoreManager::new_in_dir(dir),
+        click_through: ClickThroughManager::new(),
+        pipe: PipeServerManager::new(),
+        window_watcher: WindowWatcher::new(),
+        approval,
+        ask_ctrl: Arc::new(AskRunController::new()),
+        convo_ctrl: Arc::new(AskRunController::new()),
+        ocr: None,
+        voice: Arc::new(VoiceManager::new()),
+        rt,
+        ui,
+        bridge: Arc::new(bridge_server::BridgeServerController::new()),
+        phone_share: Arc::new(phone_share::PhoneShareController::new()),
+        screen_ring: Arc::new(screen_ring::ScreenRingService::new()),
+        dexter: Arc::new(dexter::DexterManager::new()),
+        guide_overlay: Arc::new(crate::ui::guide_overlay::GuideOverlayController::new()),
+        realtime_live: Arc::new(crate::voice::realtime_live::RealtimeLiveController::new()),
+    };
+    (svc, asked)
 }

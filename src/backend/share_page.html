@@ -165,7 +165,7 @@ function renderFiles(files){
     th.className = 'thumb';
     if(f.isImage){
       const img = document.createElement('img');
-      img.src = '/api/file/' + f.idx + '?token=' + encodeURIComponent(token) + '&inline=1';
+      img.src = '/api/file/' + f.idx + '?token=' + encodeURIComponent(token) + '&name=' + encodeURIComponent(f.name) + '&inline=1';
       th.appendChild(img);
     }else{
       th.textContent = (f.ext || 'FILE').slice(0,4).toUpperCase();
@@ -181,7 +181,7 @@ function renderFiles(files){
     const a = document.createElement('a');
     a.className = 'dl';
     a.textContent = 'Unduh';
-    a.href = '/api/file/' + f.idx + '?token=' + encodeURIComponent(token);
+    a.href = '/api/file/' + f.idx + '?token=' + encodeURIComponent(token) + '&name=' + encodeURIComponent(f.name);
     a.setAttribute('download', f.name);
     li.append(th, meta, a);
     shelfList.appendChild(li);

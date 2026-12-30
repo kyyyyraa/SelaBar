@@ -2,10 +2,11 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Universal Node.js hook relay for Claude Code, OpenAI Codex CLI, and Antigravity (AGY).
-/// Connects to `\\.\pipe\selabar-ai` (fallback `\\.\pipe\desknotch-ai`) and supports both:
+/// Universal Node.js hook relay for Claude Code, OpenAI Codex CLI, ZCode, and Antigravity (AGY).
+/// Connects to `\\.\pipe\selabar-ai` (fallback `\\.\pipe\desknotch-ai`) and supports:
 ///   - Binary Allow / Deny tool approvals
 ///   - Interactive multi-option choice cards (AskUserQuestion, ask_question, request_user_input)
+///   - Fire-and-forget lifecycle dismissal (PostToolUse, Stop) so notch cards never stay stuck
 pub const UNIVERSAL_AI_HOOK_CJS: &str = r#"#!/usr/bin/env node
 'use strict';
 
@@ -78,12 +79,16 @@ function extractOptionsFromInput(toolName, inputObj) {
         return null;
       })
       .filter((o) => o && o.label);
+    const anyMulti = inputObj.questions.some(
+      (q) => !!(q && (q.is_multi_select || q.multiSelect || q.isMultiSelect))
+    );
     if (options.length > 0) {
       return {
         question: qText,
         header: asStr(q0.header || ''),
         options,
-        multiSelect: !!(q0.is_multi_select || q0.multiSelect)
+        multiSelect: anyMulti,
+        questionCount: inputObj.questions.length
       };
     }
   }
@@ -114,7 +119,8 @@ function extractOptionsFromInput(toolName, inputObj) {
         question: asStr(inputObj.question || inputObj.prompt || inputObj.title || 'Pilih opsi'),
         header: asStr(inputObj.header || ''),
         options,
-        multiSelect: !!(inputObj.multiSelect || inputObj.is_multi_select)
+        multiSelect: !!(inputObj.multiSelect || inputObj.is_multi_select || inputObj.isMultiSelect),
+        questionCount: 1
       };
     }
   }
@@ -128,11 +134,48 @@ function normalize(agent, payload, cliEvent) {
   // Antigravity (AGY) camelCase hook contract (hooks.md)
   if (agent === 'agy' || agent === 'antigravity') {
     const ev = asStr(p.hookEventName || cliEvent || 'PreToolUse');
+    const convId = asStr(p.conversationId || '');
     const tc = p.toolCall && typeof p.toolCall === 'object' ? p.toolCall : {};
-    const toolName = asStr(tc.name || p.tool_name || 'tool');
-    const args = tc.args && typeof tc.args === 'object' ? tc.args : {};
+    const toolName = asStr(tc.name || p.tool_name || '');
 
-    const qInfo = extractOptionsFromInput(toolName, args);
+    if (ev === 'PostToolUse') {
+      return {
+        v: 2,
+        tool: 'antigravity',
+        source: 'Antigravity',
+        kind: 'dismiss',
+        event: 'PostToolUse',
+        id: asStr(tc.id),
+        conversation_id: convId,
+        title: '',
+        detail: '',
+        cwd,
+        options: [],
+        wait: false,
+        _meta: { agent: 'agy', event: 'PostToolUse' }
+      };
+    }
+
+    if (ev === 'Stop') {
+      return {
+        v: 2,
+        tool: 'antigravity',
+        source: 'Antigravity',
+        kind: 'dismiss',
+        event: 'Stop',
+        id: '',
+        conversation_id: convId,
+        title: '',
+        detail: '',
+        cwd,
+        options: [],
+        wait: false,
+        _meta: { agent: 'agy', event: 'Stop' }
+      };
+    }
+
+    const args = tc.args && typeof tc.args === 'object' ? tc.args : {};
+    const qInfo = extractOptionsFromInput(toolName || 'tool', args);
     if (qInfo) {
       return {
         v: 2,
@@ -140,12 +183,16 @@ function normalize(agent, payload, cliEvent) {
         source: 'Antigravity',
         kind: 'question',
         event: ev,
-        id: asStr(tc.id) || hashId(toolName + JSON.stringify(args)),
-        title: truncate(qInfo.question, 220),
+        id: asStr(tc.id) || hashId((toolName || 'ask_question') + JSON.stringify(args)),
+        conversation_id: convId,
+        last_user_input: truncate(p.lastUserInput, 600),
+        transcript_path: truncate(p.transcriptPath, 512),
+        title: truncate(qInfo.question, 600),
         detail: truncate(qInfo.header || (qInfo.options.length + ' pilihan tersedia'), 300),
         cwd,
         options: qInfo.options,
         multi_select: qInfo.multiSelect,
+        question_count: qInfo.questionCount,
         wait: true,
         _meta: { agent: 'agy', event: ev, toolName, question: qInfo.question, args }
       };
@@ -159,7 +206,46 @@ function normalize(agent, payload, cliEvent) {
   // Claude Code, Codex CLI & ZCode hook contract
   const sourceLabel = agent === 'codex' ? 'Codex' : agent === 'zcode' ? 'ZCode' : 'Claude Code';
   const event = asStr(p.hook_event_name || p.hookEventName || cliEvent || 'PermissionRequest');
+  const convId = asStr(p.session_id || p.conversationId || '');
+  const toolUseId = asStr(p.tool_use_id || (p.toolCall && p.toolCall.id) || '');
   const toolName = asStr(p.tool_name || (p.toolCall && p.toolCall.name) || '');
+
+  if (event === 'PostToolUse' || event === 'PostToolUseFailure') {
+    return {
+      v: 2,
+      tool: agent,
+      source: sourceLabel,
+      kind: 'dismiss',
+      event,
+      id: toolUseId,
+      conversation_id: convId,
+      title: '',
+      detail: '',
+      cwd,
+      options: [],
+      wait: false,
+      _meta: { agent, event }
+    };
+  }
+
+  if (event === 'Stop') {
+    return {
+      v: 2,
+      tool: agent,
+      source: sourceLabel,
+      kind: 'dismiss',
+      event: 'Stop',
+      id: '',
+      conversation_id: convId,
+      title: '',
+      detail: '',
+      cwd,
+      options: [],
+      wait: false,
+      _meta: { agent, event: 'Stop' }
+    };
+  }
+
   const toolInput = (p.tool_input && typeof p.tool_input === 'object')
     ? p.tool_input
     : (p.toolCall && p.toolCall.args && typeof p.toolCall.args === 'object')
@@ -174,12 +260,14 @@ function normalize(agent, payload, cliEvent) {
       source: sourceLabel,
       kind: 'question',
       event,
-      id: hashId(agent + ':' + toolName + JSON.stringify(toolInput)),
-      title: truncate(qInfo.question, 220),
+      id: toolUseId || hashId(agent + ':' + toolName + JSON.stringify(toolInput)),
+      conversation_id: convId,
+      title: truncate(qInfo.question, 600),
       detail: truncate(qInfo.header || (qInfo.options.length + ' pilihan tersedia'), 300),
       cwd,
       options: qInfo.options,
       multi_select: qInfo.multiSelect,
+      question_count: qInfo.questionCount,
       wait: true,
       _meta: { agent, event, toolName, question: qInfo.question, toolInput }
     };
@@ -203,7 +291,8 @@ function normalize(agent, payload, cliEvent) {
     source: sourceLabel,
     kind: 'approval',
     event,
-    id: hashId(agent + ':' + toolName + detail),
+    id: toolUseId || hashId(agent + ':' + toolName + detail),
+    conversation_id: convId,
     title: toolName || 'Permission Request',
     detail,
     cwd,
@@ -214,6 +303,12 @@ function normalize(agent, payload, cliEvent) {
 }
 
 function formatAgentReply(meta, reply) {
+  const ev = asStr(meta && meta.event);
+  if (ev === 'PostToolUse' || ev === 'PostToolUseFailure' || ev === 'Stop') {
+    // Valid empty protojson object for AGY PostToolUse/Stop; empty stdout (exit 0) for Claude/Codex.
+    return meta && meta.agent === 'agy' ? '{}\n' : '';
+  }
+
   if (!reply || !reply.decision || reply.decision === 'dismiss') {
     // Empty output lets the host app fall back to its own native UI/permission mode (e.g. Turbo).
     return '';
@@ -230,7 +325,7 @@ function formatAgentReply(meta, reply) {
       }) + '\n';
     }
     if (dec === 'allow') {
-      return JSON.stringify({ decision: 'allow', reason: 'Allowed via SelaBar Notch' }) + '\n';
+      return JSON.stringify({ decision: 'allow' }) + '\n';
     }
     if (dec === 'deny') {
       return JSON.stringify({ decision: 'deny', reason: 'Denied via SelaBar Notch' }) + '\n';
@@ -331,7 +426,7 @@ function relay(req) {
       try {
         const line = JSON.stringify(wire) + '\n';
         if (wait) sock.write(line);
-        else sock.end(line, () => finish(''));
+        else sock.end(line, () => finish(fallback()));
       } catch (_) {
         finish(fallback());
       }
@@ -404,7 +499,12 @@ readStdin((raw) => {
   const req = normalize(args.agent, payload, args.event);
   if (!req) {
     if (args.agent === 'agy' || args.agent === 'antigravity') {
-      writeStdout(JSON.stringify({ decision: 'ask' }) + '\n');
+      const ev = asStr(payload.hookEventName || args.event || 'PreToolUse');
+      if (ev === 'PostToolUse' || ev === 'Stop') {
+        writeStdout('{}\n');
+      } else {
+        writeStdout(JSON.stringify({ decision: 'ask' }) + '\n');
+      }
     }
     process.exit(0);
     return;
@@ -413,7 +513,8 @@ readStdin((raw) => {
 });
 "#;
 
-/// OpenCode plugin supporting both tool approvals AND multi-option interactive questions on SelaBar Notch.
+/// OpenCode plugin supporting tool approvals, single-select interactive questions,
+/// and automatic lifecycle dismissal (`question.replied`, `question.rejected`, `session.idle`).
 pub const OPENCODE_PLUGIN_JS: &str = r#"// SelaBar / DeskNotch approval & multi-option question bridge for OpenCode.
 import net from "node:net";
 
@@ -439,14 +540,63 @@ function pruneResolved() {
   }
 }
 
+function sendDismissPipe(id, sessionID, eventName) {
+  const wire = JSON.stringify({
+    v: 2,
+    tool: "opencode",
+    source: "OpenCode",
+    kind: "dismiss",
+    event: eventName || "Dismiss",
+    id: String(id || ""),
+    conversation_id: String(sessionID || ""),
+    title: "",
+    detail: "",
+    cwd: "",
+    options: [],
+    wait: false,
+  }) + "\n";
+
+  let candidate = 0;
+  const tryConnect = () => {
+    if (candidate >= PIPES.length) return;
+    const path = PIPES[candidate++];
+    let sock;
+    try {
+      sock = net.connect({ path });
+    } catch {
+      tryConnect();
+      return;
+    }
+    let done = false;
+    const next = () => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch {}
+      tryConnect();
+    };
+    const timer = setTimeout(next, CONNECT_TIMEOUT_MS);
+    sock.on("connect", () => {
+      clearTimeout(timer);
+      done = true;
+      try { sock.end(wire); } catch { try { sock.destroy(); } catch {} }
+    });
+    sock.on("error", () => {
+      clearTimeout(timer);
+      next();
+    });
+  };
+  tryConnect();
+}
+
 function askSelaBar(request) {
   return new Promise((resolve) => {
     let settled = false;
     let socket;
     let timer;
     const id = request.id;
+    const sessionID = String(request.conversation_id || "");
     const untrack = () => {
-      if (id && liveSockets.get(id) === finish) liveSockets.delete(id);
+      if (id && liveSockets.get(id)?.finish === finish) liveSockets.delete(id);
     };
     const finish = (reply) => {
       if (settled) return;
@@ -487,7 +637,7 @@ function askSelaBar(request) {
       sock.on("connect", () => {
         connected = true;
         clearTimeout(connectTimer);
-        if (id) liveSockets.set(id, finish);
+        if (id) liveSockets.set(id, { finish, sessionID });
         try {
           sock.write(JSON.stringify(request) + "\n");
         } catch {
@@ -548,11 +698,23 @@ function decide(request) {
   return promise;
 }
 
-function dismissRequest(id) {
-  const finish = id ? liveSockets.get(id) : null;
-  if (!finish) return false;
-  finish(null);
-  return true;
+function dismissRequest(id, sessionID, eventName) {
+  const entry = id ? liveSockets.get(id) : null;
+  if (entry) entry.finish(null);
+  if (id || sessionID) sendDismissPipe(id, sessionID, eventName);
+  return !!entry;
+}
+
+function dismissSession(sessionID, eventName) {
+  const sid = String(sessionID || "");
+  if (!sid) return;
+  for (const [id, entry] of [...liveSockets.entries()]) {
+    if (entry.sessionID === sid) {
+      entry.finish(null);
+      liveSockets.delete(id);
+    }
+  }
+  sendDismissPipe("", sid, eventName);
 }
 
 function firstText(value) {
@@ -581,6 +743,7 @@ function describePermission(permission) {
     kind: "approval",
     event: "PermissionRequest",
     id: String(permission?.id || permission?.callID || ""),
+    conversation_id: String(permission?.sessionID || ""),
     title: String(permission?.title || permission?.action || permission?.type || "OpenCode"),
     detail: String(detail).slice(0, 2000),
     cwd: "",
@@ -592,6 +755,7 @@ function describePermission(permission) {
 function describeEvent(properties) {
   return describePermission({
     id: properties?.id || properties?.permissionID,
+    sessionID: properties?.sessionID,
     title: properties?.title || properties?.permission || properties?.action,
     action: properties?.action,
     type: properties?.type,
@@ -605,6 +769,8 @@ function describeQuestionEvent(properties) {
   const questions = Array.isArray(properties?.questions) ? properties.questions : [];
   const q0 = questions[0];
   if (!q0) return null;
+  const anyMulti = questions.some((q) => !!(q && (q.multiple || q.multiSelect || q.is_multi_select)));
+  if (anyMulti || questions.length > 1) return null;
   const rawOpts = Array.isArray(q0.options) ? q0.options : [];
   const options = rawOpts
     .map((o, i) => {
@@ -628,11 +794,13 @@ function describeQuestionEvent(properties) {
     kind: "question",
     event: "QuestionAsked",
     id: String(properties?.id || properties?.requestID || properties?.questionID || ""),
-    title: String(q0.question || q0.header || "OpenCode Question").slice(0, 220),
+    conversation_id: String(properties?.sessionID || ""),
+    title: String(q0.question || q0.header || "OpenCode Question").slice(0, 600),
     detail: String(q0.header || `${options.length} pilihan tersedia`).slice(0, 300),
     cwd: "",
     options,
-    multi_select: !!q0.multiple,
+    multi_select: false,
+    question_count: questions.length,
     wait: true,
   };
 }
@@ -700,7 +868,11 @@ export const DeskNotchApprovalPlugin = async ({ client } = {}) => ({
       type === "question.replied" ||
       type === "question.rejected"
     ) {
-      dismissRequest(String(properties.requestID || properties.id || ""));
+      dismissRequest(String(properties.requestID || properties.id || ""), String(properties.sessionID || ""), type);
+      return;
+    }
+    if (type === "session.idle" || type === "session.error" || type === "session.deleted") {
+      dismissSession(String(properties.sessionID || properties.id || ""), type);
       return;
     }
     if (type === "question.asked" || type === "question.v2.asked") {
@@ -762,7 +934,9 @@ async function setupDeskNotchApproval(ctx) {
           const t = ev?.type;
           const props = ev?.properties || {};
           if (t === "permission.replied" || t === "permission.v2.replied" || t === "question.replied" || t === "question.rejected") {
-            dismissRequest(String(props.requestID || props.id || ""));
+            dismissRequest(String(props.requestID || props.id || ""), String(props.sessionID || ""), t);
+          } else if (t === "session.idle" || t === "session.error" || t === "session.deleted") {
+            dismissSession(String(props.sessionID || props.id || ""), t);
           } else if (t === "permission.asked" || t === "permission.v2.asked") {
             void handlePerm(props);
           } else if (t === "question.asked" || t === "question.v2.asked") {
@@ -774,7 +948,10 @@ async function setupDeskNotchApproval(ctx) {
 
     return async () => {
       controller.abort();
-      for (const id of [...liveSockets.keys()]) dismissRequest(id);
+      for (const [id, entry] of [...liveSockets.entries()]) {
+        entry.finish(null);
+        liveSockets.delete(id);
+      }
     };
   } catch {
     return noop;
@@ -793,21 +970,86 @@ fn user_home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn read_json_obj(path: &Path) -> serde_json::Map<String, Value> {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+fn read_json_obj_strict(
+    path: &Path,
+) -> Result<(serde_json::Map<String, Value>, Option<Value>), String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((serde_json::Map::new(), None));
+        }
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    let val: Value = serde_json::from_str(clean)
+        .map_err(|e| format!("parse JSON {}: {e}", path.display()))?;
+    let Some(obj) = val.as_object() else {
+        return Err(format!(
+            "{}: akar JSON harus berupa objek",
+            path.display()
+        ));
+    };
+    Ok((obj.clone(), Some(val)))
 }
 
-fn write_json_pretty(path: &Path, obj: &serde_json::Map<String, Value>) -> Result<(), String> {
+fn ensure_obj_field<'a>(
+    parent: &'a mut serde_json::Map<String, Value>,
+    key: &str,
+    path: &Path,
+) -> Result<&'a mut serde_json::Map<String, Value>, String> {
+    if !parent.contains_key(key) {
+        parent.insert(key.to_string(), json!({}));
+    }
+    parent
+        .get_mut(key)
+        .and_then(|v| v.as_object_mut())
+        .ok_or_else(|| format!("{}: '{}' bukan objek JSON", path.display(), key))
+}
+
+fn ensure_arr_field<'a>(
+    parent: &'a mut serde_json::Map<String, Value>,
+    key: &str,
+    path: &Path,
+) -> Result<&'a mut Vec<Value>, String> {
+    if !parent.contains_key(key) {
+        parent.insert(key.to_string(), json!([]));
+    }
+    parent
+        .get_mut(key)
+        .and_then(|v| v.as_array_mut())
+        .ok_or_else(|| format!("{}: '{}' bukan array JSON", path.display(), key))
+}
+
+fn write_text_if_changed(path: &Path, body: &str) -> Result<(), String> {
+    if let Ok(existing) = fs::read_to_string(path) {
+        if existing == body {
+            return Ok(());
+        }
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
-    let body = serde_json::to_string_pretty(&Value::Object(obj.clone()))
+    crate::backend::store::write_atomic(path, body.as_bytes())
+        .map_err(|e| format!("write atomic {}: {e}", path.display()))
+}
+
+fn write_json_if_changed_atomic(
+    path: &Path,
+    original: Option<&Value>,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<bool, String> {
+    let updated = Value::Object(obj.clone());
+    if original.is_some_and(|orig| orig == &updated) {
+        return Ok(false);
+    }
+    let body = serde_json::to_string_pretty(&updated)
         .map_err(|e| format!("json serialize: {e}"))?;
-    fs::write(path, body).map_err(|e| format!("write {}: {e}", path.display()))
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    crate::backend::store::write_atomic(path, body.as_bytes())
+        .map_err(|e| format!("write atomic {}: {e}", path.display()))?;
+    Ok(true)
 }
 
 fn upsert_hook_command(arr: &mut Vec<Value>, matcher: Option<&str>, command: &str, timeout: u64) {
@@ -1078,13 +1320,16 @@ pub fn inspect_agent_hooks_status_in_home(home: &Path) -> AgentHookStatus {
 fn ensure_hook_script_in_home(home: &Path) -> Result<String, String> {
     let selabar_hook_dir = home.join(".selabar");
     let desknotch_hook_dir = home.join(".desknotch");
-    let _ = fs::create_dir_all(&selabar_hook_dir);
-    let _ = fs::create_dir_all(&desknotch_hook_dir);
 
     let hook_script_path = selabar_hook_dir.join("ai-hook.cjs");
-    fs::write(&hook_script_path, UNIVERSAL_AI_HOOK_CJS)
+    write_text_if_changed(&hook_script_path, UNIVERSAL_AI_HOOK_CJS)
         .map_err(|e| format!("Gagal menulis ai-hook.cjs: {e}"))?;
-    let _ = fs::write(desknotch_hook_dir.join("ai-hook.cjs"), UNIVERSAL_AI_HOOK_CJS);
+    if desknotch_hook_dir.is_dir() {
+        let _ = write_text_if_changed(
+            &desknotch_hook_dir.join("ai-hook.cjs"),
+            UNIVERSAL_AI_HOOK_CJS,
+        );
+    }
     Ok(hook_script_path.to_string_lossy().to_string())
 }
 
@@ -1103,56 +1348,75 @@ pub fn install_agent_hook_in_home(home: &Path, target: AgentHookTarget) -> Resul
     match target {
         AgentHookTarget::Claude => {
             let claude_path = home.join(".claude").join("settings.json");
-            let mut root = read_json_obj(&claude_path);
-            let hooks = root.entry("hooks".to_string()).or_insert_with(|| json!({}));
-            if let Some(hobj) = hooks.as_object_mut() {
+            let (mut root, orig) = read_json_obj_strict(&claude_path)?;
+            {
+                let hobj = ensure_obj_field(&mut root, "hooks", &claude_path)?;
                 let cmd = format!("node \"{}\" --agent claude", hook_path_str);
-                let perm = hobj
-                    .entry("PermissionRequest".to_string())
-                    .or_insert_with(|| json!([]));
-                if let Some(arr) = perm.as_array_mut() {
-                    upsert_hook_command(arr, None, &cmd, 120);
-                }
-                let pre = hobj.entry("PreToolUse".to_string()).or_insert_with(|| json!([]));
-                if let Some(arr) = pre.as_array_mut() {
-                    upsert_hook_command(arr, Some("AskUserQuestion"), &cmd, 120);
-                }
+                upsert_hook_command(
+                    ensure_arr_field(hobj, "PermissionRequest", &claude_path)?,
+                    None,
+                    &cmd,
+                    120,
+                );
+                upsert_hook_command(
+                    ensure_arr_field(hobj, "PreToolUse", &claude_path)?,
+                    Some("AskUserQuestion"),
+                    &cmd,
+                    120,
+                );
+                upsert_hook_command(
+                    ensure_arr_field(hobj, "PostToolUse", &claude_path)?,
+                    Some("AskUserQuestion"),
+                    &cmd,
+                    5,
+                );
+                upsert_hook_command(
+                    ensure_arr_field(hobj, "Stop", &claude_path)?,
+                    None,
+                    &cmd,
+                    5,
+                );
             }
-            write_json_pretty(&claude_path, &root)?;
+            write_json_if_changed_atomic(&claude_path, orig.as_ref(), &root)?;
         }
         AgentHookTarget::Codex => {
             let codex_path = home.join(".codex").join("hooks.json");
-            let mut root = read_json_obj(&codex_path);
+            let (mut root, orig) = read_json_obj_strict(&codex_path)?;
             root.entry("description".to_string())
                 .or_insert_with(|| Value::String("SelaBar AI approval & choice relay".to_string()));
-            let hooks = root.entry("hooks".to_string()).or_insert_with(|| json!({}));
-            if let Some(hobj) = hooks.as_object_mut() {
+            {
+                let hobj = ensure_obj_field(&mut root, "hooks", &codex_path)?;
                 let cmd = format!("node \"{}\" --agent codex", hook_path_str);
-                let perm = hobj
-                    .entry("PermissionRequest".to_string())
-                    .or_insert_with(|| json!([]));
-                if let Some(arr) = perm.as_array_mut() {
-                    upsert_hook_command(arr, None, &cmd, 120);
-                }
-                let pre = hobj.entry("PreToolUse".to_string()).or_insert_with(|| json!([]));
-                if let Some(arr) = pre.as_array_mut() {
-                    upsert_hook_command(arr, Some("request_user_input|ask_user|ask_question"), &cmd, 120);
-                }
+                upsert_hook_command(
+                    ensure_arr_field(hobj, "PermissionRequest", &codex_path)?,
+                    None,
+                    &cmd,
+                    120,
+                );
+                upsert_hook_command(
+                    ensure_arr_field(hobj, "PreToolUse", &codex_path)?,
+                    Some("request_user_input|ask_user|ask_question"),
+                    &cmd,
+                    120,
+                );
             }
-            write_json_pretty(&codex_path, &root)?;
+            write_json_if_changed_atomic(&codex_path, orig.as_ref(), &root)?;
         }
         AgentHookTarget::OpenCode => {
-            let plug_dir = home.join(".config").join("opencode").join("plugins");
-            fs::create_dir_all(&plug_dir).map_err(|e| format!("mkdir opencode plugins: {e}"))?;
-            fs::write(plug_dir.join("desknotch-approval.js"), OPENCODE_PLUGIN_JS)
+            let plug_path = home
+                .join(".config")
+                .join("opencode")
+                .join("plugins")
+                .join("desknotch-approval.js");
+            write_text_if_changed(&plug_path, OPENCODE_PLUGIN_JS)
                 .map_err(|e| format!("write opencode plugin: {e}"))?;
         }
         AgentHookTarget::Agy => {
-            let agy_cfg_dir = home.join(".gemini").join("config");
-            let _ = fs::create_dir_all(&agy_cfg_dir);
-            let agy_hooks_path = agy_cfg_dir.join("hooks.json");
-            let mut root = read_json_obj(&agy_hooks_path);
+            let agy_hooks_path = home.join(".gemini").join("config").join("hooks.json");
+            let (mut root, orig) = read_json_obj_strict(&agy_hooks_path)?;
             let cmd = format!("node \"{}\" --agent agy", hook_path_str);
+            // Per Antigravity hooks.md: PreToolUse & PostToolUse are grouped (matcher + hooks),
+            // while Stop is a flat array of handler objects directly.
             root.insert(
                 "selabar-notch".to_string(),
                 json!({
@@ -1168,28 +1432,41 @@ pub fn install_agent_hook_in_home(home: &Path, target: AgentHookTarget) -> Resul
                                 }
                             ]
                         }
+                    ],
+                    "PostToolUse": [
+                        {
+                            "matcher": "ask_question",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": cmd,
+                                    "timeout": 5
+                                }
+                            ]
+                        }
+                    ],
+                    "Stop": [
+                        {
+                            "type": "command",
+                            "command": cmd,
+                            "timeout": 5
+                        }
                     ]
                 }),
             );
-            write_json_pretty(&agy_hooks_path, &root)?;
+            write_json_if_changed_atomic(&agy_hooks_path, orig.as_ref(), &root)?;
         }
         AgentHookTarget::ZCode => {
             let zcode_path = home.join(".zcode").join("cli").join("config.json");
-            let mut root = read_json_obj(&zcode_path);
-            let hooks = root.entry("hooks".to_string()).or_insert_with(|| json!({}));
-            if let Some(hobj) = hooks.as_object_mut() {
+            let (mut root, orig) = read_json_obj_strict(&zcode_path)?;
+            {
+                let hobj = ensure_obj_field(&mut root, "hooks", &zcode_path)?;
                 hobj.insert("enabled".to_string(), Value::Bool(true));
-                let events = hobj.entry("events".to_string()).or_insert_with(|| json!({}));
-                if let Some(ev_obj) = events.as_object_mut() {
-                    let perm = ev_obj
-                        .entry("PermissionRequest".to_string())
-                        .or_insert_with(|| json!([]));
-                    if let Some(arr) = perm.as_array_mut() {
-                        upsert_zcode_hook(arr, &hook_path_str);
-                    }
-                }
+                let ev_obj = ensure_obj_field(hobj, "events", &zcode_path)?;
+                let perm = ensure_arr_field(ev_obj, "PermissionRequest", &zcode_path)?;
+                upsert_zcode_hook(perm, &hook_path_str);
             }
-            write_json_pretty(&zcode_path, &root)?;
+            write_json_if_changed_atomic(&zcode_path, orig.as_ref(), &root)?;
         }
     }
     Ok(format!("Hook Notch untuk {} aktif ✓", target.label()))
@@ -1200,29 +1477,55 @@ pub fn uninstall_agent_hook_in_home(home: &Path, target: AgentHookTarget) -> Res
         AgentHookTarget::Claude => {
             let p = home.join(".claude").join("settings.json");
             if p.is_file() {
-                let mut root = read_json_obj(&p);
-                if let Some(hobj) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) {
-                    for ev in ["PermissionRequest", "PreToolUse"] {
-                        if let Some(arr) = hobj.get_mut(ev).and_then(|v| v.as_array_mut()) {
+                let (mut root, orig) = read_json_obj_strict(&p)?;
+                if let Some(hooks_val) = root.get_mut("hooks") {
+                    let hobj = hooks_val
+                        .as_object_mut()
+                        .ok_or_else(|| format!("{}: 'hooks' bukan objek JSON", p.display()))?;
+                    for ev in ["PermissionRequest", "PreToolUse", "PostToolUse", "Stop"] {
+                        let emptied = if let Some(ev_val) = hobj.get_mut(ev) {
+                            let arr = ev_val.as_array_mut().ok_or_else(|| {
+                                format!("{}: '{}' bukan array JSON", p.display(), ev)
+                            })?;
+                            let had_any = !arr.is_empty();
                             remove_hook_command(arr);
+                            had_any && arr.is_empty()
+                        } else {
+                            false
+                        };
+                        if emptied {
+                            hobj.remove(ev);
                         }
                     }
                 }
-                write_json_pretty(&p, &root)?;
+                write_json_if_changed_atomic(&p, orig.as_ref(), &root)?;
             }
         }
         AgentHookTarget::Codex => {
             let p = home.join(".codex").join("hooks.json");
             if p.is_file() {
-                let mut root = read_json_obj(&p);
-                if let Some(hobj) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) {
-                    for ev in ["PermissionRequest", "PreToolUse"] {
-                        if let Some(arr) = hobj.get_mut(ev).and_then(|v| v.as_array_mut()) {
+                let (mut root, orig) = read_json_obj_strict(&p)?;
+                if let Some(hooks_val) = root.get_mut("hooks") {
+                    let hobj = hooks_val
+                        .as_object_mut()
+                        .ok_or_else(|| format!("{}: 'hooks' bukan objek JSON", p.display()))?;
+                    for ev in ["PermissionRequest", "PreToolUse", "PostToolUse", "Stop"] {
+                        let emptied = if let Some(ev_val) = hobj.get_mut(ev) {
+                            let arr = ev_val.as_array_mut().ok_or_else(|| {
+                                format!("{}: '{}' bukan array JSON", p.display(), ev)
+                            })?;
+                            let had_any = !arr.is_empty();
                             remove_hook_command(arr);
+                            had_any && arr.is_empty()
+                        } else {
+                            false
+                        };
+                        if emptied {
+                            hobj.remove(ev);
                         }
                     }
                 }
-                write_json_pretty(&p, &root)?;
+                write_json_if_changed_atomic(&p, orig.as_ref(), &root)?;
             }
         }
         AgentHookTarget::OpenCode => {
@@ -1238,32 +1541,100 @@ pub fn uninstall_agent_hook_in_home(home: &Path, target: AgentHookTarget) -> Res
         AgentHookTarget::Agy => {
             let p = home.join(".gemini").join("config").join("hooks.json");
             if p.is_file() {
-                let mut root = read_json_obj(&p);
+                let (mut root, orig) = read_json_obj_strict(&p)?;
                 root.remove("selabar-notch");
-                write_json_pretty(&p, &root)?;
+                write_json_if_changed_atomic(&p, orig.as_ref(), &root)?;
             }
         }
         AgentHookTarget::ZCode => {
             let p = home.join(".zcode").join("cli").join("config.json");
             if p.is_file() {
-                let mut root = read_json_obj(&p);
-                if let Some(ev_obj) = root
-                    .get_mut("hooks")
-                    .and_then(|h| h.get_mut("events"))
-                    .and_then(|e| e.as_object_mut())
-                {
-                    if let Some(arr) = ev_obj
-                        .get_mut("PermissionRequest")
-                        .and_then(|v| v.as_array_mut())
-                    {
-                        remove_hook_command(arr);
+                let (mut root, orig) = read_json_obj_strict(&p)?;
+                if let Some(hooks_val) = root.get_mut("hooks") {
+                    let hobj = hooks_val
+                        .as_object_mut()
+                        .ok_or_else(|| format!("{}: 'hooks' bukan objek JSON", p.display()))?;
+                    if let Some(ev_val) = hobj.get_mut("events") {
+                        let ev_obj = ev_val.as_object_mut().ok_or_else(|| {
+                            format!("{}: 'hooks.events' bukan objek JSON", p.display())
+                        })?;
+                        for ev in ["PermissionRequest", "PostToolUse", "Stop"] {
+                            if let Some(v) = ev_obj.get_mut(ev) {
+                                let arr = v.as_array_mut().ok_or_else(|| {
+                                    format!("{}: 'hooks.events.{}' bukan array JSON", p.display(), ev)
+                                })?;
+                                remove_hook_command(arr);
+                            }
+                        }
                     }
                 }
-                write_json_pretty(&p, &root)?;
+                write_json_if_changed_atomic(&p, orig.as_ref(), &root)?;
             }
         }
     }
     Ok(format!("Hook Notch untuk {} dimatikan.", target.label()))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HookUpgradeReport {
+    pub upgraded: Vec<AgentHookTarget>,
+    pub failed: Vec<(AgentHookTarget, String)>,
+}
+
+/// Automatically upgrades ONLY the hooks that the user already has enabled, without turning on
+/// disabled agents and without modifying third-party hook entries. Each target is isolated so one
+/// corrupt/unreadable config never stops other targets, and failures are logged.
+pub fn upgrade_installed_agent_hooks() -> Result<HookUpgradeReport, String> {
+    let home = user_home().ok_or_else(|| "Folder USERPROFILE tidak ditemukan.".to_string())?;
+    Ok(upgrade_installed_agent_hooks_in_home(&home))
+}
+
+pub fn upgrade_installed_agent_hooks_in_home(home: &Path) -> HookUpgradeReport {
+    let status = inspect_agent_hooks_status_in_home(home);
+    let mut active = Vec::new();
+    if status.claude {
+        active.push(AgentHookTarget::Claude);
+    }
+    if status.codex {
+        active.push(AgentHookTarget::Codex);
+    }
+    if status.opencode {
+        active.push(AgentHookTarget::OpenCode);
+    }
+    if status.agy {
+        active.push(AgentHookTarget::Agy);
+    }
+    if status.zcode {
+        active.push(AgentHookTarget::ZCode);
+    }
+
+    let mut report = HookUpgradeReport::default();
+    if active.is_empty() {
+        if home.join(".selabar").join("ai-hook.cjs").is_file() {
+            if let Err(e) = ensure_hook_script_in_home(home) {
+                crate::backend::logfile::append(&format!(
+                    "[hooks] auto-upgrade ai-hook.cjs gagal: {}",
+                    e
+                ));
+            }
+        }
+        return report;
+    }
+
+    for target in active {
+        match install_agent_hook_in_home(home, target) {
+            Ok(_) => report.upgraded.push(target),
+            Err(e) => {
+                crate::backend::logfile::append(&format!(
+                    "[hooks] auto-upgrade {} dilewati: {}",
+                    target.label(),
+                    e
+                ));
+                report.failed.push((target, e));
+            }
+        }
+    }
+    report
 }
 
 /// Installs & syncs SelaBar Notch Approval + Multi-Option Question hooks for all detected agents.
@@ -1312,20 +1683,52 @@ pub fn sync_all_agent_hooks_in_home(home: &Path) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let dir = std::env::temp_dir().join(format!(
+                "{}-{}-{}",
+                prefix,
+                std::process::id(),
+                COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn syncs_all_five_agent_hooks_individually_and_preserves_existing_entries() {
-        let dir = std::env::temp_dir().join(format!("selabar-hooks-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let guard = TempDirGuard::new("selabar-hooks-test");
+        let dir = guard.path();
         fs::create_dir_all(dir.join(".claude")).unwrap();
         fs::create_dir_all(dir.join(".codex")).unwrap();
         fs::create_dir_all(dir.join(".config").join("opencode")).unwrap();
         fs::create_dir_all(dir.join(".gemini").join("config")).unwrap();
         fs::create_dir_all(dir.join(".zcode").join("cli")).unwrap();
 
-        // Pre-seed Claude & ZCode settings with existing entries we MUST preserve
+        // Pre-seed Claude, AGY & ZCode settings with existing entries (non-alphabetical keys) we MUST preserve
         fs::write(
             dir.join(".claude").join("settings.json"),
-            r#"{"env":{"FOO":"bar"},"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}"#,
+            r#"{"z_custom":1,"env":{"FOO":"bar"},"a_custom":2,"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo hi"}]}],"Stop":[{"hooks":[{"type":"command","command":"echo other-stop"}]}]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join(".gemini").join("config").join("hooks.json"),
+            r#"{"z-third-party":{"PostToolUse":[{"matcher":"run_command","hooks":[{"type":"command","command":"echo lint"}]}]},"a-third-party":{"Stop":[{"type":"command","command":"echo keep"}]}}"#,
         )
         .unwrap();
         fs::write(
@@ -1340,12 +1743,26 @@ mod tests {
         )
         .unwrap();
 
-        let msg = sync_all_agent_hooks_in_home(&dir).expect("sync must succeed");
+        let msg = sync_all_agent_hooks_in_home(dir).expect("sync must succeed");
         assert!(msg.contains("Claude Code"));
         assert!(msg.contains("Codex"));
         assert!(msg.contains("OpenCode"));
         assert!(msg.contains("Antigravity"));
         assert!(msg.contains("ZCode"));
+
+        // Verify user key ordering is preserved (preserve_order)
+        let cl_raw = fs::read_to_string(dir.join(".claude").join("settings.json")).unwrap();
+        assert!(
+            cl_raw.find("\"z_custom\"").unwrap() < cl_raw.find("\"a_custom\"").unwrap(),
+            "user key order must be preserved"
+        );
+        let agy_raw =
+            fs::read_to_string(dir.join(".gemini").join("config").join("hooks.json")).unwrap();
+        assert!(
+            agy_raw.find("\"z-third-party\"").unwrap()
+                < agy_raw.find("\"a-third-party\"").unwrap(),
+            "AGY hooks.json user key order must be preserved"
+        );
 
         // Verify Codex empty `{ "hooks": [] }` was pruned so slot 0:0 holds SelaBar and commandWindows uses .selabar
         let cx_json: Value = serde_json::from_str(
@@ -1359,46 +1776,83 @@ mod tests {
         assert!(cx_cmd.contains(".selabar"));
         assert!(cx_win.contains(".selabar"));
         assert!(!cx_win.contains(".desknotch"));
+        assert!(cx_json["hooks"].get("PostToolUse").is_none());
+        assert!(cx_json["hooks"].get("Stop").is_none());
 
-        // Verify ZCode config matches expected schema & preserves existing Orca hook + theme
-        let z_json: Value = serde_json::from_str(
-            &fs::read_to_string(dir.join(".zcode").join("cli").join("config.json")).unwrap(),
+        // Verify Claude got PostToolUse (AskUserQuestion) & Stop while preserving third-party hooks
+        let cl_json: Value = serde_json::from_str(&cl_raw).unwrap();
+        assert_eq!(
+            cl_json["hooks"]["PostToolUse"][0]["matcher"],
+            "AskUserQuestion"
+        );
+        assert_eq!(cl_json["hooks"]["Stop"].as_array().unwrap().len(), 2);
+
+        // Verify AGY hook has PreToolUse (ask_question), PostToolUse (ask_question), flat Stop,
+        // and preserved third-party entries untouched
+        let agy_json: Value = serde_json::from_str(&agy_raw).unwrap();
+        assert!(agy_json.get("z-third-party").is_some());
+        assert!(agy_json.get("a-third-party").is_some());
+        assert_eq!(
+            agy_json["selabar-notch"]["PreToolUse"][0]["matcher"],
+            "ask_question"
+        );
+        assert_eq!(
+            agy_json["selabar-notch"]["PostToolUse"][0]["matcher"],
+            "ask_question"
+        );
+        assert_eq!(agy_json["selabar-notch"]["Stop"][0]["type"], "command");
+        assert!(
+            agy_json["selabar-notch"]["Stop"][0].get("matcher").is_none(),
+            "AGY Stop hook must be flat handler array per hooks.md"
+        );
+
+        // Uninstall Claude & AGY: all new entries removed, third-party hooks preserved!
+        uninstall_agent_hook_in_home(dir, AgentHookTarget::Claude).unwrap();
+        let cl_after: Value = serde_json::from_str(
+            &fs::read_to_string(dir.join(".claude").join("settings.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(z_json["theme"], "dark");
-        let z_perms = z_json["hooks"]["events"]["PermissionRequest"].as_array().unwrap();
-        assert_eq!(z_perms.len(), 2);
-        assert_eq!(z_perms[1]["hooks"][0]["type"], "process");
-        assert_eq!(z_perms[1]["hooks"][0]["command"], "node");
-        assert_eq!(z_perms[1]["hooks"][0]["args"][1], "--agent");
-        assert_eq!(z_perms[1]["hooks"][0]["args"][2], "zcode");
+        assert!(cl_after["hooks"].get("PostToolUse").is_none());
+        assert!(cl_after["hooks"].get("PreToolUse").is_none());
+        assert!(cl_after["hooks"].get("PermissionRequest").is_none());
+        assert_eq!(cl_after["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            cl_after["hooks"]["Stop"][0]["hooks"][0]["command"],
+            "echo other-stop"
+        );
+        assert_eq!(
+            cl_after["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+            "echo hi"
+        );
 
-        // Uninstall ONLY ZCode & verify Orca hook + Claude hook remain untouched
-        uninstall_agent_hook_in_home(&dir, AgentHookTarget::ZCode).unwrap();
-        let st_after = inspect_agent_hooks_status_in_home(&dir);
-        assert!(!st_after.zcode);
-        assert!(st_after.claude);
+        uninstall_agent_hook_in_home(dir, AgentHookTarget::Agy).unwrap();
+        let agy_after: Value = serde_json::from_str(
+            &fs::read_to_string(dir.join(".gemini").join("config").join("hooks.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(agy_after.get("selabar-notch").is_none());
+        assert!(agy_after.get("z-third-party").is_some());
+        assert!(agy_after.get("a-third-party").is_some());
+
+        // Uninstall ZCode & verify Orca hook preserved
+        uninstall_agent_hook_in_home(dir, AgentHookTarget::ZCode).unwrap();
         let z_after: Value = serde_json::from_str(
             &fs::read_to_string(dir.join(".zcode").join("cli").join("config.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(
-            z_after["hooks"]["events"]["PermissionRequest"].as_array().unwrap().len(),
+            z_after["hooks"]["events"]["PermissionRequest"]
+                .as_array()
+                .unwrap()
+                .len(),
             1
         );
-        assert_eq!(z_after["hooks"]["events"]["PermissionRequest"][0]["hooks"][0]["command"], "orca");
-
-        // Verify AGY hook ONLY matches ask_question so Turbo / Auto-Run mode is never hijacked
-        let agy_json: Value = serde_json::from_str(
-            &fs::read_to_string(dir.join(".gemini").join("config").join("hooks.json")).unwrap(),
-        )
-        .unwrap();
         assert_eq!(
-            agy_json["selabar-notch"]["PreToolUse"][0]["matcher"],
-            "ask_question"
+            z_after["hooks"]["events"]["PermissionRequest"][0]["hooks"][0]["command"],
+            "orca"
         );
 
-        // Verify OpenCode plugin has question.asked support
+        // Verify OpenCode plugin has question.asked & session.idle support
         let oc_js = fs::read_to_string(
             dir.join(".config")
                 .join("opencode")
@@ -1407,7 +1861,134 @@ mod tests {
         )
         .unwrap();
         assert!(oc_js.contains("question.asked"));
+        assert!(oc_js.contains("session.idle"));
+    }
 
-        let _ = fs::remove_dir_all(&dir);
+    #[test]
+    fn startup_auto_upgrade_updates_only_active_hooks_and_keeps_third_party_entries() {
+        let guard = TempDirGuard::new("selabar-hooks-upgrade");
+        let dir = guard.path();
+        fs::create_dir_all(dir.join(".gemini").join("config")).unwrap();
+        fs::create_dir_all(dir.join(".claude")).unwrap();
+        fs::create_dir_all(dir.join(".selabar")).unwrap();
+
+        fs::write(
+            dir.join(".selabar").join("ai-hook.cjs"),
+            "// old v0.4.1 hook script",
+        )
+        .unwrap();
+        fs::write(
+            dir.join(".gemini").join("config").join("hooks.json"),
+            r#"{
+              "keep-me": { "Stop": [{ "type": "command", "command": "echo keep" }] },
+              "selabar-notch": {
+                "enabled": true,
+                "PreToolUse": [{ "matcher": "ask_question", "hooks": [{ "type": "command", "command": "node \"C:\\old\\.selabar\\ai-hook.cjs\" --agent agy", "timeout": 120 }] }]
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let report = upgrade_installed_agent_hooks_in_home(dir);
+        assert_eq!(report.upgraded, vec![AgentHookTarget::Agy]);
+        assert!(report.failed.is_empty());
+
+        let agy_json: Value = serde_json::from_str(
+            &fs::read_to_string(dir.join(".gemini").join("config").join("hooks.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(agy_json.get("keep-me").is_some());
+        assert_eq!(
+            agy_json["selabar-notch"]["PostToolUse"][0]["matcher"],
+            "ask_question"
+        );
+        assert_eq!(agy_json["selabar-notch"]["Stop"][0]["type"], "command");
+
+        let script = fs::read_to_string(dir.join(".selabar").join("ai-hook.cjs")).unwrap();
+        assert!(script.contains("PostToolUse"));
+        assert!(script.contains("last_user_input"));
+
+        // Claude was NOT enabled previously, so upgrade MUST NOT enable it!
+        assert!(!dir.join(".claude").join("settings.json").exists());
+    }
+
+    #[test]
+    fn never_overwrites_corrupt_commented_empty_or_wrong_shape_configs_and_handles_bom() {
+        let guard = TempDirGuard::new("selabar-hooks-safety");
+        let dir = guard.path();
+        fs::create_dir_all(dir.join(".claude")).unwrap();
+        fs::create_dir_all(dir.join(".codex")).unwrap();
+        fs::create_dir_all(dir.join(".gemini").join("config")).unwrap();
+        fs::create_dir_all(dir.join(".zcode").join("cli")).unwrap();
+
+        let claude_path = dir.join(".claude").join("settings.json");
+        let codex_path = dir.join(".codex").join("hooks.json");
+        let agy_path = dir.join(".gemini").join("config").join("hooks.json");
+        let zcode_path = dir.join(".zcode").join("cli").join("config.json");
+
+        // 1) Corrupt JSON (contains ai-hook.cjs so upgrade picks it up)
+        let corrupt = b"{\"env\":{\"KEY\":\"VAL\"},\"broken\": \"ai-hook.cjs\"";
+        fs::write(&claude_path, corrupt).unwrap();
+        assert!(install_agent_hook_in_home(dir, AgentHookTarget::Claude).is_err());
+        assert_eq!(fs::read(&claude_path).unwrap(), corrupt);
+        assert!(uninstall_agent_hook_in_home(dir, AgentHookTarget::Claude).is_err());
+        assert_eq!(fs::read(&claude_path).unwrap(), corrupt);
+
+        // 2) JSON with comments (JSONC)
+        let commented = b"// user comment\n{\"hooks\":{},\"note\":\"ai-hook.cjs\"}\n";
+        fs::write(&codex_path, commented).unwrap();
+        assert!(install_agent_hook_in_home(dir, AgentHookTarget::Codex).is_err());
+        assert_eq!(fs::read(&codex_path).unwrap(), commented);
+        assert!(uninstall_agent_hook_in_home(dir, AgentHookTarget::Codex).is_err());
+        assert_eq!(fs::read(&codex_path).unwrap(), commented);
+
+        // 3) Empty file
+        let empty = b"";
+        fs::write(&agy_path, empty).unwrap();
+        assert!(install_agent_hook_in_home(dir, AgentHookTarget::Agy).is_err());
+        assert_eq!(fs::read(&agy_path).unwrap(), empty);
+        assert!(uninstall_agent_hook_in_home(dir, AgentHookTarget::Agy).is_err());
+        assert_eq!(fs::read(&agy_path).unwrap(), empty);
+
+        // 4) Wrong-shaped field (`hooks` is an array, not an object)
+        let wrong_shape = b"{\"theme\":\"dark\",\"hooks\":[\"ai-hook.cjs\"]}";
+        fs::write(&zcode_path, wrong_shape).unwrap();
+        assert!(install_agent_hook_in_home(dir, AgentHookTarget::ZCode).is_err());
+        assert_eq!(fs::read(&zcode_path).unwrap(), wrong_shape);
+        assert!(uninstall_agent_hook_in_home(dir, AgentHookTarget::ZCode).is_err());
+        assert_eq!(fs::read(&zcode_path).unwrap(), wrong_shape);
+
+        // 5) UTF-8 BOM on valid JSON: AGY succeeds cleanly AND resilient upgrade still upgrades AGY
+        //    even though Claude (corrupt), Codex (commented), and ZCode (wrong shape) all fail!
+        let bom_agy = "\u{FEFF}{\"user-hook\":{\"Stop\":[{\"type\":\"command\",\"command\":\"echo ok\"}]},\"selabar-notch\":{\"enabled\":true,\"PreToolUse\":[{\"matcher\":\"ask_question\",\"hooks\":[{\"type\":\"command\",\"command\":\"node \\\"C:\\\\old\\\\.selabar\\\\ai-hook.cjs\\\" --agent agy\",\"timeout\":120}]}]}}";
+        fs::write(&agy_path, bom_agy.as_bytes()).unwrap();
+
+        let report = upgrade_installed_agent_hooks_in_home(dir);
+        assert_eq!(report.upgraded, vec![AgentHookTarget::Agy]);
+        assert_eq!(report.failed.len(), 3);
+        // Every failing file MUST remain byte-for-byte identical!
+        assert_eq!(fs::read(&claude_path).unwrap(), corrupt);
+        assert_eq!(fs::read(&codex_path).unwrap(), commented);
+        assert_eq!(fs::read(&zcode_path).unwrap(), wrong_shape);
+
+        // AGY BOM file upgraded cleanly and preserved user-hook
+        let agy_upgraded: Value =
+            serde_json::from_str(&fs::read_to_string(&agy_path).unwrap()).unwrap();
+        assert!(agy_upgraded.get("user-hook").is_some());
+        assert_eq!(
+            agy_upgraded["selabar-notch"]["PostToolUse"][0]["matcher"],
+            "ask_question"
+        );
+
+        // 6) Semantically equal JSON with compact formatting + BOM -> MUST NOT rewrite file!
+        let compact_same = format!("\u{FEFF}{}", serde_json::to_string(&agy_upgraded).unwrap());
+        fs::write(&agy_path, compact_same.as_bytes()).unwrap();
+        let before_bytes = fs::read(&agy_path).unwrap();
+        install_agent_hook_in_home(dir, AgentHookTarget::Agy).unwrap();
+        assert_eq!(
+            fs::read(&agy_path).unwrap(),
+            before_bytes,
+            "semantically equivalent JSON must not be rewritten"
+        );
     }
 }

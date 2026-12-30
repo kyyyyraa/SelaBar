@@ -6,3 +6,5 @@ pub mod music;
 pub mod notifs;
 pub mod settings;
 pub mod teleprompter;
+#[cfg(test)]
+mod settings_preview;
